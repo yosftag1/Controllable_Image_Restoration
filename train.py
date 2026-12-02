@@ -1294,6 +1294,8 @@ def train(
             t_compute = 0.0
             t_prev_end = time.perf_counter()
             profile_on = bool(getattr(config, "PROFILE_PHASES", False)) and device.type == "cuda"
+            if profile_on:
+                log_interval = min(log_interval, 10)
             prof = {}
             prof_cnt = {}
 
