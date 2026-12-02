@@ -243,6 +243,7 @@ class Config:
     CROPS_PER_DECODE = 8
     DEVICE = "cuda"
     USE_AMP = True
+    CUDNN_BENCHMARK = True
     GRADIENT_CHECKPOINTING = True
     MULTI_GPU = True
     SEED = 42

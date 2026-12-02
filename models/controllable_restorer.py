@@ -15,6 +15,7 @@ from contextlib import contextmanager
 import gc
 import math
 import os
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -620,6 +621,18 @@ class ControllableRestorer(nn.Module):
         latent_ch = int(getattr(self.unet.config, "out_channels", 4))
         init_scale = float(getattr(config, "INITIAL_VELOCITY_SCALE", 1.0))
         self.velocity_scale = nn.Parameter(torch.full((1, latent_ch, 1, 1), init_scale))
+        self.profile_phases = False
+        self.phase_times: Dict[str, float] = {}
+        self.phase_counts: Dict[str, int] = {}
+
+    def _ptime(self, name: str, t0: float, ref: torch.Tensor) -> float:
+        if not self.profile_phases or ref.device.type != "cuda":
+            return t0
+        torch.cuda.synchronize(ref.device)
+        t1 = time.perf_counter()
+        self.phase_times[name] = self.phase_times.get(name, 0.0) + (t1 - t0)
+        self.phase_counts[name] = self.phase_counts.get(name, 0) + 1
+        return t1
 
     def _attach_unet_spatial_overlays(self, config, cross_attn_dim: int, prompt_seq_len: int = 77):
         num_actions = config.NUM_ACTIONS
@@ -936,16 +949,19 @@ class ControllableRestorer(nn.Module):
         detail_scale: float = 0.0,
     ) -> Dict[str, torch.Tensor]:
         """2-Step training forward pass returning RGB prediction, `hat_z_0`, `hat_z_1`, and `z_tgt`."""
+        tq = time.perf_counter()
         _, _, h, w = src_01.shape
         action_map = self.action_overlay.ensure_spatial_map(action_input, h, w)
 
         sem_out = self.semantic_encoder(src_01)
         cross_tokens = self.action_overlay(action_map, sem_out["tokens"], sem_out["global"])
+        tq = self._ptime("sem", tq, src_01)
 
         with torch.no_grad(), generator_lora_context(
             lambda_pix=0.0, lambda_sem=0.0, device=tgt_01.device, spatial_action_map=None
         ):
             z_tgt = self.skip_vae.encode_target_latents(tgt_01).detach()
+        tq = self._ptime("z_tgt", tq, src_01)
 
         set_generator_lora_state(
             lambda_pix=fidelity_scale,
@@ -956,6 +972,7 @@ class ControllableRestorer(nn.Module):
         set_spatial_action_map(action_map, device=src_01.device)
 
         z_src, enc_skips = self.skip_vae.encode_with_skips(src_01)
+        tq = self._ptime("vae_enc", tq, src_01)
         t_list = self._get_restoration_timesteps()
 
         if len(t_list) >= 2:
@@ -999,6 +1016,7 @@ class ControllableRestorer(nn.Module):
                 timestep_val=t_list[0],
             )
             hat_z_1 = hat_z_0
+        tq = self._ptime("unet", tq, src_01)
 
         vae_rgb = self.skip_vae.decode_with_skips(
             hat_z_0, enc_skips, action_map, detail_scale=detail_scale
@@ -1010,6 +1028,7 @@ class ControllableRestorer(nn.Module):
             fidelity_scale=fidelity_scale,
         )
         pred_rgb = self._apply_zero_action_lock(src_01, toned_rgb, action_map)
+        tq = self._ptime("vae_dec", tq, src_01)
 
         return {
             "pred": pred_rgb,

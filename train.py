@@ -926,7 +926,7 @@ def train(
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
-            torch.backends.cudnn.benchmark = False
+            torch.backends.cudnn.benchmark = bool(getattr(config, "CUDNN_BENCHMARK", True))
             torch.backends.cuda.matmul.allow_tf32 = True
 
         num_gpus = world_size if is_ddp else (torch.cuda.device_count() if device.type == "cuda" else 0)
@@ -1294,6 +1294,7 @@ def train(
             t_compute = 0.0
             t_prev_end = time.perf_counter()
             profile_on = bool(getattr(config, "PROFILE_PHASES", False)) and device.type == "cuda"
+            raw_model.profile_phases = profile_on
             if profile_on:
                 log_interval = min(log_interval, 10)
             prof = {}
@@ -1543,6 +1544,14 @@ def train(
                                 if k in prof
                             )
                             prof_part = f" | prof[{prof_str}]"
+                            pt, pc = raw_model.phase_times, raw_model.phase_counts
+                            if pt:
+                                fwd_parts = " ".join(
+                                    f"{k}={pt[k] / max(1, pc[k]):.2f}s"
+                                    for k in ("sem", "z_tgt", "vae_enc", "unet", "vae_dec")
+                                    if k in pt
+                                )
+                                prof_part += f" | fwd_parts[{fwd_parts}]"
                         avg_l1 = running.get("l1", 0.0) / micro_idx
                         avg_lat = running.get("lat", 0.0) / micro_idx
                         avg_perc = running.get("perc", 0.0) / micro_idx
