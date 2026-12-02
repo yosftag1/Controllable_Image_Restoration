@@ -306,6 +306,7 @@ class Config:
 
     USE_TQDM = False
     LOG_INTERVAL = 100
+    PROFILE_PHASES = False   # --profile: synchronize & time each training phase (diagnostic only; slows training slightly)
     SAMPLE_EVERY_N_STEPS = 500
     DISPLAY_INLINE_IMAGES = True
     INLINE_IMAGE_MAX_WIDTH = 2000

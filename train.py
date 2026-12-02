@@ -1293,6 +1293,18 @@ def train(
             t_data_wait = 0.0
             t_compute = 0.0
             t_prev_end = time.perf_counter()
+            profile_on = bool(getattr(config, "PROFILE_PHASES", False)) and device.type == "cuda"
+            prof = {}
+            prof_cnt = {}
+
+            def _ptick(name, t0):
+                if not profile_on:
+                    return t0
+                torch.cuda.synchronize(device)
+                t1 = time.perf_counter()
+                prof[name] = prof.get(name, 0.0) + (t1 - t0)
+                prof_cnt[name] = prof_cnt.get(name, 0) + 1
+                return t1
 
             pbar = (
                 tqdm(
@@ -1337,6 +1349,8 @@ def train(
 
                 pred_detached = None
                 det_mask = None
+                tp = time.perf_counter()
+                tp = _ptick("h2d", tp)
 
                 try:
                     if stage == "joint":
@@ -1392,6 +1406,7 @@ def train(
                                 fidelity_scale=1.0,
                                 detail_scale=d_scale,
                             )
+                            tp = _ptick("fwd", tp)
                             loss, metrics = loss_fn(
                                 pred_01=out["pred"],
                                 target_01=tgt,
@@ -1405,6 +1420,7 @@ def train(
                                 run_csd=do_csd,
                                 detail_scale=d_scale,
                             )
+                            tp = _ptick("loss", tp)
 
                         if use_gan:
                             pred_detached = out["pred"].detach()
@@ -1432,12 +1448,14 @@ def train(
                                 metrics["total"] = float(loss.detach().item())
                             else:
                                 metrics["g_gan"] = 0.0
+                        tp = _ptick("g_gan", tp)
 
                         scaled_loss = loss / float(cur_accum_div)
                         if scaler is not None and use_amp:
                             scaler.scale(scaled_loss).backward()
                         else:
                             scaled_loss.backward()
+                        tp = _ptick("bwd_sync" if is_sync_step else "bwd_nosync", tp)
 
                     if is_sync_step:
                         if scaler is not None and use_amp:
@@ -1456,6 +1474,7 @@ def train(
                         opt_step_idx += 1
                         if raw_disc is not None and stage in ("semantic_stage", "joint") and gan_target_w > 0.0:
                             sem_step_counter += 1
+                    tp = _ptick("opt", tp)
                 finally:
                     raw_model.clear_runtime_contexts()
 
@@ -1491,6 +1510,7 @@ def train(
                         disc_opt.step()
                         disc_opt.zero_grad(set_to_none=True)
                     metrics["d_loss"] = float(loss_d.detach().item())
+                tp = _ptick("disc", tp)
 
                 del out, pred_detached
                 for k, v in metrics.items():
@@ -1513,6 +1533,14 @@ def train(
                         cur_lr = optimizer.param_groups[-1]["lr"]
                         tot_t = max(1e-6, t_data_wait + t_compute)
                         timing_str = f"data_wait={100.0 * t_data_wait / tot_t:4.1f}% ({t_data_wait / max(1, micro_idx):.2f}s/mb)"
+                        prof_part = ""
+                        if profile_on and prof:
+                            prof_str = " ".join(
+                                f"{k}={prof[k] / max(1, prof_cnt[k]):.2f}s"
+                                for k in ("h2d", "fwd", "loss", "g_gan", "bwd_nosync", "bwd_sync", "opt", "disc")
+                                if k in prof
+                            )
+                            prof_part = f" | prof[{prof_str}]"
                         avg_l1 = running.get("l1", 0.0) / micro_idx
                         avg_lat = running.get("lat", 0.0) / micro_idx
                         avg_perc = running.get("perc", 0.0) / micro_idx
@@ -1538,7 +1566,7 @@ def train(
                         print(
                             f"[Epoch {epoch:03d}/{config.EPOCHS} | {stage}] "
                             f"{opt_step_idx:0{step_width}d}/{num_opt_steps} ({pct:5.1f}%) | "
-                            f"{loss_parts} | {timing_str} | lr={cur_lr:.2e} | {rate_str} ETA {eta_str} | {gpu_str}",
+                            f"{loss_parts} | {timing_str}{prof_part} | lr={cur_lr:.2e} | {rate_str} ETA {eta_str} | {gpu_str}",
                             flush=True,
                         )
 
@@ -1741,6 +1769,11 @@ def main():
     parser.add_argument("--sample-steps", type=int, default=None, help="Save mid-epoch sweep grid every N steps (0=disable)")
     parser.add_argument("--no-inline-images", action="store_true", help="Disable inline sweep image display in Kaggle/Jupyter")
     parser.add_argument("--tqdm", action="store_true", help="Use interactive tqdm progress bar instead of line logs")
+    parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="Print per-phase GPU timing breakdown (fwd/loss/gan/bwd/opt/disc)",
+    )
     args = parser.parse_args()
 
     if args.debug:
@@ -1827,6 +1860,8 @@ def main():
         config.DISPLAY_INLINE_IMAGES = False
     if args.tqdm:
         config.USE_TQDM = True
+    if args.profile:
+        config.PROFILE_PHASES = True
 
     in_ddp_worker = "LOCAL_RANK" in os.environ and "RANK" in os.environ
     if not in_ddp_worker and not args.no_ddp and config.MULTI_GPU and config.DEVICE == "cuda":
