@@ -58,7 +58,11 @@ from data.selective_dataset import (
     dataloader_worker_init_fn,
     unpack_batch_action_map,
 )
-from losses.controllable_losses import ControllableRestorationLoss, DINOv2FeatureDiscriminator
+from losses.controllable_losses import (
+    ControllableRestorationLoss,
+    DINOv2FeatureDiscriminator,
+    UNetPixelDiscriminatorSN,
+)
 from models.controllable_restorer import ControllableRestorer
 from utils.semantic_mask import build_spatial_action_overlay, parse_action_spec
 
@@ -168,9 +172,8 @@ def build_stage_optimizer(raw_model: ControllableRestorer, stage: str, config: C
     elif stage == "semantic_stage":
         param_groups.append({"params": groups["semantic_stage"], "lr": config.LEARNING_RATE * 1.25})
     elif stage == "joint":
-        param_groups.append(
-            {"params": groups["pixel_stage"] + groups["semantic_stage"], "lr": config.LEARNING_RATE}
-        )
+        param_groups.append({"params": groups["pixel_stage"], "lr": config.LEARNING_RATE})
+        param_groups.append({"params": groups["semantic_stage"], "lr": config.LEARNING_RATE * 1.25})
 
     optimizer = optim.AdamW(param_groups, weight_decay=config.WEIGHT_DECAY)
     active_count = sum(p.numel() for pg in param_groups for p in pg["params"] if p.requires_grad)
@@ -304,16 +307,23 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
     raw_model = unwrap_model(model)
     raw_model.eval()
     use_amp = config.USE_AMP and (device.type == "cuda")
-    detail_scale = config.DEFAULT_DETAIL_SCALE if stage in ("semantic_stage", "joint") else 0.0
+    if stage == "joint":
+        detail_scale = 1.0
+    elif stage == "semantic_stage":
+        detail_scale = config.DEFAULT_DETAIL_SCALE
+    else:
+        detail_scale = 0.0
 
     total_psnr = 0.0
     total_l1 = 0.0
     total_dists = 0.0
+    total_lpips = 0.0
     count = 0
 
     restore_psnr_sum = 0.0
     restore_gain_sum = 0.0
     restore_dists_sum = 0.0
+    restore_lpips_sum = 0.0
     restore_count = 0
 
     for batch in val_loader:
@@ -321,7 +331,7 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
         tgt = batch["target"].to(device, non_blocking=True)
         act = batch["action_map"].to(device, non_blocking=True)
 
-        with torch.amp.autocast("cuda", enabled=use_amp):
+        with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
             pred = raw_model.sample(
                 src_01=src,
                 action_input=act,
@@ -335,6 +345,11 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
                 if loss_fn is not None
                 else 0.0
             )
+            lpips_val = (
+                float(loss_fn.lpips_loss(pred, tgt).detach().item())
+                if loss_fn is not None
+                else 0.0
+            )
 
         bsz = src.shape[0]
         pred_psnrs = _per_sample_psnr(pred, tgt)
@@ -343,6 +358,7 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
         total_psnr += float(pred_psnrs.sum().item())
         total_l1 += l1 * bsz
         total_dists += dists_val * bsz
+        total_lpips += lpips_val * bsz
         count += bsz
 
         act_max = act.float().abs().amax(dim=(1, 2, 3))
@@ -353,6 +369,7 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
             restore_psnr_sum += float(pred_psnrs[active_mask].sum().item())
             restore_gain_sum += float((pred_psnrs[active_mask] - in_psnrs[active_mask]).sum().item())
             restore_dists_sum += dists_val * n_act
+            restore_lpips_sum += lpips_val * n_act
             restore_count += n_act
 
     raw_model.clear_runtime_contexts()
@@ -362,12 +379,14 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
     restore_psnr = (restore_psnr_sum / restore_count) if restore_count > 0 else overall_psnr
     restore_gain = (restore_gain_sum / restore_count) if restore_count > 0 else 0.0
     val_dists = (restore_dists_sum / restore_count) if restore_count > 0 else (total_dists / denom)
+    val_lpips = (restore_lpips_sum / restore_count) if restore_count > 0 else (total_lpips / denom)
     return {
         "val_psnr": overall_psnr,
         "val_restore_psnr": restore_psnr,
         "val_restore_gain": restore_gain,
         "val_l1": total_l1 / denom,
         "val_dists": val_dists,
+        "val_lpips": val_lpips,
     }
 
 
@@ -1012,8 +1031,12 @@ def train(
                 start_epoch = int(ckpt.get("epoch", 0)) + 1
                 last_epoch = start_epoch - 1
                 best_psnr = float(ckpt.get("best_psnr", -1.0))
-                best_stage_score = best_psnr if best_psnr > 0 else -1e9
                 resumed_stage = ckpt.get("stage")
+                best_stage_score = (
+                    -1e9
+                    if determine_epoch_stage(start_epoch, config) == "joint"
+                    else (best_psnr if best_psnr > 0 else -1e9)
+                )
                 resumed_opt_state = ckpt.get("optimizer_state_dict")
                 resumed_sched_state = ckpt.get("scheduler_state_dict")
                 resumed_disc_state = ckpt.get("disc_state_dict")
@@ -1091,6 +1114,7 @@ def train(
         raw_disc = None
         disc_model = None
         disc_opt = None
+        disc_kind = str(getattr(config, "DISC_TYPE", "unet_pixel")).lower()
         sem_step_counter = 0
         history_file = Path(config.LOG_DIR) / "training_history.json"
         history = []
@@ -1185,32 +1209,42 @@ def train(
                         raw_model,
                         device_ids=[local_rank],
                         output_device=local_rank,
-                        find_unused_parameters=False,
+                        find_unused_parameters=(stage == "joint"),
                     )
                 else:
                     model = raw_model
 
-                # Setup or tear down zero-extra-VRAM Frozen-DINOv2 Multi-Layer Feature Discriminator (Stage 2)
-                gan_weight = float(getattr(config, "LOSS_GAN_WEIGHT", 0.15))
+                # Setup or tear down Discriminator (full-res U-Net Pixel Discriminator or legacy DINOv2)
+                gan_weight = float(getattr(config, "LOSS_GAN_WEIGHT", 0.08))
+                disc_kind = str(getattr(config, "DISC_TYPE", "unet_pixel")).lower()
                 if stage in ("semantic_stage", "joint") and gan_weight > 0.0:
                     if raw_disc is None:
-                        dino_dim = int(raw_model.semantic_encoder.spatial_dim)
-                        raw_disc = DINOv2FeatureDiscriminator(feat_dim=dino_dim, num_scales=3).to(device)
-                        disc_lr = float(getattr(config, "GAN_DISC_LR", 1.5e-4))
-                        disc_opt = optim.AdamW(
-                            raw_disc.parameters(), lr=disc_lr, betas=(0.0, 0.99), weight_decay=config.WEIGHT_DECAY
-                        )
+                        disc_lr = float(getattr(config, "GAN_DISC_LR", 1e-4))
+                        if disc_kind == "unet_pixel":
+                            num_feat = int(getattr(config, "DISC_NUM_FEAT", 64))
+                            raw_disc = UNetPixelDiscriminatorSN(num_feat=num_feat).to(device)
+                            disc_opt = optim.AdamW(
+                                raw_disc.parameters(), lr=disc_lr, betas=(0.9, 0.99), weight_decay=0.0
+                            )
+                            disc_label = f"UNetPixel-Disc (full-res, nf={num_feat}"
+                        else:
+                            dino_dim = int(raw_model.semantic_encoder.spatial_dim)
+                            raw_disc = DINOv2FeatureDiscriminator(feat_dim=dino_dim, num_scales=3).to(device)
+                            disc_opt = optim.AdamW(
+                                raw_disc.parameters(), lr=disc_lr, betas=(0.0, 0.99), weight_decay=config.WEIGHT_DECAY
+                            )
+                            disc_label = "DINOv2-Disc (252px"
                         if epoch == start_epoch and resumed_stage == stage and resumed_disc_state is not None:
                             try:
                                 raw_disc.load_state_dict(resumed_disc_state)
                                 if resumed_disc_opt_state is not None:
                                     disc_opt.load_state_dict(resumed_disc_opt_state)
-                                sem_step_counter = int(getattr(config, "GAN_WARMUP_STEPS", 50)) + 150
+                                sem_step_counter = int(getattr(config, "GAN_WARMUP_STEPS", 1500)) + 150
                                 if is_main:
-                                    print("Restored DINOv2 Feature Discriminator state for resumed semantic stage.", flush=True)
+                                    print("Restored Discriminator state for resumed run.", flush=True)
                             except Exception as dexc:
                                 if is_main:
-                                    print(f"[Note] Re-initialized DINOv2 Feature Discriminator cleanly ({dexc}).", flush=True)
+                                    print(f"[Note] Re-initialized Discriminator cleanly ({dexc}).", flush=True)
                             resumed_disc_state = None
                             resumed_disc_opt_state = None
                         if is_ddp:
@@ -1225,8 +1259,8 @@ def train(
                         if is_main:
                             d_params = sum(p.numel() for p in raw_disc.parameters())
                             print(
-                                f"  [DINOv2-Disc] Frozen DINOv2 Multi-Layer Discriminator ({d_params:,} head params, "
-                                f"gan_w={gan_weight}, warmup={getattr(config, 'GAN_WARMUP_STEPS', 50)} opt steps, clean HR targets only)",
+                                f"  [{disc_label}, {d_params:,} params, "
+                                f"gan_w={gan_weight}, warmup={getattr(config, 'GAN_WARMUP_STEPS', 1500)} opt steps, clean HR targets only)",
                                 flush=True,
                             )
                 else:
@@ -1294,21 +1328,42 @@ def train(
                 det_mask = None
 
                 try:
-                    # Stage 2 trains at FIXED `detail_scale = 1.0` (eliminates +38% random-scale overshoot!)
-                    d_scale = 0.0 if stage == "pixel_stage" else 1.0
+                    if stage == "joint":
+                        # Identical across DDP ranks and across micro-batches of one optimizer step
+                        rng_d = random.Random(int(config.SEED) * 1_000_003 + epoch * 100_003 + opt_step_idx)
+                        u = rng_d.random()
+                        p0 = float(getattr(config, "JOINT_D_ZERO_PROB", 0.40))
+                        p1 = float(getattr(config, "JOINT_D_ONE_PROB", 0.40))
+                        if u < p0:
+                            d_scale = 0.0
+                        elif u < p0 + p1:
+                            d_scale = 1.0
+                        else:
+                            lo, hi = getattr(config, "JOINT_D_MID_RANGE", (0.25, 1.0))
+                            d_scale = rng_d.uniform(float(lo), float(hi))
+                    else:
+                        d_scale = 0.0 if stage == "pixel_stage" else 1.0
                     next_opt_step = opt_step_idx + 1
                     do_csd = (
                         is_sync_step
                         and (stage in ("semantic_stage", "joint"))
                         and (next_opt_step == 1 or (next_opt_step % csd_every == 0))
                     )
-                    use_gan = (raw_disc is not None) and (stage in ("semantic_stage", "joint")) and (gan_target_w > 0.0)
+                    gan_min_d = float(getattr(config, "JOINT_GAN_MIN_D", 0.25))
+                    use_gan = (
+                        (raw_disc is not None)
+                        and (stage in ("semantic_stage", "joint"))
+                        and (gan_target_w > 0.0)
+                        and (stage != "joint" or d_scale >= gan_min_d)
+                    )
                     if use_gan:
                         eff_counter = sem_step_counter + (1 if is_sync_step else 0)
                         if eff_counter <= gan_warmup:
                             eff_gan_w = 0.0
                         else:
                             eff_gan_w = gan_target_w * min(1.0, float(eff_counter - gan_warmup) / 100.0)
+                        if stage == "joint":
+                            eff_gan_w *= d_scale
                         if det_idx_dev.numel() > 0:
                             det_mask = act_map.float().index_select(1, det_idx_dev).abs().amax(dim=1, keepdim=True).clamp(0.0, 1.0)
                         else:
@@ -1337,6 +1392,7 @@ def train(
                                 z_tgt=out.get("z_tgt"),
                                 restorer_model=raw_model,
                                 run_csd=do_csd,
+                                detail_scale=d_scale,
                             )
 
                         if use_gan:
@@ -1346,13 +1402,20 @@ def train(
                                     dp.requires_grad = False
                                 raw_disc.eval()
                                 with torch.amp.autocast("cuda", enabled=use_amp):
-                                    loss_g_gan = raw_disc.compute_g_loss(
-                                        raw_model.semantic_encoder,
-                                        out["pred"],
-                                        detail_mask=det_mask,
-                                        clean_sample_mask=clean_gan_mask,
-                                        max_size=dino_disc_max_sz,
-                                    )
+                                    if disc_kind == "unet_pixel":
+                                        loss_g_gan = raw_disc.compute_g_loss(
+                                            out["pred"],
+                                            detail_mask=det_mask,
+                                            clean_sample_mask=clean_gan_mask,
+                                        )
+                                    else:
+                                        loss_g_gan = raw_disc.compute_g_loss(
+                                            raw_model.semantic_encoder,
+                                            out["pred"],
+                                            detail_mask=det_mask,
+                                            clean_sample_mask=clean_gan_mask,
+                                            max_size=dino_disc_max_sz,
+                                        )
                                 loss = loss + eff_gan_w * loss_g_gan
                                 metrics["g_gan"] = float(loss_g_gan.detach().item())
                                 metrics["total"] = float(loss.detach().item())
@@ -1380,12 +1443,12 @@ def train(
                             optimizer.step()
                         optimizer.zero_grad(set_to_none=True)
                         opt_step_idx += 1
-                        if use_gan:
+                        if raw_disc is not None and stage in ("semantic_stage", "joint") and gan_target_w > 0.0:
                             sem_step_counter += 1
                 finally:
                     raw_model.clear_runtime_contexts()
 
-                # DINOv2 Feature Discriminator update (accumulated across grad_accum micro-batches, 1:1 with G!)
+                # Discriminator update (accumulated across grad_accum micro-batches, 1:1 with G!)
                 if raw_disc is not None and disc_opt is not None and pred_detached is not None:
                     for dp in raw_disc.parameters():
                         dp.requires_grad = True
@@ -1393,15 +1456,24 @@ def train(
                     d_sync_ctx = disc_model.no_sync() if (is_ddp and not is_sync_step) else nullcontext()
                     with d_sync_ctx:
                         with torch.amp.autocast("cuda", enabled=use_amp):
-                            loss_d, _, _ = DINOv2FeatureDiscriminator.compute_d_loss_with_module(
-                                disc_model,
-                                raw_model.semantic_encoder,
-                                tgt,
-                                pred_detached,
-                                detail_mask=det_mask,
-                                clean_sample_mask=clean_gan_mask,
-                                max_size=dino_disc_max_sz,
-                            )
+                            if disc_kind == "unet_pixel":
+                                loss_d, _, _ = UNetPixelDiscriminatorSN.compute_d_loss_with_module(
+                                    disc_model,
+                                    tgt,
+                                    pred_detached,
+                                    detail_mask=det_mask,
+                                    clean_sample_mask=clean_gan_mask,
+                                )
+                            else:
+                                loss_d, _, _ = DINOv2FeatureDiscriminator.compute_d_loss_with_module(
+                                    disc_model,
+                                    raw_model.semantic_encoder,
+                                    tgt,
+                                    pred_detached,
+                                    detail_mask=det_mask,
+                                    clean_sample_mask=clean_gan_mask,
+                                    max_size=dino_disc_max_sz,
+                                )
                         (loss_d / float(cur_accum_div)).backward()
                     if is_sync_step:
                         torch.nn.utils.clip_grad_norm_(raw_disc.parameters(), 1.0)
@@ -1441,11 +1513,13 @@ def train(
                             avg_ggan = running.get("g_gan", 0.0) / micro_idx
                             avg_dloss = running.get("d_loss", 0.0) / micro_idx
                             avg_csd = running.get("csd", 0.0) / micro_idx
+                            avg_d = running.get("d", 0.0) / micro_idx
+                            d_part = f" d_s={avg_d:.2f}" if stage == "joint" else ""
                             gan_part = f" g_gan={avg_ggan:.3f} d={avg_dloss:.3f}" if raw_disc is not None else ""
                             csd_part = f" csd={avg_csd:.4f}" if getattr(config, "LOSS_CSD_WEIGHT", 0.0) > 0.0 else ""
                             loss_parts = (
                                 f"loss={avg_tot:.4f} l1={avg_l1:.4f} lat={avg_lat:.4f} "
-                                f"perc={avg_perc:.4f} edge={avg_edge:.4f}{gan_part}{csd_part}"
+                                f"perc={avg_perc:.4f} edge={avg_edge:.4f}{d_part}{gan_part}{csd_part}"
                             )
                         print(
                             f"[Epoch {epoch:03d}/{config.EPOCHS} | {stage}] "
@@ -1503,10 +1577,11 @@ def train(
                     rest_psnr = val_metrics.get("val_restore_psnr", val_metrics["val_psnr"])
                     rest_gain = val_metrics.get("val_restore_gain", 0.0)
                     val_dists = val_metrics.get("val_dists", 0.0)
+                    val_lpips = val_metrics.get("val_lpips", 0.0)
                     print(
                         f"Epoch {epoch:03d} | train_loss={epoch_summary['total']:.4f} | "
                         f"restore_psnr={rest_psnr:.2f} dB ({rest_gain:+.2f} dB) | "
-                        f"val_dists={val_dists:.4f} | val_psnr={val_metrics['val_psnr']:.2f} dB | "
+                        f"val_lpips={val_lpips:.4f} | val_dists={val_dists:.4f} | val_psnr={val_metrics['val_psnr']:.2f} dB | "
                         f"val_l1={val_metrics['val_l1']:.4f} | sweep={grid_path}\n"
                         f"  ↳ {row_summary}",
                         flush=True,
@@ -1516,12 +1591,17 @@ def train(
                         caption=(
                             f"Epoch {epoch:03d}/{config.EPOCHS} [{stage}] | "
                             f"restore_psnr={rest_psnr:.2f} dB ({rest_gain:+.2f} dB) | "
-                            f"dists={val_dists:.4f} | {row_summary}"
+                            f"lpips={val_lpips:.4f} | dists={val_dists:.4f} | {row_summary}"
                         ),
                         config=config,
                     )
 
-                    cur_score = (rest_psnr - 12.0 * val_dists) if stage == "semantic_stage" else rest_psnr
+                    if stage == "joint":
+                        cur_score = -val_metrics.get("val_lpips", val_dists)
+                    elif stage == "semantic_stage":
+                        cur_score = rest_psnr - 12.0 * val_dists
+                    else:
+                        cur_score = rest_psnr
                     if cur_score > best_stage_score:
                         best_stage_score = cur_score
                         best_psnr = rest_psnr

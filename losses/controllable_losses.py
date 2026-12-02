@@ -347,6 +347,95 @@ class DINOv2FeatureDiscriminator(nn.Module):
 SpectralPatchDiscriminator = DINOv2FeatureDiscriminator
 
 
+class UNetPixelDiscriminatorSN(nn.Module):
+    """Real-ESRGAN U-Net discriminator with spectral norm: per-pixel realism logits at full resolution."""
+
+    def __init__(self, num_in_ch: int = 3, num_feat: int = 64, skip_connection: bool = True):
+        super().__init__()
+        sn = nn.utils.spectral_norm
+        self.skip_connection = skip_connection
+        self.conv0 = nn.Conv2d(num_in_ch, num_feat, 3, 1, 1)
+        self.conv1 = sn(nn.Conv2d(num_feat, num_feat * 2, 4, 2, 1, bias=False))
+        self.conv2 = sn(nn.Conv2d(num_feat * 2, num_feat * 4, 4, 2, 1, bias=False))
+        self.conv3 = sn(nn.Conv2d(num_feat * 4, num_feat * 8, 4, 2, 1, bias=False))
+        self.conv4 = sn(nn.Conv2d(num_feat * 8, num_feat * 4, 3, 1, 1, bias=False))
+        self.conv5 = sn(nn.Conv2d(num_feat * 4, num_feat * 2, 3, 1, 1, bias=False))
+        self.conv6 = sn(nn.Conv2d(num_feat * 2, num_feat, 3, 1, 1, bias=False))
+        self.conv7 = sn(nn.Conv2d(num_feat, num_feat, 3, 1, 1, bias=False))
+        self.conv8 = sn(nn.Conv2d(num_feat, num_feat, 3, 1, 1, bias=False))
+        self.conv9 = nn.Conv2d(num_feat, 1, 3, 1, 1)
+
+    def forward(self, x_01: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast(device_type=x_01.device.type, enabled=False):
+            x = x_01.float() * 2.0 - 1.0
+            x0 = F.leaky_relu(self.conv0(x), 0.2)
+            x1 = F.leaky_relu(self.conv1(x0), 0.2)
+            x2 = F.leaky_relu(self.conv2(x1), 0.2)
+            x3 = F.leaky_relu(self.conv3(x2), 0.2)
+
+            u3 = F.interpolate(x3, size=x2.shape[-2:], mode="bilinear", align_corners=False)
+            x4 = F.leaky_relu(self.conv4(u3), 0.2)
+            if self.skip_connection:
+                x4 = x4 + x2
+
+            u4 = F.interpolate(x4, size=x1.shape[-2:], mode="bilinear", align_corners=False)
+            x5 = F.leaky_relu(self.conv5(u4), 0.2)
+            if self.skip_connection:
+                x5 = x5 + x1
+
+            u5 = F.interpolate(x5, size=x0.shape[-2:], mode="bilinear", align_corners=False)
+            x6 = F.leaky_relu(self.conv6(u5), 0.2)
+            if self.skip_connection:
+                x6 = x6 + x0
+
+            out = F.leaky_relu(self.conv7(x6), 0.2)
+            out = F.leaky_relu(self.conv8(out), 0.2)
+            return self.conv9(out)  # [B, 1, H, W]
+
+    def compute_g_loss(
+        self,
+        fake_01: torch.Tensor,
+        detail_mask: Optional[torch.Tensor] = None,
+        clean_sample_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Generator Hinge GAN loss (`-E[D(fake)]`) masked to clean fully-restored detail regions."""
+        logits = self.forward(fake_01)
+        bsz = fake_01.shape[0]
+        m = DINOv2FeatureDiscriminator._combine_masks(
+            logits.shape[-2:], detail_mask, clean_sample_mask, bsz, logits.device
+        )
+        m_sum = m.sum()
+        if float(m_sum.item()) > 1e-4:
+            return -(logits * m).sum() / m_sum.clamp(min=1.0)
+        return (logits * 0.0).mean()
+
+    @classmethod
+    def compute_d_loss_with_module(
+        cls,
+        disc_module: nn.Module,
+        real_01: torch.Tensor,
+        fake_01_detached: torch.Tensor,
+        detail_mask: Optional[torch.Tensor] = None,
+        clean_sample_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, float, float]:
+        """Single-pass DDP-safe Hinge D loss at full resolution."""
+        bsz = real_01.shape[0]
+        cat_x = torch.cat([real_01.detach(), fake_01_detached.detach()], dim=0)
+        cat_logits = disc_module(cat_x)
+        d_real, d_fake = cat_logits.chunk(2, dim=0)
+        m = DINOv2FeatureDiscriminator._combine_masks(
+            d_real.shape[-2:], detail_mask, clean_sample_mask, bsz, d_real.device
+        )
+        m_sum = m.sum()
+        if float(m_sum.item()) > 1e-4:
+            loss_real = (F.relu(1.0 - d_real) * m).sum() / m_sum.clamp(min=1.0)
+            loss_fake = (F.relu(1.0 + d_fake) * m).sum() / m_sum.clamp(min=1.0)
+            loss_d = 0.5 * (loss_real + loss_fake)
+        else:
+            loss_d = (d_real * 0.0 + d_fake * 0.0).mean()
+        return loss_d, float(d_real.detach().mean().item()), float(d_fake.detach().mean().item())
+
+
 class ControllableRestorationLoss(nn.Module):
     """Crisp phase-aligned 2-stage objective (Charbonnier, Latent, Un-blurred VGG/True-DISTS, Edge Grad, Idle)."""
 
@@ -359,6 +448,19 @@ class ControllableRestorationLoss(nn.Module):
             layers=getattr(config, "PERCEPTUAL_LAYERS", ["relu1_2", "relu2_2", "relu3_4", "relu4_4"]),
             use_pretrained=use_vgg,
         )
+        self.lpips_net = None
+        if use_vgg and bool(getattr(config, "USE_REAL_LPIPS", True)):
+            try:
+                import lpips
+
+                self.lpips_net = lpips.LPIPS(net="vgg", spatial=True, verbose=False).eval()
+                for p in self.lpips_net.parameters():
+                    p.requires_grad = False
+            except Exception as exc:
+                print(
+                    f"[Loss] Real LPIPS unavailable ({exc}); falling back to built-in VGG perceptual.",
+                    flush=True,
+                )
         self.edge_grad = MultiScaleEdgeGradientLoss()
         self.freq_edge = self.edge_grad  # Backward-compatible attribute alias
 
@@ -418,6 +520,91 @@ class ControllableRestorationLoss(nn.Module):
         idle_mask = (1.0 - (max_abs_act / 0.12).clamp(0.0, 1.0)).square()
         return ((p_f - s_f).abs() * idle_mask).mean()
 
+    def lpips_loss(
+        self,
+        pred_01: torch.Tensor,
+        target_01: torch.Tensor,
+        spatial_weight: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Real VGG-LPIPS spatial distance (falls back to built-in VGG perceptual when unavailable)."""
+        if self.lpips_net is None:
+            return self.perceptual(pred_01, target_01, spatial_weight=spatial_weight, use_dists_texture=False)
+        with torch.amp.autocast(device_type=pred_01.device.type, enabled=False):
+            d_map = self.lpips_net(pred_01.float() * 2.0 - 1.0, target_01.detach().float() * 2.0 - 1.0)
+            if spatial_weight is not None:
+                w = F.interpolate(spatial_weight.float(), size=d_map.shape[-2:], mode="bilinear", align_corners=False)
+                w = w / w.mean(dim=(2, 3), keepdim=True).clamp(min=1e-4)
+                return (d_map * w).mean()
+            return d_map.mean()
+
+    def _forward_joint(
+        self,
+        pred_01: torch.Tensor,
+        target_01: torch.Tensor,
+        action_map: torch.Tensor,
+        src_01: Optional[torch.Tensor] = None,
+        hat_z_0: Optional[torch.Tensor] = None,
+        z_tgt: Optional[torch.Tensor] = None,
+        detail_scale: float = 0.0,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        d = min(1.0, max(0.0, float(detail_scale)))
+
+        def _mix(fid_key: str, det_key: str, fid_def: float, det_def: float) -> float:
+            return (1.0 - d) * float(getattr(self.config, fid_key, fid_def)) + d * float(
+                getattr(self.config, det_key, det_def)
+            )
+
+        spatial_w = self._build_spatial_focus_weight(action_map)
+        loss_l1 = self.charbonnier_loss(pred_01, target_01, spatial_w)
+        w_l1 = _mix("JOINT_FID_L1_WEIGHT", "JOINT_DET_L1_WEIGHT", 1.0, 0.5)
+
+        if hat_z_0 is not None and z_tgt is not None:
+            loss_lat_full = self.latent_reconstruction_loss(
+                hat_z_0, z_tgt, spatial_weight=spatial_w, lowpass_only=False
+            )
+            loss_lat_lp = self.latent_reconstruction_loss(
+                hat_z_0, z_tgt, spatial_weight=spatial_w, lowpass_only=True
+            )
+            loss_latent = (1.0 - d) * loss_lat_full + d * loss_lat_lp
+        else:
+            loss_latent = pred_01.new_zeros((), dtype=torch.float32)
+        w_lat = _mix("JOINT_FID_LATENT_WEIGHT", "JOINT_DET_LATENT_WEIGHT", 0.25, 0.05)
+
+        loss_preserve = (
+            self.idle_preservation_loss(pred_01, src_01, action_map)
+            if src_01 is not None
+            else pred_01.new_zeros((), dtype=torch.float32)
+        )
+        w_pres = float(getattr(self.config, "LOSS_PRESERVE_WEIGHT", 0.50))
+
+        w_perc = _mix("JOINT_FID_LPIPS_WEIGHT", "JOINT_DET_LPIPS_WEIGHT", 0.5, 1.0)
+        loss_perc = (
+            self.lpips_loss(pred_01, target_01, spatial_weight=spatial_w)
+            if w_perc > 0.0
+            else pred_01.new_zeros((), dtype=torch.float32)
+        )
+
+        w_edge = _mix("JOINT_FID_EDGE_WEIGHT", "JOINT_DET_EDGE_WEIGHT", 0.25, 0.10)
+        loss_edge = (
+            self.edge_grad(pred_01, target_01, spatial_weight=spatial_w)
+            if w_edge > 0.0
+            else pred_01.new_zeros((), dtype=torch.float32)
+        )
+
+        total = w_l1 * loss_l1 + w_lat * loss_latent + w_pres * loss_preserve + w_perc * loss_perc + w_edge * loss_edge
+        metrics = {
+            "l1": float(loss_l1.detach().item()),
+            "lat": float(loss_latent.detach().item()),
+            "perc": float(loss_perc.detach().item()),
+            "edge": float(loss_edge.detach().item()),
+            "freq": float(loss_edge.detach().item()),
+            "pres": float(loss_preserve.detach().item()),
+            "csd": 0.0,
+            "d": d,
+            "total": float(total.detach().item()),
+        }
+        return total, metrics
+
     def forward(
         self,
         pred_01: torch.Tensor,
@@ -430,8 +617,19 @@ class ControllableRestorationLoss(nn.Module):
         z_tgt: Optional[torch.Tensor] = None,
         restorer_model: Optional[nn.Module] = None,
         run_csd: bool = True,
+        detail_scale: float = 0.0,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         stage = stage.lower()
+        if stage == "joint":
+            return self._forward_joint(
+                pred_01,
+                target_01,
+                action_map,
+                src_01=src_01,
+                hat_z_0=hat_z_0,
+                z_tgt=z_tgt,
+                detail_scale=float(detail_scale),
+            )
         is_detail_stage = stage == "semantic_stage"
         spatial_w = self._build_spatial_focus_weight(action_map)
 

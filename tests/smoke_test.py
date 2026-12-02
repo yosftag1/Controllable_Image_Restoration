@@ -69,6 +69,7 @@ def test_selective_pipeline():
     assert "deblur_motion" in cfg.DESTRUCTIVE_SKIP_ACTIONS and "super_resolution" in cfg.DESTRUCTIVE_SKIP_ACTIONS
     assert cfg.LOSS_PIXEL_STAGE_PERCEPTUAL_WEIGHT >= 0.30 and cfg.LOSS_PIXEL_STAGE_EDGE_WEIGHT > 0.0
     assert cfg.LOSS_EDGE_GRAD_WEIGHT > 0.0 and cfg.LOSS_GAN_WEIGHT > 0.0
+    assert cfg.TRAINING_MODE == "joint" and cfg.DISC_TYPE == "unet_pixel"
 
     pil_cfg = PilotConfig()
     assert pil_cfg.EPOCHS == 12 and pil_cfg.PIXEL_STAGE_EPOCHS == 8
@@ -294,7 +295,11 @@ def test_model_and_stages_mock():
     import threading
     import torch
     from config import DebugConfig
-    from losses.controllable_losses import ControllableRestorationLoss, DINOv2FeatureDiscriminator
+    from losses.controllable_losses import (
+        ControllableRestorationLoss,
+        DINOv2FeatureDiscriminator,
+        UNetPixelDiscriminatorSN,
+    )
     from models.controllable_restorer import ControllableRestorer
     from utils.semantic_mask import extract_one_click_semantic_mask
 
@@ -448,6 +453,52 @@ def test_model_and_stages_mock():
     )
     d_loss.backward()
     assert all(p.grad is not None for p in disc.parameters()), "All DINOv2-Disc head params must receive grads!"
+
+    # Joint Training Mode (Option A): fidelity (d=0.0) & detail (d=0.6) + UNetPixelDiscriminatorSN
+    model.set_training_stage("joint")
+    for d_test in (0.0, 0.6):
+        model.zero_grad(set_to_none=True)
+        out_j = model(src, act_map, tgt_01=tgt, fidelity_scale=1.0, detail_scale=d_test)
+        loss_j, metrics_j = loss_fn(
+            out_j["pred"],
+            tgt,
+            act_map,
+            stage="joint",
+            src_01=src,
+            hat_z_0=out_j["hat_z_0"],
+            hat_z_1=out_j["hat_z_1"],
+            z_tgt=out_j["z_tgt"],
+            restorer_model=model,
+            run_csd=False,
+            detail_scale=d_test,
+        )
+        assert torch.isfinite(loss_j) and metrics_j["perc"] > 0.0
+        _backward_on_worker_thread(loss_j)
+        model.clear_runtime_contexts()
+        if d_test > 0.0:
+            missing_joint_sem = [
+                n for n, p in model.named_parameters()
+                if any(p is gp for gp in groups["semantic_stage"]) and p.grad is None
+            ]
+            assert not missing_joint_sem, f"Unused semantic_stage params in joint mode at d={d_test}: {missing_joint_sem}"
+
+    pix_disc = UNetPixelDiscriminatorSN(num_feat=16)
+    fake_pix = torch.rand(2, 3, 64, 64, requires_grad=True)
+    gp_zero = pix_disc.compute_g_loss(fake_pix, detail_mask=one_det, clean_sample_mask=zero_clean)
+    gp_zero.backward()
+    assert float(fake_pix.grad.abs().max().item()) == 0.0, "Non-clean target must produce zero UNetPixel G gradient!"
+
+    fake_pix2 = torch.rand(2, 3, 64, 64, requires_grad=True)
+    gp_act = pix_disc.compute_g_loss(fake_pix2, detail_mask=one_det, clean_sample_mask=one_clean)
+    gp_act.backward()
+    assert float(fake_pix2.grad.abs().max().item()) > 0.0, "Clean active detail target must produce non-zero UNetPixel G gradient!"
+
+    pix_disc.zero_grad(set_to_none=True)
+    dp_loss, _, _ = UNetPixelDiscriminatorSN.compute_d_loss_with_module(
+        pix_disc, tgt, fake_pix2.detach(), detail_mask=one_det, clean_sample_mask=one_clean
+    )
+    dp_loss.backward()
+    assert all(p.grad is not None for p in pix_disc.parameters()), "All UNetPixelDiscriminatorSN params must receive grads!"
 
     # Signed Negative Slider & Zero-Action Exact Preservation Check
     model.eval()

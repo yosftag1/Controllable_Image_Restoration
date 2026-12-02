@@ -28,9 +28,9 @@ All control resides in a **7-Channel Spatial Control Overlay** $\mathbf{A}(y, x)
    - Disables blind unconditioned VAE encoder LoRA (`VAE_ENC_LORA_RANK = 0`).
    - Shuts down blurry/low-res/hazy encoder skips (`90–98%` off) for `deblur_motion`, `super_resolution`, and `dehaze` in **both** Stage 1 and Stage 2 so input blur never bleeds through.
    - Adds a Stage-2 `sem_branch`-only VAE Decoder LoRA (`r = 8`, zero at `detail_scale = 0.0` and zero on `denoise`/tone) for crisp 1–2px micro-edges.
-3. **Phase-Aligned Losses + Zero-VRAM Frozen DINOv2 Feature Discriminator (S3Diff / ADD Style)**:
-   - **Stage 1 (`pixel_stage`):** Charbonnier L1 + Latent L1 (`0.25`) + **un-blurred** VGG LPIPS (`0.35`) + **phase-aligned** Multi-Scale Sobel/Laplacian Edge Gradient L1 (`0.25`).
-   - **Stage 2 (`semantic_stage`, fixed `detail_scale = 1.0`):** Full+2×LP L1 + **True Covariance-Aware DISTS** (`0.80`) + Multi-Scale Edge Gradient L1 (`0.35`) + **Frozen DINOv2 Multi-Layer Feature Discriminator** (`0.15`), strictly masked to 100% fully restored (`s_tgt == 0`), crisp high-res clean photography ONLY.
+3. **Joint Single-Phase Training (`TRAINING_MODE = "joint"`), Real LPIPS & Full-Res U-Net Pixel Discriminator**:
+   - **Default (`joint`):** Trains pixel and semantic/detail LoRA adapters together from step 0 with per-step randomized `detail_scale` (`0.0` fidelity, `1.0` detail, and intermediate values), interpolating smoothly between fidelity losses (Charbonnier L1 + Latent + LPIPS + Edge Grad) and detail losses (lower L1 + low-pass Latent + strong real VGG-LPIPS + full-resolution Spectral-Norm U-Net Pixel Discriminator after `GAN_WARMUP_STEPS = 1500`). Best checkpoint selection uses `val_lpips`.
+   - **Legacy (`--training-mode staged`):** Still available to run Stage 1 (`pixel_stage`) followed by Stage 2 (`semantic_stage`).
 4. **Artifact-First, Dataset-Balanced Sampling & Single-to-Compound Curriculum**:
    - Samples by artifact budget first (Big 3 = 72%), then balances across datasets inside each artifact (`DIV2K` 45% / `Flickr2K` 35% / `OST` 20% for clean pool; per-subdataset balanced GoPro/HIDE/RealBlur + synthetic DIV2K for motion blur; `REUSE_PAIRED_CLEAN_FOR_SYNTH = False`).
    - Starts ~84% single-artifact -> ~62% single / 38% compound, boosts `denoise + deblur_motion` with demosaiced & noise-before-JPEG ISP noise, and explicitly trains the `"all"` preset (`16%` on both synthetic and real pairs).

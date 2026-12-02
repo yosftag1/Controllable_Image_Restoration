@@ -247,10 +247,12 @@ class Config:
     MULTI_GPU = True
     SEED = 42
 
-    # 2-Stage Training:
-    #   Stage 1 (Epochs 1..10):  Pixel Stage (1-Step SD-Turbo + LoRA-MoE: L1 + Latent + Un-blurred LPIPS + Edge Grad)
-    #   Stage 2 (Epochs 11..15): Semantic Stage (Fixed d=1.0: True DISTS + Edge Grad + Clean DINOv2 Feature Discriminator)
-    TRAINING_MODE = "staged"
+    # Training Mode:
+    #   "joint"  (Option A default): Train pixel + semantic/detail adapters jointly from step 0 with
+    #            per-step randomized detail_scale, fidelity<->detail loss interpolation, real LPIPS,
+    #            and full-resolution U-Net Pixel Discriminator (after GAN_WARMUP_STEPS).
+    #   "staged" (Legacy 2-Stage): Pixel Stage (Epochs 1..PIXEL_STAGE_EPOCHS) -> Semantic Stage.
+    TRAINING_MODE = "joint"
     EPOCHS = 15
     PIXEL_STAGE_EPOCHS = 10
 
@@ -272,10 +274,29 @@ class Config:
     LOSS_SEMANTIC_STAGE_LATENT_LP_WEIGHT = 0.10
     LOSS_PERCEPTUAL_WEIGHT = 0.80              # Un-blurred VGG + True Gaussian-Windowed DISTS (with covariance!)
     LOSS_EDGE_GRAD_WEIGHT = 0.35               # Phase-aligned multi-scale Sobel + Laplacian gradient L1
-    LOSS_GAN_WEIGHT = 0.15                     # Frozen DINOv2 Multi-Layer Feature Discriminator (clean HR targets ONLY!)
-    GAN_DISC_LR = 1.5e-4
-    GAN_WARMUP_STEPS = 50
-    DINO_DISC_MAX_SIZE = 252                   # 18x18 DINOv2 patch grid (fast & sharp on T4 VRAM)
+    LOSS_GAN_WEIGHT = 0.08                     # Adversarial weight (full-res U-Net pixel disc or DINOv2)
+    GAN_DISC_LR = 1e-4
+    GAN_WARMUP_STEPS = 1500                    # Opt steps before G gets adversarial loss (D still trains)
+    DINO_DISC_MAX_SIZE = 252                   # 18x18 DINOv2 patch grid (legacy DISC_TYPE="dino" only)
+
+    # Joint (Option A) detail_scale sampling per optimizer step: P(d=0), P(d=1), rest -> d ~ U(JOINT_D_MID_RANGE)
+    JOINT_D_ZERO_PROB = 0.40
+    JOINT_D_ONE_PROB = 0.40
+    JOINT_D_MID_RANGE = (0.25, 1.0)
+    # Fidelity recipe (d=0)
+    JOINT_FID_L1_WEIGHT = 1.0
+    JOINT_FID_LATENT_WEIGHT = 0.25
+    JOINT_FID_LPIPS_WEIGHT = 0.5
+    JOINT_FID_EDGE_WEIGHT = 0.25
+    # Detail recipe (d=1)
+    JOINT_DET_L1_WEIGHT = 0.5
+    JOINT_DET_LATENT_WEIGHT = 0.05             # low-pass latent anchor only
+    JOINT_DET_LPIPS_WEIGHT = 1.0
+    JOINT_DET_EDGE_WEIGHT = 0.10
+    JOINT_GAN_MIN_D = 0.25                     # GAN (G and D) only on steps with d >= this
+    USE_REAL_LPIPS = True
+    DISC_TYPE = "unet_pixel"                   # "unet_pixel" (full-res) or "dino" (legacy 252px DINOv2 heads)
+    DISC_NUM_FEAT = 64
     LOSS_CSD_WEIGHT = 0.0
     CSD_EVERY_N_STEPS = 4
     CSD_CFG_SCALE = 5.0
@@ -314,6 +335,7 @@ class DebugConfig(Config):
     EPOCHS = 2
     PIXEL_STAGE_EPOCHS = 1
     CURRICULUM_WARMUP_EPOCHS = 0
+    GAN_WARMUP_STEPS = 0
     MIN_STEPS_PER_EPOCH = 0
     PATCH_SIZE = 128
     BATCH_SIZE = 2
