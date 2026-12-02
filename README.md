@@ -24,6 +24,7 @@ All control resides in a **7-Channel Spatial Control Overlay** $\mathbf{A}(y, x)
 1. **1-Step ADD-Distilled `SD-Turbo` (`t = 499`) + Routed Specialist LoRA-MoE**:
    - Uses the exact single-step `DDPMScheduler` `pred_original_sample` formulation (`z_in = z_src` at unit variance, $\hat{z}_0 = (z_{\text{src}} - \sqrt{1-\bar{\alpha}_t}\hat{\epsilon})/\sqrt{\bar{\alpha}_t}$ at SD-Turbo's native ADD midpoint `t = 499`).
    - Shared Base LoRA (`lin=16, conv=12`) + 3 additive slider-routed specialists (`motion_deconv r=12`, `sr_detail r=12`, `clean_atmos r=8`) eliminate gradient conflicts between denoising and high-frequency deconvolution/SR.
+   - LoRA branches run fused (`FUSED_LORA = True`, set env `LORA_FUSED=0` to fall back) and default training crop is 320 px (pass `--patch-size 384` for the previous size).
 2. **Destructive-Skip Shutdown + Detail-Gated VAE Decoder LoRA**:
    - Disables blind unconditioned VAE encoder LoRA (`VAE_ENC_LORA_RANK = 0`).
    - Shuts down blurry/low-res/hazy encoder skips (`90–98%` off) for `deblur_motion`, `super_resolution`, and `dehaze` in **both** Stage 1 and Stage 2 so input blur never bleeds through.

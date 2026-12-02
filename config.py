@@ -44,6 +44,7 @@ class Config:
     }
 
     # Shared Base Pixel LoRA + Additive Slider-Routed Specialist Experts (no task interference!)
+    FUSED_LORA = True
     UNET_LORA_RANK = 16
     UNET_LORA_ALPHA = 16.0
     UNET_CONV_LORA_RANK = 12
@@ -233,8 +234,8 @@ class Config:
     LOG_DIR = "./logs"
     CHECKPOINT_DIR = "./checkpoints"
 
-    # Train near SD-Turbo's native resolution (configurable via --patch-size 256/384/512 and --grad-accum)
-    PATCH_SIZE = 384
+    # 320 default for 2x T4 speed; --patch-size 384/512 still supported
+    PATCH_SIZE = 320
     BATCH_SIZE = 4        # Per-optimizer micro-batch across all GPUs (2/GPU on 2x T4 -> fits 384px & 512px cleanly!)
     GRAD_ACCUM_STEPS = 2  # Effective global batch size = BATCH_SIZE * GRAD_ACCUM_STEPS = 8
     NUM_WORKERS = 4
@@ -313,7 +314,7 @@ class Config:
     INLINE_IMAGE_MAX_WIDTH = 2000
     VAL_EPOCH_INTERVAL = 1
     EVAL_IMAGE_COUNT = 4
-    EVAL_SWEEP_CROP_SIZE = 384
+    EVAL_SWEEP_CROP_SIZE = 320
 
 
 class PilotConfig(Config):

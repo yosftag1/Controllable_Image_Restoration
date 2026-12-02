@@ -33,6 +33,7 @@ from .lora_layers import (
     inject_generator_dual_lora,
     resolve_expert_specs,
     set_generator_lora_state,
+    set_lora_fusion,
 )
 from .semantic_encoder import SemanticEncoder, load_hf_public_safe
 from .skip_vae import SkipConnectedVAE, _MockTinyVAE
@@ -440,6 +441,7 @@ class ControllableRestorer(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        set_lora_fusion(bool(getattr(config, "FUSED_LORA", True)))
         backbone_key = config.GENERATOR_BACKBONE.lower()
 
         self.semantic_encoder = SemanticEncoder(config)

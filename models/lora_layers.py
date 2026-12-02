@@ -12,11 +12,21 @@ Provides:
 
 from contextlib import contextmanager
 import math
+import os
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+_LORA_FUSED = os.environ.get("LORA_FUSED", "1") != "0"
+
+
+def set_lora_fusion(enabled: bool) -> None:
+    """Toggle fused (concatenated) LoRA-MoE branch execution (identical math, far fewer kernels)."""
+    global _LORA_FUSED
+    _LORA_FUSED = bool(enabled)
 
 
 def infer_module_dtype(mod: nn.Module, fallback: torch.dtype = torch.float32) -> torch.dtype:
@@ -358,6 +368,49 @@ class _LoRABranch(nn.Module):
         return self.up(self.down(x_in)) * self.scaling
 
 
+def _fused_linear_lora(x: torch.Tensor, branches) -> torch.Tensor:
+    """Fused multi-branch linear LoRA: one down matmul, per-branch scaling, one up matmul."""
+    if len(branches) == 1:
+        w_down = branches[0][0].down.weight
+        w_up = branches[0][0].up.weight
+    else:
+        w_down = torch.cat([b.down.weight for b, _ in branches], dim=0)
+        w_up = torch.cat([b.up.weight for b, _ in branches], dim=1)
+    x_in = x if torch.is_autocast_enabled() else x.to(w_down.dtype)
+    h = F.linear(x_in, w_down)
+    ranks = [int(b.down.weight.shape[0]) for b, _ in branches]
+    chunks = h.split(ranks, dim=-1)
+    scaled = [
+        c * (coef if isinstance(coef, float) else coef.to(c.dtype))
+        for c, (_, coef) in zip(chunks, branches)
+    ]
+    h = scaled[0] if len(scaled) == 1 else torch.cat(scaled, dim=-1)
+    return F.linear(h, w_up)
+
+
+def _fused_conv_lora(x: torch.Tensor, branches, target_hw) -> torch.Tensor:
+    """Fused multi-branch Conv2d LoRA: one down conv, per-branch scaling, one 1x1 up conv."""
+    d0 = branches[0][0].down
+    if len(branches) == 1:
+        w_down = d0.weight
+        w_up = branches[0][0].up.weight
+    else:
+        w_down = torch.cat([b.down.weight for b, _ in branches], dim=0)
+        w_up = torch.cat([b.up.weight for b, _ in branches], dim=1)
+    x_in = x if torch.is_autocast_enabled() else x.to(w_down.dtype)
+    h = F.conv2d(x_in, w_down, None, d0.stride, d0.padding, d0.dilation)
+    if h.shape[-2:] != tuple(target_hw):
+        h = F.interpolate(h, size=target_hw, mode="bilinear", align_corners=False)
+    ranks = [int(b.down.weight.shape[0]) for b, _ in branches]
+    chunks = h.split(ranks, dim=1)
+    scaled = [
+        c * (coef if isinstance(coef, float) else coef.to(c.dtype))
+        for c, (_, coef) in zip(chunks, branches)
+    ]
+    h = scaled[0] if len(scaled) == 1 else torch.cat(scaled, dim=1)
+    return F.conv2d(h, w_up)
+
+
 class DualLoRALinear(nn.Module):
     """Frozen nn.Linear wrapped with Shared Base LoRA + optional Specialists + Task-Routed Semantic LoRA."""
 
@@ -426,12 +479,14 @@ class DualLoRALinear(nn.Module):
     def bias(self) -> Optional[torch.Tensor]:
         return self.base.bias
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.base(x)
-        lam_pix, lam_sem, spatial_map = _get_generator_lora_state(x.device)
-        if abs(lam_pix) < 1e-6 and abs(lam_sem) < 1e-6:
-            return out
-
+    def _forward_unfused(
+        self,
+        x: torch.Tensor,
+        out: torch.Tensor,
+        lam_pix: float,
+        lam_sem: float,
+        spatial_map: Optional[torch.Tensor],
+    ) -> torch.Tensor:
         skip_zero_branches = not (self.training and torch.is_grad_enabled())
         delta = None
         if abs(lam_pix) >= 1e-6 and (self.shared_branch is not None or len(self.pix_experts) > 0):
@@ -461,6 +516,41 @@ class DualLoRALinear(nn.Module):
                 sem_d = float(lam_sem) * self.sem_branch(x)
                 delta = sem_d if delta is None else (delta + sem_d)
         return out if delta is None else (out + delta.to(out.dtype))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base(x)
+        lam_pix, lam_sem, spatial_map = _get_generator_lora_state(x.device)
+        if abs(lam_pix) < 1e-6 and abs(lam_sem) < 1e-6:
+            return out
+        if not _LORA_FUSED:
+            return self._forward_unfused(x, out, lam_pix, lam_sem, spatial_map)
+
+        skip_zero_branches = not (self.training and torch.is_grad_enabled())
+        branches = []
+        if abs(lam_pix) >= 1e-6:
+            if self.shared_branch is not None:
+                branches.append((self.shared_branch, float(lam_pix) * self.shared_branch.scaling))
+            for ename, expert in self.pix_experts.items():
+                route_w = _compute_linear_expert_route(
+                    spatial_map, self.expert_indices[ename], tuple(x.shape), x.device
+                )
+                if skip_zero_branches and float(route_w.max().item()) < 1e-6:
+                    continue
+                branches.append((expert, route_w * (float(lam_pix) * expert.scaling)))
+
+        if self.sem_branch is not None and abs(lam_sem) >= 1e-6:
+            if self.sem_indices and spatial_map is not None:
+                sem_route = _compute_linear_expert_route(
+                    spatial_map, self.sem_indices, tuple(x.shape), x.device
+                )
+                if not (skip_zero_branches and float(sem_route.max().item()) < 1e-6):
+                    branches.append((self.sem_branch, sem_route * (float(lam_sem) * self.sem_branch.scaling)))
+            else:
+                branches.append((self.sem_branch, float(lam_sem) * self.sem_branch.scaling))
+
+        if not branches:
+            return out
+        return out + _fused_linear_lora(x, branches).to(out.dtype)
 
 
 class DualLoRAConv2d(nn.Module):
@@ -546,12 +636,14 @@ class DualLoRAConv2d(nn.Module):
     def bias(self) -> Optional[torch.Tensor]:
         return self.base.bias
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.base(x)
-        lam_pix, lam_sem, spatial_map = _get_generator_lora_state(x.device)
-        if abs(lam_pix) < 1e-6 and abs(lam_sem) < 1e-6:
-            return out
-
+    def _forward_unfused(
+        self,
+        x: torch.Tensor,
+        out: torch.Tensor,
+        lam_pix: float,
+        lam_sem: float,
+        spatial_map: Optional[torch.Tensor],
+    ) -> torch.Tensor:
         skip_zero_branches = not (self.training and torch.is_grad_enabled())
         target_hw = (out.shape[-2], out.shape[-1])
         bsz = out.shape[0]
@@ -587,6 +679,43 @@ class DualLoRAConv2d(nn.Module):
                 sem_d = float(lam_sem) * self.sem_branch(x)
                 delta = sem_d if delta is None else (delta + sem_d)
         return out if delta is None else (out + delta.to(out.dtype))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base(x)
+        lam_pix, lam_sem, spatial_map = _get_generator_lora_state(x.device)
+        if abs(lam_pix) < 1e-6 and abs(lam_sem) < 1e-6:
+            return out
+        if not _LORA_FUSED:
+            return self._forward_unfused(x, out, lam_pix, lam_sem, spatial_map)
+
+        skip_zero_branches = not (self.training and torch.is_grad_enabled())
+        target_hw = (out.shape[-2], out.shape[-1])
+        bsz = out.shape[0]
+        branches = []
+        if abs(lam_pix) >= 1e-6:
+            if self.shared_branch is not None:
+                branches.append((self.shared_branch, float(lam_pix) * self.shared_branch.scaling))
+            for ename, expert in self.pix_experts.items():
+                route_2d = _compute_conv_expert_route(
+                    spatial_map, self.expert_indices[ename], target_hw, bsz, out.device
+                )
+                if skip_zero_branches and float(route_2d.max().item()) < 1e-6:
+                    continue
+                branches.append((expert, route_2d * (float(lam_pix) * expert.scaling)))
+
+        if self.sem_branch is not None and abs(lam_sem) >= 1e-6:
+            if self.sem_indices and spatial_map is not None:
+                sem_route = _compute_conv_expert_route(
+                    spatial_map, self.sem_indices, target_hw, bsz, out.device
+                )
+                if not (skip_zero_branches and float(sem_route.max().item()) < 1e-6):
+                    branches.append((self.sem_branch, sem_route * (float(lam_sem) * self.sem_branch.scaling)))
+            else:
+                branches.append((self.sem_branch, float(lam_sem) * self.sem_branch.scaling))
+
+        if not branches:
+            return out
+        return out + _fused_conv_lora(x, branches, target_hw).to(out.dtype)
 
 
 def _set_submodule(root: nn.Module, dotted_name: str, new_module: nn.Module):

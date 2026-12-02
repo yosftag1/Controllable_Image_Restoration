@@ -64,7 +64,8 @@ def test_selective_pipeline():
     assert len(cfg.LORA_EXPERT_SPECS) == 3
     assert cfg.VAE_ENC_LORA_RANK == 0 and cfg.VAE_DEC_LORA_RANK == 8
     assert cfg.REUSE_PAIRED_CLEAN_FOR_SYNTH is False
-    assert cfg.PATCH_SIZE == 384 and cfg.GRAD_ACCUM_STEPS == 2
+    assert cfg.PATCH_SIZE == 320 and cfg.GRAD_ACCUM_STEPS == 2
+    assert cfg.FUSED_LORA is True
     assert "denoise" not in cfg.DETAIL_ACTION_TYPES and "super_resolution" in cfg.DETAIL_ACTION_TYPES
     assert "deblur_motion" in cfg.DESTRUCTIVE_SKIP_ACTIONS and "super_resolution" in cfg.DESTRUCTIVE_SKIP_ACTIONS
     assert cfg.LOSS_PIXEL_STAGE_PERCEPTUAL_WEIGHT >= 0.30 and cfg.LOSS_PIXEL_STAGE_EDGE_WEIGHT > 0.0
@@ -528,6 +529,88 @@ def test_model_and_stages_mock():
     print("[PASS] 1-Step SD-Turbo, Routed LoRA-MoE, VAE-Dec LoRA, DINOv2-Disc & DDP gradients verified.")
 
 
+def test_lora_fusion_equivalence():
+    import copy
+    import torch
+    from models.lora_layers import DualLoRALinear, DualLoRAConv2d, generator_lora_context, set_lora_fusion
+
+    torch.manual_seed(0)
+    specs = [{"name": "a", "indices": (0,), "rank": 4}, {"name": "b", "indices": (1, 2), "rank": 3}]
+    amap = torch.rand(2, 3, 8, 8)
+    amap[:, 0, :, :4] = 0.0  # partially zero route
+    cases = [
+        (
+            DualLoRALinear(
+                torch.nn.Linear(16, 24),
+                rank=6,
+                alpha=6.0,
+                expert_specs=specs,
+                sem_rank=5,
+                sem_alpha=5.0,
+                sem_indices=(1,),
+            ),
+            torch.randn(2, 16, 16),  # 16 tokens -> 4x4 grid of the 8x8 map
+        ),
+        (
+            DualLoRAConv2d(
+                torch.nn.Conv2d(6, 10, 3, padding=1),
+                rank=6,
+                alpha=6.0,
+                expert_specs=specs,
+                sem_rank=5,
+                sem_alpha=5.0,
+                sem_indices=(1,),
+            ),
+            torch.randn(2, 6, 8, 8),
+        ),
+        (
+            DualLoRAConv2d(
+                torch.nn.Conv2d(6, 10, 3, stride=2, padding=1),
+                rank=6,
+                alpha=6.0,
+                expert_specs=specs,
+                sem_rank=5,
+                sem_alpha=5.0,
+                sem_indices=(1,),
+            ),
+            torch.randn(2, 6, 8, 8),
+        ),
+    ]
+    for mod, x in cases:
+        with torch.no_grad():
+            for n, p in mod.named_parameters():
+                if not n.startswith("base."):
+                    p.normal_(0.0, 0.1)
+        for lam_pix, lam_sem in ((1.0, 0.0), (0.7, 0.4), (0.0, 1.0)):
+            outs, grads = [], []
+            for fused in (False, True):
+                set_lora_fusion(fused)
+                m = copy.deepcopy(mod).train()
+                with generator_lora_context(
+                    lambda_pix=lam_pix, lambda_sem=lam_sem, device=torch.device("cpu"), spatial_action_map=amap
+                ):
+                    y = m(x)
+                    y.square().mean().backward()
+                outs.append(y.detach())
+                grads.append(
+                    {
+                        n: (p.grad.clone() if p.grad is not None else None)
+                        for n, p in m.named_parameters()
+                        if not n.startswith("base.")
+                    }
+                )
+            assert torch.allclose(outs[0], outs[1], atol=1e-5, rtol=1e-4), (
+                f"Fused LoRA output mismatch ({type(mod).__name__}, {lam_pix}, {lam_sem})"
+            )
+            for n in grads[0]:
+                g0, g1 = grads[0][n], grads[1][n]
+                assert (g0 is None) == (g1 is None), f"Grad presence mismatch on {n}"
+                if g0 is not None:
+                    assert torch.allclose(g0, g1, atol=1e-5, rtol=1e-4), f"Fused LoRA grad mismatch on {n}"
+    set_lora_fusion(True)
+    print("[PASS] Fused LoRA-MoE matches unfused outputs & gradients exactly.")
+
+
 if __name__ == "__main__":
     test_syntax_all_files()
     try:
@@ -541,6 +624,7 @@ if __name__ == "__main__":
     try:
         import torch  # noqa: F401
 
+        test_lora_fusion_equivalence()
         test_model_and_stages_mock()
     except ImportError as exc:
         print(f"[SKIP] PyTorch runtime check skipped in current env ({exc}).")
