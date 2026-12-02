@@ -829,6 +829,12 @@ def _build_train_loader(
     per_gpu_bsz = max(1, global_bsz // max(1, world_size))
     total_nw = int(config.NUM_WORKERS)
     nw = max(1, total_nw // max(1, world_size)) if total_nw > 0 else 0
+    if rank == 0:
+        print(
+            f"[DataLoader] os.cpu_count()={os.cpu_count()} | workers/rank={nw} | "
+            f"per_gpu_bsz={per_gpu_bsz} | prefetch={getattr(config, 'DATALOADER_PREFETCH_FACTOR', 4)}",
+            flush=True,
+        )
 
     max_opt_steps = int(getattr(config, "MAX_STEPS_PER_EPOCH", 0) or 0)
     min_opt_steps = int(getattr(config, "MIN_STEPS_PER_EPOCH", 0) or 0) if not is_debug else 0
@@ -1284,6 +1290,9 @@ def train(
             sample_every = max(0, int(getattr(config, "SAMPLE_EVERY_N_STEPS", 500)))
             step_width = max(4, len(str(num_opt_steps)))
             epoch_start_t = time.perf_counter()
+            t_data_wait = 0.0
+            t_compute = 0.0
+            t_prev_end = time.perf_counter()
 
             pbar = (
                 tqdm(
@@ -1309,6 +1318,8 @@ def train(
             opt_step_idx = 0
 
             for micro_idx, batch in enumerate(pbar, start=1):
+                t_batch_ready = time.perf_counter()
+                t_data_wait += t_batch_ready - t_prev_end
                 is_sync_step = (micro_idx % grad_accum == 0) or (micro_idx == num_micro)
                 cur_accum_div = (
                     grad_accum
@@ -1484,6 +1495,7 @@ def train(
                 del out, pred_detached
                 for k, v in metrics.items():
                     running[k] = running.get(k, 0.0) + v
+                t_compute += time.perf_counter() - t_batch_ready
 
                 if is_sync_step and is_main and (
                     opt_step_idx == 1 or opt_step_idx % log_interval == 0 or opt_step_idx == num_opt_steps
@@ -1499,6 +1511,8 @@ def train(
                         eta_str = _format_duration(sec_per_it * (num_opt_steps - opt_step_idx))
                         pct = 100.0 * opt_step_idx / max(1, num_opt_steps)
                         cur_lr = optimizer.param_groups[-1]["lr"]
+                        tot_t = max(1e-6, t_data_wait + t_compute)
+                        timing_str = f"data_wait={100.0 * t_data_wait / tot_t:4.1f}% ({t_data_wait / max(1, micro_idx):.2f}s/mb)"
                         avg_l1 = running.get("l1", 0.0) / micro_idx
                         avg_lat = running.get("lat", 0.0) / micro_idx
                         avg_perc = running.get("perc", 0.0) / micro_idx
@@ -1524,7 +1538,7 @@ def train(
                         print(
                             f"[Epoch {epoch:03d}/{config.EPOCHS} | {stage}] "
                             f"{opt_step_idx:0{step_width}d}/{num_opt_steps} ({pct:5.1f}%) | "
-                            f"{loss_parts} | lr={cur_lr:.2e} | {rate_str} ETA {eta_str} | {gpu_str}",
+                            f"{loss_parts} | {timing_str} | lr={cur_lr:.2e} | {rate_str} ETA {eta_str} | {gpu_str}",
                             flush=True,
                         )
 
@@ -1550,6 +1564,7 @@ def train(
                         _emit_inline_sweep(preview_path, caption=f"{cap_str} | {row_summary}", config=config)
                     if is_ddp:
                         dist.barrier()
+                t_prev_end = time.perf_counter()
 
             if scheduler is not None:
                 scheduler.step()
