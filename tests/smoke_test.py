@@ -240,10 +240,14 @@ def test_selective_pipeline():
         ds_cfg.VAL_DATASET_PATH = str(val_root)
         train_ds = create_controllable_dataset(ds_cfg, is_train=True, verbose=False)
         val_ds = create_controllable_dataset(ds_cfg, is_train=False, verbose=False)
-        assert len(train_ds.paired_records) == 2 and len(val_ds) == 1
+        assert len(train_ds.paired_records) == 1 and len(val_ds) == 1, "HIDE test split must not be used for training"
         assert len(train_ds.image_paths) == 7, f"Paired GoPro/HIDE sharp frames must NOT leak into clean pool! Got {len(train_ds.image_paths)}"
         assert set(train_ds.clean_buckets.keys()) == {"div2k", "flickr2k", "ost"}
-        assert set(train_ds.paired_buckets.keys()) == {"gopro", "hide"}
+        assert set(train_ds.paired_buckets.keys()) == {"gopro"}
+        ds_cfg.PAIRED_ALLOW_EVAL_SPLIT_FOR_TRAIN = True
+        train_ds2 = create_controllable_dataset(ds_cfg, is_train=True, verbose=False)
+        assert set(train_ds2.paired_buckets.keys()) == {"gopro", "hide"}
+        ds_cfg.PAIRED_ALLOW_EVAL_SPLIT_FOR_TRAIN = False
         # DIV2K must have higher sampling probability than OST despite 5x fewer OST images!
         div_i = train_ds._clean_bucket_names.index("div2k")
         ost_i = train_ds._clean_bucket_names.index("ost")
@@ -611,6 +615,58 @@ def test_lora_fusion_equivalence():
     print("[PASS] Fused LoRA-MoE matches unfused outputs & gradients exactly.")
 
 
+def test_text_and_pair_discovery():
+    import tempfile
+    import cv2
+    import numpy as np
+    from config import Config, apply_detail_finetune_overrides
+    from data.selective_dataset import (
+        ControllableRestorationDataset,
+        _infer_paired_dataset_bucket,
+        discover_paired_blur_datasets,
+        render_text_overlay,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dblur = Path(tmp) / "DBlur"
+        for sub, split, fname in (
+            ("Gopro", "train", "a.png"),
+            ("HIDE", "test", "b.png"),
+            ("TextOCR", "train", "c.png"),
+            ("TextOCR", "validation", "d.png"),
+            ("Helen", "train", "e.png"),
+        ):
+            (dblur / sub / split / "blur").mkdir(parents=True, exist_ok=True)
+            (dblur / sub / split / "sharp").mkdir(parents=True, exist_ok=True)
+            img = np.full((64, 64, 3), 120, dtype=np.uint8)
+            cv2.imwrite(str(dblur / sub / split / "blur" / fname), img)
+            cv2.imwrite(str(dblur / sub / split / "sharp" / fname), img)
+
+        pairs = discover_paired_blur_datasets(str(dblur), "deblur_motion", is_train=True)
+        names = [bp.name for bp, _sp, _ch in pairs]
+        assert names == ["a.png", "c.png"], f"Expected only Gopro/train & TextOCR/train, got {names}"
+        buckets = {_infer_paired_dataset_bucket(bp) for bp, _sp, _ch in pairs}
+        assert buckets == {"gopro", "textocr"}, f"Unexpected paired buckets: {buckets}"
+
+    gray = np.full((320, 320, 3), 128, dtype=np.uint8)
+    rng = np.random.default_rng(7)
+    overlaid = render_text_overlay(gray, rng=rng)
+    assert overlaid.shape == gray.shape and overlaid.dtype == np.uint8
+    assert not np.array_equal(overlaid, gray), "render_text_overlay should draw visible text onto gray image"
+
+    patch = np.arange(32 * 32 * 3, dtype=np.uint8).reshape(32, 32, 3)
+    for _ in range(10):
+        no_flip = ControllableRestorationDataset._augment_crop_pair(patch, allow_geom=False)
+        assert np.array_equal(no_flip, patch), "allow_geom=False must preserve text orientation exactly"
+
+    cfg = Config()
+    assert cfg.FINETUNE_DETAIL is False and cfg.PAIRED_ALLOW_EVAL_SPLIT_FOR_TRAIN is False
+    apply_detail_finetune_overrides(cfg)
+    assert cfg.FINETUNE_DETAIL is True
+    assert cfg.LOSS_GAN_WEIGHT == cfg.FT_GAN_WEIGHT
+    print("[PASS] TextOCR/GoPro discovery, Helen/HIDE filtering, render_text_overlay & no-flip text aug verified.")
+
+
 if __name__ == "__main__":
     test_syntax_all_files()
     try:
@@ -618,6 +674,7 @@ if __name__ == "__main__":
         import cv2    # noqa: F401
 
         test_selective_pipeline()
+        test_text_and_pair_discovery()
     except ImportError as exc:
         print(f"[SKIP] NumPy/OpenCV check skipped in current env ({exc}).")
 

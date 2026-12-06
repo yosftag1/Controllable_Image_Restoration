@@ -51,7 +51,7 @@ PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from config import Config, DebugConfig, PilotConfig
+from config import Config, DebugConfig, PilotConfig, apply_detail_finetune_overrides
 from data.selective_dataset import (
     SelectiveDegradationPipeline,
     create_controllable_dataset,
@@ -167,7 +167,16 @@ def build_stage_optimizer(raw_model: ControllableRestorer, stage: str, config: C
     groups = raw_model.get_stage_parameter_groups()
 
     param_groups = []
-    if stage == "pixel_stage":
+    if getattr(config, "FINETUNE_DETAIL", False) and stage == "joint":
+        sem_lr = float(getattr(config, "FT_SEM_LR", 3e-5))
+        pix_lr = float(getattr(config, "FT_PIXEL_LR", 5e-6))
+        param_groups.append({"params": groups["semantic_stage"], "lr": sem_lr})
+        if pix_lr > 0.0:
+            param_groups.append({"params": groups["pixel_stage"], "lr": pix_lr})
+        else:
+            for p in groups["pixel_stage"]:
+                p.requires_grad = False
+    elif stage == "pixel_stage":
         param_groups.append({"params": groups["pixel_stage"], "lr": config.LEARNING_RATE})
     elif stage == "semantic_stage":
         param_groups.append({"params": groups["semantic_stage"], "lr": config.LEARNING_RATE * 1.25})
@@ -1028,7 +1037,13 @@ def train(
                 adapter_state = ckpt.get("trainable_state_dict") or ckpt.get("model_state_dict")
                 if adapter_state is not None:
                     missing_keys, unexpected_keys = raw_model.load_trainable_state_dict(adapter_state)
-                    if is_main and (missing_keys or unexpected_keys):
+                    if is_main and getattr(config, "FINETUNE_DETAIL", False) and missing_keys:
+                        print(
+                            f"[WARNING][FineTune] Missing adapter keys on load "
+                            f"(missing={len(missing_keys)}): {missing_keys[:8]}",
+                            flush=True,
+                        )
+                    elif is_main and (missing_keys or unexpected_keys):
                         print(
                             f"[Warning] Partial adapter match on resume "
                             f"(missing={len(missing_keys)}, unexpected={len(unexpected_keys)}).",
@@ -1072,6 +1087,19 @@ def train(
                 if eff_extra is not None:
                     config.EPOCHS = last_epoch + max(1, int(eff_extra))
                     resumed_sched_state = None
+
+                if getattr(config, "FINETUNE_DETAIL", False):
+                    resumed_opt_state = None
+                    resumed_sched_state = None
+                    resumed_disc_state = None
+                    resumed_disc_opt_state = None
+                    best_stage_score = -1e9
+                    if is_main:
+                        print(
+                            f"[FineTune] detail+text fine-tune from epoch {last_epoch}: "
+                            f"fresh optimizer, fresh discriminator, {config.EPOCHS - last_epoch} epochs",
+                            flush=True,
+                        )
 
                 if resumed_stage != determine_epoch_stage(start_epoch, config):
                     resumed_opt_state = None
@@ -1167,7 +1195,12 @@ def train(
                     stage_rem = max(1, config.PIXEL_STAGE_EPOCHS - epoch + 1)
                 else:
                     stage_rem = max(1, config.EPOCHS - epoch + 1)
-                scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=stage_rem, eta_min=1e-5)
+                if getattr(config, "FINETUNE_DETAIL", False):
+                    min_lr = min(pg["lr"] for pg in optimizer.param_groups)
+                    eta_min = float(getattr(config, "FT_ETA_MIN_RATIO", 0.1)) * min_lr
+                else:
+                    eta_min = 1e-5
+                scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=stage_rem, eta_min=eta_min)
                 if device.type == "cuda":
                     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
@@ -1781,6 +1814,17 @@ def main():
     parser.add_argument("--no-inline-images", action="store_true", help="Disable inline sweep image display in Kaggle/Jupyter")
     parser.add_argument("--tqdm", action="store_true", help="Use interactive tqdm progress bar instead of line logs")
     parser.add_argument(
+        "--finetune-detail",
+        action="store_true",
+        help="Resume from an existing checkpoint to fine-tune detail & text restoration",
+    )
+    parser.add_argument(
+        "--ft-pixel-lr",
+        type=float,
+        default=None,
+        help="Pixel-group LR during --finetune-detail (0 freezes fidelity path)",
+    )
+    parser.add_argument(
         "--profile",
         action="store_true",
         help="Print per-phase GPU timing breakdown (fwd/loss/gan/bwd/opt/disc)",
@@ -1874,6 +1918,23 @@ def main():
     if args.profile:
         config.PROFILE_PHASES = True
 
+    if args.finetune_detail:
+        if not args.resume:
+            raise ValueError("--finetune-detail requires --resume pointing to an existing checkpoint (e.g. model_best.pt).")
+        apply_detail_finetune_overrides(config)
+        if args.ft_pixel_lr is not None:
+            config.FT_PIXEL_LR = max(0.0, float(args.ft_pixel_lr))
+        if not args.checkpoint_dir:
+            config.CHECKPOINT_DIR = os.path.join(config.CHECKPOINT_DIR, "finetune_detail")
+        if not args.log_dir:
+            config.LOG_DIR = os.path.join(config.LOG_DIR, "finetune_detail")
+        if args.gan_weight is not None:
+            config.LOSS_GAN_WEIGHT = max(0.0, float(args.gan_weight))
+
+    eff_extra_epochs = args.extra_epochs
+    if args.finetune_detail and eff_extra_epochs is None and args.epochs is None:
+        eff_extra_epochs = int(getattr(config, "FT_EXTRA_EPOCHS", 4))
+
     in_ddp_worker = "LOCAL_RANK" in os.environ and "RANK" in os.environ
     if not in_ddp_worker and not args.no_ddp and config.MULTI_GPU and config.DEVICE == "cuda":
         visible_gpus = _detect_visible_gpu_count()
@@ -1887,7 +1948,7 @@ def main():
         debug=args.debug,
         batch_size_overridden=(args.batch_size is not None),
         speedrun=args.speedrun,
-        extra_epochs=args.extra_epochs,
+        extra_epochs=eff_extra_epochs,
         remaining_pixel_epochs=args.remaining_pixel_epochs,
         epochs_overridden=(args.epochs is not None),
         pixel_epochs_overridden=(args.pixel_epochs is not None),

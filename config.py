@@ -316,6 +316,31 @@ class Config:
     EVAL_IMAGE_COUNT = 4
     EVAL_SWEEP_CROP_SIZE = 320
 
+    # -------------------------------------------------------------------------
+    # 6. Detail + Text Fine-Tune (resume from model_best.pt)
+    # -------------------------------------------------------------------------
+    FINETUNE_DETAIL = False          # enabled by --finetune-detail
+    FT_EXTRA_EPOCHS = 4
+    FT_SEM_LR = 3e-5                 # unet_sem_lora + vae_sem_lora (detail branch)
+    FT_PIXEL_LR = 5e-6               # pixel group (0.0 => fully frozen, d=0 output bit-identical)
+    FT_ETA_MIN_RATIO = 0.1           # cosine eta_min = ratio * min(active lrs)
+    FT_D_ZERO_PROB = 0.20
+    FT_D_ONE_PROB = 0.60
+    FT_DET_L1_WEIGHT = 0.20
+    FT_DET_LATENT_WEIGHT = 0.02
+    FT_DET_LPIPS_WEIGHT = 1.0
+    FT_DET_EDGE_WEIGHT = 0.10
+    FT_GAN_WEIGHT = 0.25
+    FT_GAN_WARMUP_STEPS = 400        # D re-initialised (model_best.pt has no disc state) -> D-only warmup
+    FT_GAN_MIN_D = 0.5
+    # Text data (train only)
+    TEXT_PAIR_PROB = 0.12            # real TextOCR blur/sharp pair
+    TEXT_CLEAN_PROB = 0.10           # TextOCR sharp image -> synthetic degradation pipeline
+    TEXT_RENDER_PROB = 0.06          # render synthetic text onto a normal clean crop
+    TEXT_FT_ONLY = True              # text sampling probs only active when FINETUNE_DETAIL
+    JOINT_DET_L1_LOWPASS = True      # detail-end L1 on 2x low-passed images (applies only when FINETUNE_DETAIL)
+    PAIRED_ALLOW_EVAL_SPLIT_FOR_TRAIN = False  # never train on HIDE/RealBlur_J test-only sets
+
 
 class PilotConfig(Config):
     """Balanced ~3.5-hour 1-step SD-Turbo preset (`--pilot` / `--5h`) for Kaggle 2x T4 (8 pixel + 4 semantic epochs)."""
@@ -349,3 +374,18 @@ class DebugConfig(Config):
     SAMPLE_EVERY_N_STEPS = 0
     EVAL_IMAGE_COUNT = 1
     EVAL_SWEEP_CROP_SIZE = 128
+
+
+def apply_detail_finetune_overrides(config: Config) -> None:
+    """Apply detail + text fine-tune overrides without touching fidelity (d=0) weights."""
+    config.FINETUNE_DETAIL = True
+    config.TRAINING_MODE = "joint"
+    config.JOINT_D_ZERO_PROB = float(getattr(config, "FT_D_ZERO_PROB", 0.20))
+    config.JOINT_D_ONE_PROB = float(getattr(config, "FT_D_ONE_PROB", 0.60))
+    config.JOINT_DET_L1_WEIGHT = float(getattr(config, "FT_DET_L1_WEIGHT", 0.20))
+    config.JOINT_DET_LATENT_WEIGHT = float(getattr(config, "FT_DET_LATENT_WEIGHT", 0.02))
+    config.JOINT_DET_LPIPS_WEIGHT = float(getattr(config, "FT_DET_LPIPS_WEIGHT", 1.0))
+    config.JOINT_DET_EDGE_WEIGHT = float(getattr(config, "FT_DET_EDGE_WEIGHT", 0.10))
+    config.LOSS_GAN_WEIGHT = float(getattr(config, "FT_GAN_WEIGHT", 0.25))
+    config.GAN_WARMUP_STEPS = int(getattr(config, "FT_GAN_WARMUP_STEPS", 400))
+    config.JOINT_GAN_MIN_D = float(getattr(config, "FT_GAN_MIN_D", 0.5))

@@ -1200,9 +1200,191 @@ def _infer_clean_dataset_bucket(path: Path) -> str:
     return path.parent.name.lower() or "default"
 
 
+_CACHED_TEXT_FONTS: Optional[List[str]] = None
+_TEXT_OVERLAY_WORDS = (
+    "SALE", "OPEN", "EXIT", "STOP", "MENU", "CAFE", "PARK", "24/7",
+    "Street", "Avenue", "Market", "Hotel", "Bank", "Station", "Enter", "Closed",
+    "Price", "Fresh", "Coffee", "Express", "North", "South", "Floor", "Room",
+    "Hours", "Today", "Save", "Free", "Fast", "Info", "Warning", "Caution",
+    "Danger", "Notice", "Office", "Shop", "Store", "Bakery", "Clinic", "Tech",
+    "Cloud", "Data", "Auto", "Service", "Repair", "Ticket", "Gate", "Bus",
+    "Train", "City", "Center", "Plaza", "Tower", "Square", "Corner", "Order",
+    "Pickup", "Check", "Test", "Label",
+)
+
+
+def _discover_text_fonts() -> List[str]:
+    global _CACHED_TEXT_FONTS
+    if _CACHED_TEXT_FONTS is not None:
+        return _CACHED_TEXT_FONTS
+    found: List[str] = []
+    search_roots = ["/usr/share/fonts", "/usr/share/fonts/truetype/dejavu"]
+    seen = set()
+    for root in search_roots:
+        if not os.path.exists(root):
+            continue
+        for cur_dir, _dirs, files in os.walk(root):
+            for fname in files:
+                if os.path.splitext(fname)[1].lower() in (".ttf", ".otf"):
+                    fpath = os.path.join(cur_dir, fname)
+                    if fpath not in seen:
+                        seen.add(fpath)
+                        found.append(fpath)
+    _CACHED_TEXT_FONTS = sorted(found)
+    return _CACHED_TEXT_FONTS
+
+
+def _load_pil_font(font_size: int, rng: np.random.Generator):
+    from PIL import ImageFont
+
+    fonts = _discover_text_fonts()
+    if fonts:
+        for _ in range(min(3, len(fonts))):
+            fpath = fonts[int(rng.integers(0, len(fonts)))]
+            try:
+                return ImageFont.truetype(fpath, size=font_size)
+            except Exception:
+                continue
+    try:
+        return ImageFont.load_default(size=font_size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _sample_text_lines(rng: np.random.Generator) -> List[str]:
+    n_lines = int(rng.integers(1, 6))
+    alnum = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz0123456789"
+    lines: List[str] = []
+    for _ in range(n_lines):
+        mode = int(rng.integers(0, 4))
+        if mode == 0:
+            n_words = int(rng.integers(1, 4))
+            words = [_TEXT_OVERLAY_WORDS[int(rng.integers(0, len(_TEXT_OVERLAY_WORDS)))] for _ in range(n_words)]
+            txt = " ".join(words)
+        elif mode == 1:
+            dollars = int(rng.integers(1, 199))
+            cents = int(rng.integers(0, 100))
+            txt = f"${dollars}.{cents:02d}" if rng.random() < 0.5 else f"{int(rng.integers(100, 999))}-{int(rng.integers(1000, 9999))}"
+        elif mode == 2:
+            if rng.random() < 0.5:
+                txt = f"{int(rng.integers(1, 13)):02d}/{int(rng.integers(1, 29)):02d}/{int(rng.integers(2018, 2028))}"
+            else:
+                k = int(rng.integers(3, 8))
+                txt = "".join(alnum[int(rng.integers(0, len(alnum)))] for _ in range(k))
+        else:
+            w1 = _TEXT_OVERLAY_WORDS[int(rng.integers(0, len(_TEXT_OVERLAY_WORDS)))]
+            k = int(rng.integers(2, 5))
+            code = "".join(alnum[int(rng.integers(0, len(alnum)))] for _ in range(k))
+            txt = f"{w1} {code}"
+
+        case_mode = int(rng.integers(0, 3))
+        if case_mode == 0:
+            txt = txt.upper()
+        elif case_mode == 1:
+            txt = txt.lower()
+        lines.append(txt)
+    return lines
+
+
+def render_text_overlay(img_u8: np.ndarray, rng: np.random.Generator = None) -> np.ndarray:
+    """Render realistic synthetic multi-line scene/UI text onto an HxWx3 uint8 image crop."""
+    if img_u8 is None or img_u8.ndim != 3 or img_u8.shape[2] != 3:
+        return img_u8
+    rng = rng or np.random.default_rng()
+    try:
+        from PIL import Image, ImageDraw
+
+        h, w = img_u8.shape[:2]
+        if h < 16 or w < 16:
+            return img_u8
+
+        base_rgba = Image.fromarray(img_u8, mode="RGB").convert("RGBA")
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        max_fs = 56 if min(h, w) >= 160 else max(12, min(h, w) // 3)
+        font_size = int(rng.integers(10, max(11, max_fs)))
+        font = _load_pil_font(font_size, rng)
+        lines = _sample_text_lines(rng)
+
+        bboxes = []
+        line_h = 0
+        max_w = 0
+        for ln in lines:
+            bb = draw.textbbox((0, 0), ln, font=font)
+            lw = max(1, bb[2] - bb[0])
+            lh = max(1, bb[3] - bb[1])
+            bboxes.append((lw, lh, bb[0], bb[1]))
+            max_w = max(max_w, lw)
+            line_h = max(line_h, lh)
+
+        pad_y = max(2, line_h // 4)
+        total_h = len(lines) * line_h + max(0, len(lines) - 1) * pad_y
+        margin_x = max(2, w // 16)
+        margin_y = max(2, h // 16)
+        x0 = int(rng.integers(0, max(1, w - min(max_w, w - margin_x))))
+        y0 = int(rng.integers(0, max(1, h - min(total_h, h - margin_y))))
+
+        x1_reg = min(w, x0 + max(8, max_w))
+        y1_reg = min(h, y0 + max(8, total_h))
+        region = img_u8[max(0, y0) : max(1, y1_reg), max(0, x0) : max(1, x1_reg)]
+        local_luma = float(region.mean()) if region.size > 0 else float(img_u8.mean())
+
+        use_box = float(rng.random()) < 0.5
+        if use_box:
+            box_pad = max(3, font_size // 4)
+            bx0 = max(0, x0 - box_pad)
+            by0 = max(0, y0 - box_pad)
+            bx1 = min(w - 1, x0 + max_w + box_pad)
+            by1 = min(h - 1, y0 + total_h + box_pad)
+            if float(rng.random()) < 0.5:
+                box_rgb = (int(rng.integers(210, 256)), int(rng.integers(210, 256)), int(rng.integers(210, 256)))
+                bg_luma = 235.0
+            else:
+                box_rgb = (int(rng.integers(0, 50)), int(rng.integers(0, 50)), int(rng.integers(0, 50)))
+                bg_luma = 25.0
+            box_alpha = 255 if float(rng.random()) < 0.5 else int(rng.integers(165, 240))
+            draw.rectangle([bx0, by0, bx1, by1], fill=(*box_rgb, box_alpha))
+            ref_luma = bg_luma
+        else:
+            ref_luma = local_luma
+
+        if float(rng.random()) < 0.8 or use_box:
+            if ref_luma >= 128.0:
+                hi = max(0, min(140, int(ref_luma - 95.0)))
+                text_rgb = (int(rng.integers(0, hi + 1)), int(rng.integers(0, hi + 1)), int(rng.integers(0, hi + 1)))
+            else:
+                lo = min(255, max(115, int(ref_luma + 95.0)))
+                text_rgb = (
+                    int(rng.integers(lo, 256)),
+                    int(rng.integers(lo, 256)),
+                    int(rng.integers(lo, 256)),
+                )
+        else:
+            text_rgb = (int(rng.integers(0, 256)), int(rng.integers(0, 256)), int(rng.integers(0, 256)))
+
+        cur_y = y0
+        for ln, (_lw, _lh, ox, oy) in zip(lines, bboxes):
+            draw.text((x0 - ox, cur_y - oy), ln, font=font, fill=(*text_rgb, 255))
+            cur_y += line_h + pad_y
+
+        if float(rng.random()) < 0.4:
+            angle = float(rng.uniform(-12.0, 12.0))
+            cx = min(w - 1, max(0, x0 + max_w // 2))
+            cy = min(h - 1, max(0, y0 + total_h // 2))
+            overlay = overlay.rotate(angle, resample=Image.BICUBIC, center=(cx, cy))
+
+        composed = Image.alpha_composite(base_rgba, overlay).convert("RGB")
+        return np.ascontiguousarray(np.asarray(composed, dtype=np.uint8))
+    except Exception:
+        return img_u8
+
+
 def _infer_paired_dataset_bucket(blur_path: Path) -> str:
-    """Classify a paired motion-blur record into its sub-dataset (`gopro`, `hide`, `realblur`, `blurdataset`, ...)."""
+    """Classify a paired motion-blur record into its sub-dataset (`textocr`, `gopro`, `hide`, `realblur`, `blurdataset`, ...)."""
     low = str(blur_path).replace("\\", "/").lower()
+    if "textocr" in low:
+        return "textocr"
     if "gopro" in low or "gopr" in low:
         return "gopro"
     if "hide" in low:
@@ -1265,7 +1447,18 @@ class ControllableRestorationDataset(_TorchDataset):
         for rec in self.paired_records:
             bkey = _infer_paired_dataset_bucket(Path(rec[0]))
             self.paired_buckets.setdefault(bkey, []).append(rec)
-        self._paired_bucket_names = sorted(self.paired_buckets.keys())
+        text_recs = self.paired_buckets.get("textocr", [])
+        self._text_pair_bucket = "textocr" if text_recs else None
+        self._paired_bucket_names = sorted(k for k in self.paired_buckets if k != "textocr")
+        if text_recs:
+            self.clean_buckets["textocr_sharp"] = sorted({Path(sp) for _b, sp, _c in text_recs})
+        text_on = is_train and (
+            bool(getattr(config, "FINETUNE_DETAIL", False))
+            or not bool(getattr(config, "TEXT_FT_ONLY", True))
+        )
+        self._text_pair_prob = float(getattr(config, "TEXT_PAIR_PROB", 0.12)) if (text_on and text_recs) else 0.0
+        self._text_clean_prob = float(getattr(config, "TEXT_CLEAN_PROB", 0.10)) if (text_on and text_recs) else 0.0
+        self._text_render_prob = float(getattr(config, "TEXT_RENDER_PROB", 0.06)) if text_on else 0.0
 
         self._sharpness_candidates = max(1, int(getattr(config, "CLEAN_PATCH_SHARPNESS_CANDIDATES", 5)))
         self._min_lap_var = float(getattr(config, "CLEAN_PATCH_MIN_LAPLACIAN_VAR", 65.0))
@@ -1307,25 +1500,28 @@ class ControllableRestorationDataset(_TorchDataset):
         return float(lap.var())
 
     @staticmethod
-    def _augment_crop_pair(crop_a: np.ndarray, crop_b: Optional[np.ndarray] = None):
-        if random.random() < 0.5:
-            crop_a = np.fliplr(crop_a)
-            if crop_b is not None:
-                crop_b = np.fliplr(crop_b)
-        if random.random() < 0.5:
-            crop_a = np.flipud(crop_a)
-            if crop_b is not None:
-                crop_b = np.flipud(crop_b)
-        k = random.randint(0, 3)
-        if k > 0:
-            crop_a = np.rot90(crop_a, k)
-            if crop_b is not None:
-                crop_b = np.rot90(crop_b, k)
+    def _augment_crop_pair(
+        crop_a: np.ndarray, crop_b: Optional[np.ndarray] = None, allow_geom: bool = True
+    ):
+        if allow_geom:
+            if random.random() < 0.5:
+                crop_a = np.fliplr(crop_a)
+                if crop_b is not None:
+                    crop_b = np.fliplr(crop_b)
+            if random.random() < 0.5:
+                crop_a = np.flipud(crop_a)
+                if crop_b is not None:
+                    crop_b = np.flipud(crop_b)
+            k = random.randint(0, 3)
+            if k > 0:
+                crop_a = np.rot90(crop_a, k)
+                if crop_b is not None:
+                    crop_b = np.rot90(crop_b, k)
         if crop_b is not None:
             return np.ascontiguousarray(crop_a), np.ascontiguousarray(crop_b)
         return np.ascontiguousarray(crop_a)
 
-    def _crop_and_augment(self, img_rgb: np.ndarray) -> np.ndarray:
+    def _crop_and_augment(self, img_rgb: np.ndarray, allow_geom: bool = True) -> np.ndarray:
         h, w = img_rgb.shape[:2]
         ps = self.patch_size
 
@@ -1361,7 +1557,7 @@ class ControllableRestorationDataset(_TorchDataset):
             crop = cv2.resize(img_rgb, (ps, ps), interpolation=cv2.INTER_CUBIC)
 
         if self.is_train:
-            return self._augment_crop_pair(crop)
+            return self._augment_crop_pair(crop, allow_geom=allow_geom)
         return crop.copy()
 
     def _decode_rgb(self, image_path) -> np.ndarray:
@@ -1371,7 +1567,7 @@ class ControllableRestorationDataset(_TorchDataset):
         return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
     def _load_crop_from_bucket(
-        self, bucket_name: str, rng: np.random.Generator, max_attempts: int = 6
+        self, bucket_name: str, rng: np.random.Generator, max_attempts: int = 6, allow_geom: bool = True
     ) -> np.ndarray:
         """Load a sharpness-gated crop from a specific dataset bucket with per-bucket decode caching."""
         ring = self._decoded_ring_by_bucket.setdefault(bucket_name, [])
@@ -1383,7 +1579,7 @@ class ControllableRestorationDataset(_TorchDataset):
                 ring[slot][1] = rem - 1
             else:
                 ring.pop(slot)
-            return self._crop_and_augment(rgb_cached)
+            return self._crop_and_augment(rgb_cached, allow_geom=allow_geom)
 
         bucket_paths = self.clean_buckets[bucket_name]
         n = len(bucket_paths)
@@ -1405,12 +1601,12 @@ class ControllableRestorationDataset(_TorchDataset):
                     and min(rgb_full.shape[0], rgb_full.shape[1]) >= int(ps * 1.5)
                 ):
                     ring.append([rgb_full, self._max_crops_per_decode - 1])
-                return self._crop_and_augment(rgb_full)
+                return self._crop_and_augment(rgb_full, allow_geom=allow_geom)
             except Exception as err:
                 last_err = err
 
         if fallback_small is not None:
-            return self._crop_and_augment(fallback_small)
+            return self._crop_and_augment(fallback_small, allow_geom=allow_geom)
         raise RuntimeError(f"Failed to read valid image from bucket '{bucket_name}': {last_err}")
 
     def _load_crop_with_retry(self, idx: int, max_attempts: int = 6) -> np.ndarray:
@@ -1433,7 +1629,9 @@ class ControllableRestorationDataset(_TorchDataset):
             return self._crop_and_augment(fallback_small)
         raise RuntimeError(f"Failed to read valid image after {max_attempts} attempts: {last_err}")
 
-    def _crop_paired_arrays(self, blur_rgb: np.ndarray, sharp_rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def _crop_paired_arrays(
+        self, blur_rgb: np.ndarray, sharp_rgb: np.ndarray, allow_geom: bool = True
+    ) -> Tuple[np.ndarray, np.ndarray]:
         ps = self.patch_size
         h, w = sharp_rgb.shape[:2]
         if h >= ps and w >= ps:
@@ -1479,11 +1677,11 @@ class ControllableRestorationDataset(_TorchDataset):
             s_crop = cv2.resize(sharp_rgb, (ps, ps), interpolation=cv2.INTER_CUBIC)
 
         if self.is_train:
-            return self._augment_crop_pair(b_crop, s_crop)
+            return self._augment_crop_pair(b_crop, s_crop, allow_geom=allow_geom)
         return b_crop.copy(), s_crop.copy()
 
     def _load_paired_crop_from_bucket(
-        self, bucket_name: str, rng: np.random.Generator, max_attempts: int = 5
+        self, bucket_name: str, rng: np.random.Generator, max_attempts: int = 5, allow_geom: bool = True
     ) -> Tuple[np.ndarray, np.ndarray, str]:
         ring = self._paired_ring_by_bucket.setdefault(bucket_name, [])
         per_bucket_cap = max(2, self._paired_cache_capacity // max(1, len(self._paired_bucket_names)))
@@ -1494,7 +1692,7 @@ class ControllableRestorationDataset(_TorchDataset):
                 ring[slot][3] = rem - 1
             else:
                 ring.pop(slot)
-            b_crop, s_crop = self._crop_paired_arrays(b_cached, s_cached)
+            b_crop, s_crop = self._crop_paired_arrays(b_cached, s_cached, allow_geom=allow_geom)
             return b_crop, s_crop, ch_cached
 
         recs = self.paired_buckets[bucket_name]
@@ -1518,7 +1716,7 @@ class ControllableRestorationDataset(_TorchDataset):
                     and min(sharp_rgb.shape[0], sharp_rgb.shape[1]) >= int(ps * 1.4)
                 ):
                     ring.append([blur_rgb, sharp_rgb, blur_channel, max(2, self._max_crops_per_decode - 1)])
-                b_crop, s_crop = self._crop_paired_arrays(blur_rgb, sharp_rgb)
+                b_crop, s_crop = self._crop_paired_arrays(blur_rgb, sharp_rgb, allow_geom=allow_geom)
                 return b_crop, s_crop, blur_channel
             except Exception as err:
                 last_err = err
@@ -1548,47 +1746,82 @@ class ControllableRestorationDataset(_TorchDataset):
         # 1. Sample ARTIFACT FIRST (balanced around artifact budget!)
         primary_artifact = self.pipeline.sample_primary_artifact(rng=rng)
 
-        # 2. Inside the artifact, balance across DATASETS!
-        eff_real_frac = self.motion_real_pair_frac * (0.70 if self.pipeline.detail_stage_focus else 1.0)
-        use_paired = bool(
-            self.paired_records
-            and (
-                not self.image_paths
-                or (
-                    self.is_train
-                    and primary_artifact == "deblur_motion"
-                    and float(rng.random()) < eff_real_frac
-                )
-            )
-        )
-
-        if use_paired:
-            if self.is_train and self._paired_bucket_names:
-                p_bucket = self._paired_bucket_names[int(rng.integers(0, len(self._paired_bucket_names)))]
-                blur_u8, sharp_u8, blur_ch = self._load_paired_crop_from_bucket(p_bucket, rng=rng)
-            else:
-                blur_u8, sharp_u8, blur_ch = self._load_paired_crop_with_retry(idx % len(self.paired_records))
+        # 2. Dedicated text-restoration routing (train only; no mirroring/rotation, gan_clean=False)
+        u_text = float(rng.random()) if self.is_train else 1.0
+        if self.is_train and u_text < self._text_pair_prob:
+            blur_u8, sharp_u8, _ = self._load_paired_crop_from_bucket("textocr", rng=rng, allow_geom=False)
             clean_u8 = sharp_u8
-            x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, gan_clean = (
+            x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, _gan_clean = (
                 self.pipeline.synthesize_real_pair_components(
                     blur_u8, sharp_u8, blur_channel_name="deblur_motion", rng=rng, align_only=self.align_only
                 )
             )
-        else:
-            if self.is_train and self._clean_bucket_names:
-                b_probs = (
-                    self._sr_clean_bucket_probs
-                    if primary_artifact == "super_resolution"
-                    else self._clean_bucket_probs
+            gan_clean = False
+        elif self.is_train and u_text < self._text_pair_prob + self._text_clean_prob:
+            clean_u8 = self._load_crop_from_bucket("textocr_sharp", rng=rng, allow_geom=False)
+            text_art = str(
+                rng.choice(
+                    ["super_resolution", "deartifact", "deblur_motion", "denoise"],
+                    p=[0.40, 0.25, 0.25, 0.10],
                 )
-                c_bucket = self._clean_bucket_names[int(rng.choice(len(self._clean_bucket_names), p=b_probs))]
-                clean_u8 = self._load_crop_from_bucket(c_bucket, rng=rng)
-            else:
-                clean_u8 = self._load_crop_with_retry(idx % max(1, len(self.image_paths)))
-
-            x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, gan_clean = self.pipeline.synthesize_components(
-                clean_u8, rng=rng, align_only=self.align_only, primary_artifact=primary_artifact
             )
+            x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, _gan_clean = self.pipeline.synthesize_components(
+                clean_u8, rng=rng, align_only=self.align_only, primary_artifact=text_art
+            )
+            gan_clean = False
+        else:
+            # 3. Inside the artifact, balance across DATASETS!
+            eff_real_frac = self.motion_real_pair_frac * (0.70 if self.pipeline.detail_stage_focus else 1.0)
+            use_paired = bool(
+                self.paired_records
+                and (self._paired_bucket_names or not self.image_paths)
+                and (
+                    not self.image_paths
+                    or (
+                        self.is_train
+                        and primary_artifact == "deblur_motion"
+                        and float(rng.random()) < eff_real_frac
+                    )
+                )
+            )
+
+            if use_paired:
+                if self.is_train and self._paired_bucket_names:
+                    p_bucket = self._paired_bucket_names[int(rng.integers(0, len(self._paired_bucket_names)))]
+                    blur_u8, sharp_u8, blur_ch = self._load_paired_crop_from_bucket(p_bucket, rng=rng)
+                else:
+                    blur_u8, sharp_u8, blur_ch = self._load_paired_crop_with_retry(idx % len(self.paired_records))
+                clean_u8 = sharp_u8
+                x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, gan_clean = (
+                    self.pipeline.synthesize_real_pair_components(
+                        blur_u8, sharp_u8, blur_channel_name="deblur_motion", rng=rng, align_only=self.align_only
+                    )
+                )
+            else:
+                if self.is_train and self._clean_bucket_names:
+                    b_probs = (
+                        self._sr_clean_bucket_probs
+                        if primary_artifact == "super_resolution"
+                        else self._clean_bucket_probs
+                    )
+                    c_bucket = self._clean_bucket_names[int(rng.choice(len(self._clean_bucket_names), p=b_probs))]
+                    rendered_text = bool(
+                        self._text_render_prob > 0.0 and float(rng.random()) < self._text_render_prob
+                    )
+                    clean_u8 = self._load_crop_from_bucket(
+                        c_bucket, rng=rng, allow_geom=(not rendered_text)
+                    )
+                    if rendered_text:
+                        clean_u8 = render_text_overlay(clean_u8, rng=rng)
+                else:
+                    rendered_text = False
+                    clean_u8 = self._load_crop_with_retry(idx % max(1, len(self.image_paths)))
+
+                x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, gan_clean = self.pipeline.synthesize_components(
+                    clean_u8, rng=rng, align_only=self.align_only, primary_artifact=primary_artifact
+                )
+                if rendered_text:
+                    gan_clean = False
 
         inv_255 = np.float32(1.0 / 255.0)
         clean_t = torch.from_numpy(clean_u8).permute(2, 0, 1).float().mul_(inv_255)
@@ -1673,8 +1906,8 @@ _BLUR_DIR_NAMES = {
 }
 _SHARP_DIR_NAMES = {"sharp", "gt", "groundtruth", "ground_truth", "target", "clean", "hq", "hr"}
 _NON_CLEAN_DIR_NAMES = _BLUR_DIR_NAMES | {"noisy", "noise", "lr", "low", "corrupted"}
-# Exclude synthetic low-res face/OCR subsets (`CelebA`, `Text`) & dark un-tonemapped linear RAW (`RealBlur_R`)
-_EXCLUDED_PAIR_SUBSTRINGS = ("celeba", "text", "bmvc", "widerface", "realblur_r", "realblur-r")
+# Exclude synthetic low-res face/synthetic-domain subsets (`CelebA`, `Helen`, `WiderFace`) & dark un-tonemapped linear RAW (`RealBlur_R`)
+_EXCLUDED_PAIR_SUBSTRINGS = ("celeba", "bmvc", "widerface", "helen", "realblur_r", "realblur-r")
 
 
 def _is_excluded_pair_token(path_or_name: str, exclude_domain_subsets: bool = True) -> bool:
@@ -1742,6 +1975,7 @@ def discover_paired_blur_datasets(
     default_channel: str = "deblur_motion",
     is_train: bool = True,
     exclude_domain_subsets: bool = True,
+    allow_eval_split_for_train: bool = False,
 ) -> List[Tuple[Path, Path, str]]:
     """Auto-discover paired `(blur_path, sharp_path, blur_channel)` across GoPro, HIDE, RealBlur-J & BlurDataset!"""
     if not roots_spec:
@@ -1836,11 +2070,8 @@ def discover_paired_blur_datasets(
         if root_pairs:
             buckets: Dict[str, List[Tuple[Path, Path, str]]] = {}
             for rec in root_pairs:
-                rel_parts = os.path.relpath(str(rec[0]), r_str).replace("\\", "/").split("/")
-                top_key = rel_parts[0].lower() if len(rel_parts) > 1 else "."
-                if top_key in ("train", "training", "test", "testing", "val", "valid", "validation"):
-                    top_key = "."
-                buckets.setdefault(top_key, []).append(rec)
+                bkey = _infer_paired_dataset_bucket(rec[0])
+                buckets.setdefault(bkey, []).append(rec)
 
             def _is_eval_pair(rec: Tuple[Path, Path, str]) -> bool:
                 rel_tokens = set(os.path.relpath(str(rec[0]), r_str).replace("\\", "/").lower().split("/"))
@@ -1849,11 +2080,10 @@ def discover_paired_blur_datasets(
             for _b_key, sub_pairs in buckets.items():
                 train_only = [rec for rec in sub_pairs if not _is_eval_pair(rec)]
                 eval_only = [rec for rec in sub_pairs if _is_eval_pair(rec)]
-                selected = (
-                    (train_only if train_only else sub_pairs)
-                    if is_train
-                    else (eval_only if eval_only else sub_pairs)
-                )
+                if is_train:
+                    selected = train_only if train_only else (sub_pairs if allow_eval_split_for_train else [])
+                else:
+                    selected = eval_only if eval_only else sub_pairs
                 for bp, sp, ch in selected:
                     sig = (str(bp), str(sp))
                     if sig not in seen:
@@ -1870,11 +2100,19 @@ def create_controllable_dataset(
     split_name = "train" if is_train else "val"
     explicit_dir = dataset_path or (config.TRAIN_DATASET_PATH if is_train else config.VAL_DATASET_PATH)
 
+    allow_eval_split_train = bool(getattr(config, "PAIRED_ALLOW_EVAL_SPLIT_FOR_TRAIN", False))
     paired_records: List[Tuple[Path, Path, str]] = []
     if is_train:
         motion_root = getattr(config, "PAIRED_MOTION_DATASET_PATH", None)
         if motion_root:
-            paired_records.extend(discover_paired_blur_datasets(motion_root, "deblur_motion", is_train=True))
+            paired_records.extend(
+                discover_paired_blur_datasets(
+                    motion_root,
+                    "deblur_motion",
+                    is_train=True,
+                    allow_eval_split_for_train=allow_eval_split_train,
+                )
+            )
 
     paths: List[Path] = []
     source_desc = ""
@@ -1884,7 +2122,14 @@ def create_controllable_dataset(
         auto_pairs: List[Tuple[Path, Path, str]] = []
         for d_str in dir_parts:
             if is_train:
-                auto_pairs.extend(discover_paired_blur_datasets(d_str, "deblur_motion", is_train=True))
+                auto_pairs.extend(
+                    discover_paired_blur_datasets(
+                        d_str,
+                        "deblur_motion",
+                        is_train=True,
+                        allow_eval_split_for_train=allow_eval_split_train,
+                    )
+                )
         if auto_pairs:
             existing_sigs = {(str(a), str(b)) for a, b, _ in paired_records}
             for rec in auto_pairs:
@@ -2001,17 +2246,25 @@ def create_controllable_dataset(
         )
         pair_msg = ""
         if paired_records:
-            pb_str = ", ".join(f"{k}:{len(ds.paired_buckets[k])}" for k in ds._paired_bucket_names)
+            pb_str = ", ".join(f"{k}:{len(ds.paired_buckets[k])}" for k in sorted(ds.paired_buckets.keys()))
             pair_msg = (
                 f" | Real Motion Pairs: {len(paired_records)} balanced [{pb_str}] "
                 f"(real_frac={ds.motion_real_pair_frac:.2f})"
+            )
+        text_msg = ""
+        if ds._text_pair_prob > 0.0 or ds._text_clean_prob > 0.0 or ds._text_render_prob > 0.0:
+            n_tp = len(ds.paired_buckets.get("textocr", []))
+            n_tc = len(ds.clean_buckets.get("textocr_sharp", []))
+            text_msg = (
+                f" | Text: pairs={n_tp} sharp={n_tc} "
+                f"probs=({ds._text_pair_prob:.2f},{ds._text_clean_prob:.2f},{ds._text_render_prob:.2f})"
             )
         art_str = ", ".join(
             f"{n}:{p*100:.0f}%"
             for n, p in zip(ds.pipeline.degradation_types, ds.pipeline.stage1_artifact_probs)
         )
         print(
-            f"[{split_name}] Clean HR Pool ({len(paths)} imgs) [{clean_b_str}]{pair_msg}\n"
+            f"[{split_name}] Clean HR Pool ({len(paths)} imgs) [{clean_b_str}]{pair_msg}{text_msg}\n"
             f"  ↳ Artifact Budget (Stage 1): {art_str}",
             flush=True,
         )

@@ -66,6 +66,14 @@ python tests/smoke_test.py
   --val-root /kaggle/input/datasets/thaihoa1476050/df2k-ost/test/DIV2K_valid
 ```
 
+**Detail + Text Fine-Tune (resume from `model_best.pt`, ~4 extra epochs):**
+```bash
+python train.py --resume /kaggle/input/<controllable_resteration_v1>/model_best.pt --finetune-detail \
+  --train-root "/kaggle/input/<df2k-ost>/train" --val-root "/kaggle/input/<df2k-ost>/test/DIV2K_valid" \
+  --paired-motion-root "/kaggle/input/<dblur>/DBlur" --extra-epochs 4
+```
+Outputs are written to `checkpoints/finetune_detail/` (with the new `model_best.pt` saved there) and `logs/finetune_detail/` so the resumed checkpoint is not overwritten. Pass `--ft-pixel-lr 0` to freeze the fidelity (`detail_scale=0`) path completely.
+
 ### 3. Controllable Inference, 2×/4× Super-Resolution & Gradio Studio
 ```bash
 # 2x Super-Resolution + DeJPEG with crisp Stage-2 detail:

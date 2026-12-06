@@ -555,7 +555,22 @@ class ControllableRestorationLoss(nn.Module):
             )
 
         spatial_w = self._build_spatial_focus_weight(action_map)
-        loss_l1 = self.charbonnier_loss(pred_01, target_01, spatial_w)
+        l1_full = self.charbonnier_loss(pred_01, target_01, spatial_w)
+        if (
+            getattr(self.config, "FINETUNE_DETAIL", False)
+            and getattr(self.config, "JOINT_DET_L1_LOWPASS", False)
+            and d > 0.0
+            and pred_01.shape[-2] >= 16
+            and pred_01.shape[-1] >= 16
+        ):
+            pred_lp = self._lowpass_2x(pred_01)
+            tgt_lp = self._lowpass_2x(target_01)
+            w_lp = F.adaptive_avg_pool2d(spatial_w, output_size=pred_lp.shape[-2:])
+            w_lp = w_lp / w_lp.mean(dim=(2, 3), keepdim=True).clamp(min=1e-4)
+            l1_lp = self.charbonnier_loss(pred_lp, tgt_lp, w_lp)
+            loss_l1 = (1.0 - d) * l1_full + d * l1_lp
+        else:
+            loss_l1 = l1_full
         w_l1 = _mix("JOINT_FID_L1_WEIGHT", "JOINT_DET_L1_WEIGHT", 1.0, 0.5)
 
         if hat_z_0 is not None and z_tgt is not None:
