@@ -12,3 +12,4 @@ data/DIV2K/
 *.safetensors
 *.zip
 .DS_Store
+_temp/

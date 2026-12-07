@@ -276,7 +276,9 @@ def train_corrector(args) -> None:
 
                     with generator_lora_context(
                         lambda_pix=0.0, lambda_sem=0.0, device=device, spatial_action_map=None
-                    ), _spatial_action_context(None, device=device):
+                    ), _spatial_action_context(None, device=device), torch.amp.autocast(
+                        "cuda", enabled=use_amp
+                    ):
                         z_clean = restorer.skip_vae.encode_target_latents(clean).float()
                         z_rest = restorer.skip_vae.encode_target_latents(rest).float()
 

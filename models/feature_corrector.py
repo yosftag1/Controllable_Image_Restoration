@@ -16,6 +16,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from models.lora_layers import generator_lora_context, infer_module_dtype
+
 
 def _pick_group_count(channels: int, max_groups: int = 32) -> int:
     g = min(max_groups, channels)
@@ -110,7 +112,7 @@ def probe_unet_up_channels(
         return {}
 
     dev = next(unet.parameters()).device
-    dtype = next(unet.parameters()).dtype
+    dtype = infer_module_dtype(unet, fallback=torch.float32)
     captured: Dict[str, int] = {}
     handles = []
     for idx in valid:
@@ -126,10 +128,17 @@ def probe_unet_up_channels(
         handles.append(up_blocks[idx].register_forward_hook(_make(key)))
 
     try:
+        from models.controllable_restorer import _spatial_action_context
+
         z = torch.zeros(1, in_channels, 16, 16, device=dev, dtype=dtype)
         t = torch.tensor([499], device=dev, dtype=torch.long)
         emb = torch.zeros(1, prompt_seq_len, cross_attn_dim, device=dev, dtype=dtype)
-        _ = unet(z, t, encoder_hidden_states=emb)
+        with generator_lora_context(
+            lambda_pix=0.0, lambda_sem=0.0, device=dev, spatial_action_map=None
+        ), _spatial_action_context(None, device=dev), torch.amp.autocast(
+            "cuda", enabled=(dev.type == "cuda" and dtype == torch.float16)
+        ):
+            _ = unet(z, t, encoder_hidden_states=emb)
     finally:
         for h in handles:
             h.remove()
