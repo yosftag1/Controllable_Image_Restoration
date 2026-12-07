@@ -409,12 +409,17 @@ def build_gradio_app(
                                 info="Uses frozen pretrained SD-Turbo + CLIP prompt to synthesize fine detail",
                                 scale=2,
                             )
-                            gen_prompt_box = gr.Textbox(
-                                value="",
-                                label="Scene / Subject Prompt (Optional)",
-                                placeholder="e.g. marching band playing brass saxophones, crisp faces, red and gold uniforms",
-                                scale=4,
+                            bypass_trained_chk = gr.Checkbox(
+                                value=False,
+                                label="Ablation: Raw SD-Turbo Only (Bypass Trained Weights)",
+                                info="Skips all trained LoRAs/adapters to compare directly against vanilla SD-Turbo",
+                                scale=2,
                             )
+                        gen_prompt_box = gr.Textbox(
+                            value="",
+                            label="Scene / Subject Prompt (Optional)",
+                            placeholder="e.g. marching band playing brass saxophones, crisp faces, red and gold uniforms",
+                        )
                         with gr.Row():
                             gen_lock_slider = gr.Slider(
                                 minimum=0.0,
@@ -718,6 +723,7 @@ def build_gradio_app(
             d_scale: float,
             up_val: int,
             gen_refine_on: bool,
+            bypass_trained_on: bool,
             gen_prompt_txt: str,
             gen_lock_val: float,
             gen_steps_val: int,
@@ -766,7 +772,7 @@ def build_gradio_app(
                 mask_preview = render_mask_overlay_preview(rgb, active_mask)
 
             up_factor = max(1, int(up_val or 1))
-            gen_str = float(d_scale) if bool(gen_refine_on) else 0.0
+            gen_str = float(d_scale) if (bool(gen_refine_on) or bool(bypass_trained_on)) else 0.0
             t0 = time.perf_counter()
             with _INFER_LOCK:
                 restored_u8, _, _ = inferencer.restore(
@@ -785,6 +791,7 @@ def build_gradio_app(
                     gen_structure_lock=float(gen_lock_val),
                     gen_refine_steps=int(gen_steps_val or 2),
                     gen_seed=int(gen_seed_val or 42),
+                    bypass_trained=bool(bypass_trained_on),
                 )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -801,6 +808,7 @@ def build_gradio_app(
 
             h, w = restored_u8.shape[:2]
             summary_parts = [
+                f"**Mode:** `RAW SD-TURBO ABLATION (trained weights bypassed)`" if bypass_trained_on else f"**Mode:** `Trained Restorer`",
                 f"**Resolution:** `{w}×{h}`" + (f" (`{up_factor}x` SR)" if up_factor > 1 else ""),
                 f"**Latency:** `{elapsed_ms:.0f} ms`",
                 f"**Gen Detail:** `{float(d_scale):.2f}`" + (f" (SD-Turbo `{int(gen_steps_val or 2)}`st, lock `{float(gen_lock_val):.2f}`)" if gen_str > 1e-4 else " (refine off)"),
@@ -842,6 +850,7 @@ def build_gradio_app(
                 detail_slider,
                 upscale_radio,
                 gen_refine_chk,
+                bypass_trained_chk,
                 gen_prompt_box,
                 gen_lock_slider,
                 gen_steps_radio,

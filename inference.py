@@ -170,6 +170,7 @@ class ControllableInferencer:
         gen_structure_lock: float = 0.55,
         gen_refine_steps: int = 2,
         gen_seed: int = 42,
+        bypass_trained: bool = False,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
         if abs(float(lens_distortion_k1)) > 1e-4:
@@ -257,28 +258,35 @@ class ControllableInferencer:
             )
 
         use_amp = (self.device.type == "cuda") and self.config.USE_AMP
-        with torch.amp.autocast("cuda", enabled=use_amp):
-            out = self.model.sample(
-                src_01=src_t,
-                action_input=overlay,
-                steps=steps,
-                fidelity_scale=fidelity_scale,
-                detail_scale=effective_detail_scale,
-                return_trajectory=return_trajectory,
-                tile_size=eff_tile,
-                tile_overlap=eff_overlap,
-            )
-
-        if return_trajectory:
-            pred_t, traj_tensors = out
+        if bypass_trained:
+            pred_t = src_t
+            traj_tensors = [src_t] if return_trajectory else None
         else:
-            pred_t = out
-            traj_tensors = None
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                out = self.model.sample(
+                    src_01=src_t,
+                    action_input=overlay,
+                    steps=steps,
+                    fidelity_scale=fidelity_scale,
+                    detail_scale=effective_detail_scale,
+                    return_trajectory=return_trajectory,
+                    tile_size=eff_tile,
+                    tile_overlap=eff_overlap,
+                )
+
+            if return_trajectory:
+                pred_t, traj_tensors = out
+            else:
+                pred_t = out
+                traj_tensors = None
 
         eff_gen_strength = float(gen_refine_strength or 0.0)
         if eff_gen_strength > 1e-4:
-            act_map_4d = self.model.action_overlay.ensure_spatial_map(overlay, h, w)
-            gated_gen_strength = self.model._compute_inference_detail_scale(act_map_4d, eff_gen_strength)
+            if bypass_trained:
+                gated_gen_strength = eff_gen_strength
+            else:
+                act_map_4d = self.model.action_overlay.ensure_spatial_map(overlay, h, w)
+                gated_gen_strength = self.model._compute_inference_detail_scale(act_map_4d, eff_gen_strength)
             if gated_gen_strength > 1e-4:
                 mask_t = (
                     torch.from_numpy(resolved_mask).to(device=self.device, dtype=torch.float32)
@@ -437,6 +445,11 @@ def main():
         help="Number of SD-Turbo refine denoising steps (1-4, default: 2)",
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed for --gen-refine noise")
+    parser.add_argument(
+        "--bypass-trained",
+        action="store_true",
+        help="Ablation: skip trained restoration adapters and run raw pretrained SD-Turbo img2img only",
+    )
     parser.add_argument("--fidelity-scale", type=float, default=None, help="Internal base adapter scale (default: 1.0)")
     parser.add_argument("--steps", type=int, default=1, help="Number of passes (default: 1)")
     parser.add_argument("--tile-size", type=int, default=None, help="Seamless tile size for 2K/4K photos (default: 512)")
@@ -516,6 +529,7 @@ def main():
         gen_structure_lock=args.structure_lock,
         gen_refine_steps=args.gen_steps,
         gen_seed=args.seed,
+        bypass_trained=args.bypass_trained,
     )
 
     out_dir = Path(args.output_dir)
