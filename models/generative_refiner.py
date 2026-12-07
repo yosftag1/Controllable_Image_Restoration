@@ -408,8 +408,8 @@ class GenerativeDetailRefiner:
                 corr_ref_cache: Dict[str, torch.Tensor] = {}
                 t_ref = torch.full((bsz,), int(t_val), device=dev, dtype=torch.long)
 
-                if use_pnp or use_corr:
-                    # Pass 1: capture reference features on noise-matched `z_t_ref` (in-distribution for SD-Turbo!)
+                if use_pnp:
+                    # Pass 1: capture reference Q/K on noise-matched `z_t_ref` (only needed when PnP is enabled!)
                     cap_handles = []
 
                     def _make_cap(store: Dict[str, torch.Tensor], k_name: str):
@@ -419,19 +419,10 @@ class GenerativeDetailRefiner:
                                 store[k_name] = t_o.detach()
                         return _cap
 
-                    if use_pnp:
-                        for k_name, mod in pnp_attn_mods:
-                            cap_handles.append(mod.register_forward_hook(_make_cap(pnp_cache, k_name)))
-                        if idx == 0 and pnp_feat_mod is not None:
-                            cap_handles.append(pnp_feat_mod[1].register_forward_hook(_make_cap(pnp_cache, pnp_feat_mod[0])))
-                    if use_corr:
-                        up_blocks = getattr(self.restorer.unet, "up_blocks", None)
-                        if up_blocks is not None:
-                            for uidx in corr_up_idxs:
-                                if uidx < len(up_blocks):
-                                    cap_handles.append(
-                                        up_blocks[uidx].register_forward_hook(_make_cap(corr_ref_cache, f"up_{uidx}"))
-                                    )
+                    for k_name, mod in pnp_attn_mods:
+                        cap_handles.append(mod.register_forward_hook(_make_cap(pnp_cache, k_name)))
+                    if idx == 0 and pnp_feat_mod is not None:
+                        cap_handles.append(pnp_feat_mod[1].register_forward_hook(_make_cap(pnp_cache, pnp_feat_mod[0])))
                     try:
                         abar_v = abar_table[t_val].float()
                         z_t_ref = (
@@ -469,25 +460,23 @@ class GenerativeDetailRefiner:
                             pnp_feat_mod[1].register_forward_hook(_make_inj(pnp_cache[pnp_feat_mod[0]], 0.60 * pnp_w))
                         )
 
-                if use_corr and corr_ref_cache:
+                if use_corr:
                     up_blocks = getattr(self.restorer.unet, "up_blocks", None)
                     if up_blocks is not None:
                         corr_mod = self.feature_corrector
 
-                        def _make_corr_inj(k_name: str, ref_t: torch.Tensor):
+                        def _make_corr_inj(k_name: str):
                             def _cinj(_m, _i, out):
                                 if not isinstance(out, torch.Tensor):
                                     return out
-                                return corr_mod.forward_layer(k_name, out, ref_t, t_ref, strength=corr_w)
+                                return corr_mod.forward_layer(k_name, out, out.detach(), t_ref, strength=corr_w)
                             return _cinj
 
                         for uidx in corr_up_idxs:
                             k_name = f"up_{uidx}"
-                            if uidx < len(up_blocks) and k_name in corr_ref_cache:
+                            if uidx < len(up_blocks):
                                 inj_handles.append(
-                                    up_blocks[uidx].register_forward_hook(
-                                        _make_corr_inj(k_name, corr_ref_cache[k_name])
-                                    )
+                                    up_blocks[uidx].register_forward_hook(_make_corr_inj(k_name))
                                 )
 
                 try:
