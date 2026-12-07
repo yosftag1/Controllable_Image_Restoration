@@ -59,15 +59,20 @@ def compute_refine_timesteps(
     strength: float,
     steps: int = 2,
     num_train_timesteps: int = 1000,
-    t_min: int = 150,
+    t_min: int = 50,
     t_max: int = 750,
 ) -> List[int]:
-    """Map strength in (0, 1] and step count to descending SD-Turbo timesteps."""
+    """Map strength in (0, 1] and step count to descending SD-Turbo timesteps.
+
+    Uses a gentle convex curve (`s ** 1.2`) starting at `t_min=50` so low strengths
+    (0.05-0.25) stay tightly grounded to the restored image while 0.6-1.0 still
+    reaches full generative freedom (`t_max=750`).
+    """
     s = min(1.0, max(0.0, float(strength)))
     if s <= 1e-4:
         return []
     n_steps = max(1, min(4, int(steps)))
-    t_start = int(round(t_min + s * (t_max - t_min)))
+    t_start = int(round(t_min + (s ** 1.2) * (t_max - t_min)))
     t_start = max(1, min(num_train_timesteps - 1, t_start))
     if n_steps == 1:
         return [t_start]
@@ -326,12 +331,20 @@ class GenerativeDetailRefiner:
 
         lock = min(1.0, max(0.0, float(structure_lock)))
         if lock > 1e-4:
-            sigma = max(4.0, min(14.0, min(h, w) / 48.0))
+            # Higher structure lock uses a tighter low-pass sigma (down to ~3px at lock=1.0)
+            # so faces, edges & geometry stay anchored while micro-texture passes through.
+            sigma = 10.0 - 7.0 * lock
             lp_rest = _gaussian_lowpass(restored_01.float(), sigma=sigma)
             lp_gen = _gaussian_lowpass(gen_01.float(), sigma=sigma)
             out_01 = (gen_01.float() + lock * (lp_rest - lp_gen)).clamp_(0.0, 1.0)
         else:
             out_01 = gen_01.float().clamp_(0.0, 1.0)
+
+        # Smooth blend ramp over strength in (0, 0.30] eliminates the discontinuous jump
+        # at low slider values (e.g. 0.05) while preserving 100% generative output >= 0.30.
+        blend_alpha = min(1.0, s / 0.30)
+        if blend_alpha < 1.0:
+            out_01 = (restored_01.float() * (1.0 - blend_alpha) + out_01 * blend_alpha).clamp_(0.0, 1.0)
 
         if mask_2d is not None:
             m = mask_2d.to(device=dev, dtype=torch.float32)
