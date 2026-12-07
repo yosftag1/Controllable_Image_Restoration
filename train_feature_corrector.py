@@ -366,7 +366,12 @@ def train_corrector(args) -> None:
                     # 2. Low-pass RGB anchor (preserves exact colors & layout without punishing fine texture)
                     pred_lp = loss_helper._lowpass_2x(pred_01)
                     clean_lp = loss_helper._lowpass_2x(clean)
-                    loss_lp = loss_helper.charbonnier_loss(pred_lp, clean_lp)
+                    w_lp_ones = torch.ones(
+                        (pred_lp.shape[0], 1, pred_lp.shape[-2], pred_lp.shape[-1]),
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                    loss_lp = loss_helper.charbonnier_loss(pred_lp, clean_lp, w_lp_ones)
 
                     # 3. Real VGG-LPIPS perceptual sharpness
                     loss_lpips = loss_helper.lpips_loss(pred_01, clean)
