@@ -467,6 +467,31 @@ def build_gradio_app(
                                 info="Refines harder where the restorer fixed heavy blur, protects already-sharp areas",
                                 scale=2,
                             )
+                        with gr.Accordion("In-Space Feature Corrector (up_1 + up_2 — Recommended)", open=False):
+                            corr_status_txt = (
+                                f"Loaded: `{inferencer.refiner.feature_corrector_path}`"
+                                if inferencer.refiner.feature_corrector is not None
+                                else "Not loaded — train with `train_feature_corrector.py` (~20-30 min on T4)."
+                            )
+                            corr_status_md = gr.Markdown(corr_status_txt)
+                            with gr.Row():
+                                corr_path_box = gr.Textbox(
+                                    value=str(
+                                        inferencer.refiner.feature_corrector_path
+                                        or "./checkpoints/feature_corrector/feature_corrector_best.pt"
+                                    ),
+                                    label="Feature Corrector Checkpoint (.pt)",
+                                    scale=4,
+                                )
+                                load_corr_btn = gr.Button("Load Corrector", scale=1)
+                            corr_strength_slider = gr.Slider(
+                                minimum=0.0,
+                                maximum=1.5,
+                                value=float(getattr(inferencer.config, "DEFAULT_CORRECTOR_STRENGTH", 1.0)),
+                                step=0.05,
+                                label="In-Space Corrector Strength",
+                                info="0.0 = off | 1.0 = full trained up_1 + up_2 spatial texture correction",
+                            )
                         with gr.Accordion("Text-Free DINOv2 Visual Projector (Option #2)", open=False):
                             proj_status_txt = (
                                 f"Loaded: `{inferencer.refiner.visual_projector_path}`"
@@ -695,6 +720,17 @@ def build_gradio_app(
 
         load_proj_btn.click(_on_load_visual_projector, inputs=[proj_path_box], outputs=[proj_status_md])
 
+        def _on_load_feature_corrector(corr_path: str):
+            p_str = (corr_path or "").strip()
+            if not p_str or not os.path.isfile(p_str):
+                raise gr.Error(f"Feature corrector checkpoint not found: {p_str}")
+            with _INFER_LOCK:
+                inferencer.load_feature_corrector(p_str)
+            keys = inferencer.refiner.feature_corrector.target_keys
+            return f"Loaded: `{p_str}` (blocks: `{', '.join(keys)}`)"
+
+        load_corr_btn.click(_on_load_feature_corrector, inputs=[corr_path_box], outputs=[corr_status_md])
+
         def _on_preset_change(preset_name: str):
             vals = RESTORE_PRESETS.get(preset_name)
             if vals is None:
@@ -797,6 +833,7 @@ def build_gradio_app(
             gen_pnp_val: float,
             gen_guidance_val: float,
             gen_adaptive_on: bool,
+            corr_strength_val: float,
             use_vis_proj_on: bool,
             vis_steer_val: float,
             tile_val: int,
@@ -868,6 +905,7 @@ def build_gradio_app(
                     use_visual_projector=bool(use_vis_proj_on),
                     visual_steer_alpha=float(vis_steer_val),
                     gen_pnp_lock=float(gen_pnp_val),
+                    gen_corrector_strength=float(corr_strength_val),
                 )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -934,6 +972,7 @@ def build_gradio_app(
                 gen_pnp_slider,
                 gen_guidance_slider,
                 gen_adaptive_chk,
+                corr_strength_slider,
                 use_vis_proj_chk,
                 vis_steer_slider,
                 tile_slider,
@@ -1061,6 +1100,7 @@ def launch_app(
     mock: bool = False,
     block: Optional[bool] = None,
     visual_projector_path: Optional[str] = None,
+    feature_corrector_path: Optional[str] = None,
 ):
     """Python-callable launcher ideal for Kaggle / Colab / Jupyter notebook cells."""
     try:
@@ -1088,10 +1128,17 @@ def launch_app(
         if os.path.isfile(default_proj):
             resolved_proj = default_proj
 
+    resolved_corr = feature_corrector_path
+    if resolved_corr is None:
+        default_corr = os.path.join(cfg.CHECKPOINT_DIR, "feature_corrector", "feature_corrector_best.pt")
+        if os.path.isfile(default_corr):
+            resolved_corr = default_corr
+
     inferencer = ControllableInferencer(
         checkpoint_path=resolved_ckpt,
         config=cfg,
         visual_projector_path=resolved_proj,
+        feature_corrector_path=resolved_corr,
     )
     demo = build_gradio_app(inferencer, discovered)
 
@@ -1121,6 +1168,12 @@ def main():
         default=None,
         help="Optional trained DINOv2VisualProjector checkpoint (.pt)",
     )
+    parser.add_argument(
+        "--feature-corrector",
+        type=str,
+        default=None,
+        help="Optional trained UNetFeatureCorrector checkpoint (.pt)",
+    )
     parser.add_argument("--share", action="store_true", default=None, help="Create a public *.gradio.live share URL")
     parser.add_argument("--no-share", action="store_true", help="Disable public *.gradio.live share tunnel")
     parser.add_argument("--port", type=int, default=None, help="Optional local server port (e.g. 7860)")
@@ -1136,6 +1189,7 @@ def main():
         mock=args.mock,
         block=True if args.block else None,
         visual_projector_path=args.visual_projector,
+        feature_corrector_path=args.feature_corrector,
     )
 
 

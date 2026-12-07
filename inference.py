@@ -42,6 +42,7 @@ class ControllableInferencer:
         config: Optional[Config] = None,
         device: str = "cuda",
         visual_projector_path: Optional[str] = None,
+        feature_corrector_path: Optional[str] = None,
     ):
         sys.last_traceback = None
         sys.last_value = None
@@ -85,11 +86,19 @@ class ControllableInferencer:
         self.refiner = GenerativeDetailRefiner(self.model)
         if visual_projector_path and os.path.isfile(visual_projector_path):
             self.load_visual_projector(visual_projector_path)
+        if feature_corrector_path and os.path.isfile(feature_corrector_path):
+            self.load_feature_corrector(feature_corrector_path)
 
     def load_visual_projector(self, ckpt_path: str) -> str:
         """Load a trained DINOv2VisualProjector checkpoint for text-free semantic refinement."""
         self.refiner.load_visual_projector(ckpt_path, device=self.device)
         print(f"[VisualProjector] Loaded {ckpt_path}", flush=True)
+        return str(ckpt_path)
+
+    def load_feature_corrector(self, ckpt_path: str) -> str:
+        """Load a trained UNetFeatureCorrector checkpoint (up_1 + up_2 in-space corrector)."""
+        self.refiner.load_feature_corrector(ckpt_path, device=self.device)
+        print(f"[FeatureCorrector] Loaded {ckpt_path}", flush=True)
         return str(ckpt_path)
 
     def _sync_config_from_dict(self, cfg_dict: dict) -> None:
@@ -146,9 +155,14 @@ class ControllableInferencer:
 
         prev_proj = self.refiner.visual_projector if hasattr(self, "refiner") else None
         prev_proj_path = self.refiner.visual_projector_path if hasattr(self, "refiner") else None
+        prev_corr = self.refiner.feature_corrector if hasattr(self, "refiner") else None
+        prev_corr_path = self.refiner.feature_corrector_path if hasattr(self, "refiner") else None
         self.model.eval()
-        self.refiner = GenerativeDetailRefiner(self.model, visual_projector=prev_proj)
+        self.refiner = GenerativeDetailRefiner(
+            self.model, visual_projector=prev_proj, feature_corrector=prev_corr
+        )
         self.refiner.visual_projector_path = prev_proj_path
+        self.refiner.feature_corrector_path = prev_corr_path
         return {
             "path": self.checkpoint_path,
             "epoch": self.ckpt_epoch,
@@ -193,6 +207,7 @@ class ControllableInferencer:
         use_visual_projector: bool = True,
         visual_steer_alpha: float = 1.0,
         gen_pnp_lock: float = 0.50,
+        gen_corrector_strength: float = 1.0,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
         if abs(float(lens_distortion_k1)) > 1e-4:
@@ -332,6 +347,7 @@ class ControllableInferencer:
                         use_visual_projector=bool(use_visual_projector),
                         visual_steer_alpha=float(visual_steer_alpha),
                         pnp_lock=float(gen_pnp_lock),
+                        corrector_strength=float(gen_corrector_strength),
                     )
                 if return_trajectory and traj_tensors is not None:
                     traj_tensors = list(traj_tensors) + [pred_t]
@@ -507,6 +523,18 @@ def main():
         default=0.50,
         help="Plug-and-Play (PnP) UNet self-attention Q/K & spatial feature injection strength in [0.0, 1.0] (default: 0.50)",
     )
+    parser.add_argument(
+        "--feature-corrector",
+        type=str,
+        default=None,
+        help="Optional trained UNetFeatureCorrector .pt checkpoint (up_1 + up_2 in-space texture corrector)",
+    )
+    parser.add_argument(
+        "--corrector-strength",
+        type=float,
+        default=1.0,
+        help="Scale multiplier for UNetFeatureCorrector residual injection (default: 1.0)",
+    )
     parser.add_argument("--fidelity-scale", type=float, default=None, help="Internal base adapter scale (default: 1.0)")
     parser.add_argument("--steps", type=int, default=1, help="Number of passes (default: 1)")
     parser.add_argument("--tile-size", type=int, default=None, help="Seamless tile size for 2K/4K photos (default: 512)")
@@ -544,6 +572,7 @@ def main():
         checkpoint_path=args.model,
         config=cfg,
         visual_projector_path=args.visual_projector,
+        feature_corrector_path=args.feature_corrector,
     )
 
     bgr = cv2.imread(args.image)
@@ -596,6 +625,7 @@ def main():
         use_visual_projector=True,
         visual_steer_alpha=args.visual_steer_alpha,
         gen_pnp_lock=args.pnp_lock,
+        gen_corrector_strength=args.corrector_strength,
     )
 
     out_dir = Path(args.output_dir)

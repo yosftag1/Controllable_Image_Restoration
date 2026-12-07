@@ -715,6 +715,8 @@ def test_generative_refiner_mock():
     assert torch.allclose(y_tiled[:, :, :, 32:], x[:, :, :, 32:], atol=1e-6)
 
     # Option #2: DINOv2VisualProjector + fidelity_delta steering + checkpoint reload
+    from models.feature_corrector import UNetFeatureCorrector, probe_unet_up_channels
+
     proj = DINOv2VisualProjector(
         sem_spatial_dim=model.semantic_encoder.spatial_dim,
         sem_global_dim=model.semantic_encoder.global_dim,
@@ -726,10 +728,24 @@ def test_generative_refiner_mock():
         base_prompt_embeds=model.pos_prompt_embeds,
     )
     proj.set_fidelity_delta(torch.ones(1, model.prompt_seq_len, model.cross_attn_dim) * 0.01)
+    ch_map = probe_unet_up_channels(
+        model.unet,
+        target_indices=(0, 1),
+        in_channels=int(getattr(model.unet.config, "in_channels", 4)),
+        cross_attn_dim=model.cross_attn_dim,
+        prompt_seq_len=model.prompt_seq_len,
+    )
+    assert ch_map, "probe_unet_up_channels should discover mock UNet up_blocks"
+    corr = UNetFeatureCorrector(layer_channels=ch_map, hidden_dim=32)
     with tempfile.TemporaryDirectory() as tmp:
         ckpt_p = Path(tmp) / "vp.pt"
         torch.save({"projector_config": proj.get_config_dict(), "state_dict": proj.state_dict()}, str(ckpt_p))
         refiner.load_visual_projector(str(ckpt_p))
+
+        corr_p = Path(tmp) / "fc.pt"
+        torch.save({"corrector_config": corr.get_config_dict(), "state_dict": corr.state_dict()}, str(corr_p))
+        refiner.load_feature_corrector(str(corr_p))
+
         y_vis = refiner.refine(
             x,
             strength=0.50,
@@ -740,10 +756,12 @@ def test_generative_refiner_mock():
             src_01=src,
             use_visual_projector=True,
             visual_steer_alpha=1.0,
+            pnp_lock=0.5,
+            corrector_strength=1.0,
         )
         assert y_vis.shape == x.shape
         assert float(y_vis.min()) >= 0.0 and float(y_vis.max()) <= 1.0
-    print("[PASS] GenerativeDetailRefiner (#1 steering/anchoring/adaptive) & DINOv2VisualProjector (#2) verified.")
+    print("[PASS] GenerativeDetailRefiner (PnP, steering, adaptive), VisualProjector & UNetFeatureCorrector verified.")
 
 
 if __name__ == "__main__":

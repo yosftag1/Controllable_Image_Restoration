@@ -74,6 +74,15 @@ python train.py --resume /kaggle/input/<controllable_resteration_v1>/model_best.
 ```
 Outputs are written to `checkpoints/finetune_detail/` (with the new `model_best.pt` saved there) and `logs/finetune_detail/` so the resumed checkpoint is not overwritten. Pass `--ft-pixel-lr 0` to freeze the fidelity (`detail_scale=0`) path completely.
 
+**In-Space SD-Turbo Feature Corrector (`up_1 + up_2`, ~3.5M params, ~20–30 min on 1× T4):**
+```bash
+python train_feature_corrector.py \
+  --model /kaggle/input/<your-ckpt>/model_best.pt \
+  --train-root "/kaggle/input/<df2k-ost>/train" \
+  --epochs 2 --steps-per-epoch 800 --batch-size 4 --grad-accum 2 --patch-size 320
+```
+Saves `checkpoints/feature_corrector/feature_corrector_best.pt` and preview strips in `outputs/feature_corrector_previews/`. Pass `--feature-corrector checkpoints/feature_corrector/feature_corrector_best.pt` to `inference.py` or `app.py` (auto-loaded by `app.py` if present).
+
 **Text-Free DINOv2 Visual Projector (trains only the ~6M projector against frozen SD-Turbo, ~10–20 min on T4):**
 ```bash
 python train_visual_projector.py \
