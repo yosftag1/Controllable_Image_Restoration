@@ -597,6 +597,9 @@ class ControllableRestorer(nn.Module):
             base_prompt_embeds = torch.zeros(1, prompt_seq_len, cross_attn_dim, dtype=torch.float32)
             neg_prompt_embeds = torch.zeros(1, prompt_seq_len, cross_attn_dim, dtype=torch.float32)
 
+        self.generator_repo_id = repo_id
+        self.cross_attn_dim = cross_attn_dim
+        self.prompt_seq_len = prompt_seq_len
         self.register_buffer("pos_prompt_embeds", base_prompt_embeds.clone(), persistent=False)
         self.register_buffer("neg_prompt_embeds", neg_prompt_embeds.clone(), persistent=False)
 

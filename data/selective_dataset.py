@@ -1375,7 +1375,7 @@ def render_text_overlay(img_u8: np.ndarray, rng: np.random.Generator = None) -> 
             overlay = overlay.rotate(angle, resample=Image.BICUBIC, center=(cx, cy))
 
         composed = Image.alpha_composite(base_rgba, overlay).convert("RGB")
-        return np.ascontiguousarray(np.asarray(composed, dtype=np.uint8))
+        return np.ascontiguousarray(np.array(composed, dtype=np.uint8, copy=True))
     except Exception:
         return img_u8
 

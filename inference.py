@@ -21,6 +21,7 @@ if PROJECT_ROOT not in sys.path:
 from config import Config
 from data.selective_dataset import SelectiveDegradationPipeline
 from models.controllable_restorer import ControllableRestorer
+from models.generative_refiner import GenerativeDetailRefiner
 from train import cast_frozen_base_to_fp16
 from utils.image_benchmark import run_single_image_benchmark
 from utils.semantic_mask import (
@@ -75,6 +76,7 @@ class ControllableInferencer:
             cast_frozen_base_to_fp16(self.model)
 
         self.model.eval()
+        self.refiner = GenerativeDetailRefiner(self.model)
 
     def _sync_config_from_dict(self, cfg_dict: dict) -> None:
         for key, val in cfg_dict.items():
@@ -129,6 +131,7 @@ class ControllableInferencer:
             gc.collect()
 
         self.model.eval()
+        self.refiner = GenerativeDetailRefiner(self.model)
         return {
             "path": self.checkpoint_path,
             "epoch": self.ckpt_epoch,
@@ -162,6 +165,11 @@ class ControllableInferencer:
         tile_overlap: Optional[int] = None,
         lens_distortion_k1: float = 0.0,
         upscale: int = 1,
+        gen_refine_strength: float = 0.0,
+        gen_prompt: str = "",
+        gen_structure_lock: float = 0.55,
+        gen_refine_steps: int = 2,
+        gen_seed: int = 42,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
         if abs(float(lens_distortion_k1)) > 1e-4:
@@ -263,12 +271,41 @@ class ControllableInferencer:
 
         if return_trajectory:
             pred_t, traj_tensors = out
+        else:
+            pred_t = out
+            traj_tensors = None
+
+        eff_gen_strength = float(gen_refine_strength or 0.0)
+        if eff_gen_strength > 1e-4:
+            act_map_4d = self.model.action_overlay.ensure_spatial_map(overlay, h, w)
+            gated_gen_strength = self.model._compute_inference_detail_scale(act_map_4d, eff_gen_strength)
+            if gated_gen_strength > 1e-4:
+                mask_t = (
+                    torch.from_numpy(resolved_mask).to(device=self.device, dtype=torch.float32)
+                    if resolved_mask is not None
+                    else None
+                )
+                with torch.amp.autocast("cuda", enabled=use_amp):
+                    pred_t = self.refiner.refine(
+                        restored_01=pred_t,
+                        strength=gated_gen_strength,
+                        prompt=gen_prompt,
+                        structure_lock=float(gen_structure_lock),
+                        steps=int(gen_refine_steps),
+                        seed=int(gen_seed),
+                        tile_size=eff_tile,
+                        tile_overlap=eff_overlap,
+                        mask_2d=mask_t,
+                    )
+                if return_trajectory and traj_tensors is not None:
+                    traj_tensors = list(traj_tensors) + [pred_t]
+
+        if return_trajectory and traj_tensors is not None:
             traj_u8 = [
                 np.clip(np.round(frame[0].permute(1, 2, 0).cpu().numpy() * 255.0), 0.0, 255.0).astype(np.uint8)
                 for frame in traj_tensors
             ]
         else:
-            pred_t = out
             traj_u8 = None
 
         pred_u8 = np.clip(
@@ -375,6 +412,31 @@ def main():
         default=None,
         help="Generative Texture Detail dial in [0.0, 1.0] (0.0=pixel-faithful PSNR, 0.65-1.0=crisp texture)",
     )
+    parser.add_argument(
+        "--gen-refine",
+        type=float,
+        default=0.0,
+        help="SD-Turbo Generative Refine pass strength in [0.0, 1.0] (0=off, 0.4-0.8=rich generative detail)",
+    )
+    parser.add_argument(
+        "--prompt",
+        type=str,
+        default="",
+        help="Optional scene/subject prompt for --gen-refine (e.g. 'marching band, brass saxophones, crisp faces')",
+    )
+    parser.add_argument(
+        "--structure-lock",
+        type=float,
+        default=0.55,
+        help="Low-frequency color & layout lock for --gen-refine in [0.0, 1.0] (default: 0.55)",
+    )
+    parser.add_argument(
+        "--gen-steps",
+        type=int,
+        default=2,
+        help="Number of SD-Turbo refine denoising steps (1-4, default: 2)",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for --gen-refine noise")
     parser.add_argument("--fidelity-scale", type=float, default=None, help="Internal base adapter scale (default: 1.0)")
     parser.add_argument("--steps", type=int, default=1, help="Number of passes (default: 1)")
     parser.add_argument("--tile-size", type=int, default=None, help="Seamless tile size for 2K/4K photos (default: 512)")
@@ -449,6 +511,11 @@ def main():
         tile_overlap=args.tile_overlap,
         lens_distortion_k1=args.lens_k1,
         upscale=args.upscale,
+        gen_refine_strength=args.gen_refine,
+        gen_prompt=args.prompt,
+        gen_structure_lock=args.structure_lock,
+        gen_refine_steps=args.gen_steps,
+        gen_seed=args.seed,
     )
 
     out_dir = Path(args.output_dir)

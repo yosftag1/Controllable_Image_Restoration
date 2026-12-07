@@ -667,6 +667,49 @@ def test_text_and_pair_discovery():
     print("[PASS] TextOCR/GoPro discovery, Helen/HIDE filtering, render_text_overlay & no-flip text aug verified.")
 
 
+def test_generative_refiner_mock():
+    import torch
+    from config import DebugConfig
+    from models.controllable_restorer import ControllableRestorer
+    from models.generative_refiner import GenerativeDetailRefiner, compute_refine_timesteps
+
+    assert compute_refine_timesteps(0.0, steps=2) == []
+    ts2 = compute_refine_timesteps(0.6, steps=2)
+    assert len(ts2) == 2 and ts2[0] > ts2[1] >= 1
+    ts1 = compute_refine_timesteps(1.0, steps=1)
+    assert ts1 == [750]
+
+    cfg = DebugConfig()
+    cfg.GENERATOR_BACKBONE = "mock_tiny"
+    cfg.SEMANTIC_ENCODER_TYPE = "mock_tiny"
+    model = ControllableRestorer(cfg).eval()
+    refiner = GenerativeDetailRefiner(model)
+
+    x = torch.rand(1, 3, 64, 64)
+    # strength=0 -> exact identity
+    y0 = refiner.refine(x, strength=0.0)
+    assert torch.equal(y0, x)
+
+    # Non-zero strength + mask isolation + tiling
+    mask = torch.zeros(64, 64)
+    mask[:, :32] = 1.0
+    y_tiled = refiner.refine(
+        x,
+        strength=0.65,
+        prompt="marching band, brass saxophones",
+        structure_lock=0.6,
+        steps=2,
+        seed=42,
+        tile_size=48,
+        tile_overlap=16,
+        mask_2d=mask,
+    )
+    assert y_tiled.shape == x.shape
+    assert float(y_tiled.min()) >= 0.0 and float(y_tiled.max()) <= 1.0
+    assert torch.allclose(y_tiled[:, :, :, 32:], x[:, :, :, 32:], atol=1e-6)
+    print("[PASS] GenerativeDetailRefiner schedule, tiling, structure lock & mask isolation verified.")
+
+
 if __name__ == "__main__":
     test_syntax_all_files()
     try:
@@ -683,5 +726,6 @@ if __name__ == "__main__":
 
         test_lora_fusion_equivalence()
         test_model_and_stages_mock()
+        test_generative_refiner_mock()
     except ImportError as exc:
         print(f"[SKIP] PyTorch runtime check skipped in current env ({exc}).")

@@ -81,6 +81,9 @@ class Config:
     # Single user-facing Generative Detail dial (`detail_scale` in [0, 1]) — gated to DETAIL_ACTION_TYPES only
     DEFAULT_FIDELITY_SCALE = 1.0
     DEFAULT_DETAIL_SCALE = 0.50
+    DEFAULT_GEN_REFINE_STRENGTH = 0.0
+    DEFAULT_GEN_REFINE_STEPS = 2
+    DEFAULT_GEN_STRUCTURE_LOCK = 0.55
 
     # Native 1-Step ADD-distilled SD-Turbo midpoint (`t=499`: 1/sqrt_ab=1.90, strong crisp prior, stable FP16)
     DEFAULT_INFERENCE_STEPS = 1

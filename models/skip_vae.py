@@ -400,5 +400,21 @@ class SkipConnectedVAE(nn.Module):
         rgb_01 = (rgb_minus1_to_1 * 0.5 + 0.5).clamp(0.0, 1.0)
         return rgb_01
 
+    def decode_latents(self, latents: torch.Tensor) -> torch.Tensor:
+        """Pure frozen-VAE decode without skip bridges (used by generative refinement)."""
+        dec = self.vae.decoder
+        vae_dtype = infer_module_dtype(dec, fallback=latents.dtype)
+        h = (latents / self.scaling_factor).to(vae_dtype)
+        if getattr(self.vae, "post_quant_conv", None) is not None:
+            h = self.vae.post_quant_conv(h)
+        h = dec.conv_in(h)
+        h = dec.mid_block(h)
+        for up_block in dec.up_blocks:
+            h = up_block(h)
+        h = dec.conv_norm_out(h)
+        h = dec.conv_act(h)
+        rgb_minus1_to_1 = dec.conv_out(h).float()
+        return (rgb_minus1_to_1 * 0.5 + 0.5).clamp(0.0, 1.0)
+
     def skip_bridge_parameters(self) -> List[nn.Parameter]:
         return list(self.up_skip_bridges.parameters())

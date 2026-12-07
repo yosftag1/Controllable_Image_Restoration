@@ -76,13 +76,16 @@ Outputs are written to `checkpoints/finetune_detail/` (with the new `model_best.
 
 ### 3. Controllable Inference, 2×/4× Super-Resolution & Gradio Studio
 ```bash
-# 2x Super-Resolution + DeJPEG with crisp Stage-2 detail:
+# 2x Super-Resolution + DeJPEG with crisp Stage-2 detail + SD-Turbo Generative Refine pass:
 python inference.py \
     --model checkpoints/model_best.pt \
     --image lowres_photo.jpg \
     --action "super_resolution=1.0,deartifact=0.6" \
     --upscale 2 \
-    --detail-scale 0.80
+    --detail-scale 0.80 \
+    --gen-refine 0.55 \
+    --prompt "marching band playing brass saxophones, crisp faces, red and gold uniforms" \
+    --structure-lock 0.55
 
 # Night Handheld Shot: Denoise + brighten shadows (+0.65), KEEP motion blur untouched!
 python inference.py \

@@ -379,7 +379,7 @@ def build_gradio_app(
                                 )
                                 slider_controls.append(s)
 
-                        gr.Markdown("#### C. Crisp Detail & Super-Resolution Upscale")
+                        gr.Markdown("#### C. Generative Detail (SD-Turbo Refine Pass) & Super-Resolution Upscale")
                         default_det = (
                             0.0
                             if inferencer.ckpt_stage == "pixel_stage"
@@ -391,8 +391,8 @@ def build_gradio_app(
                                 maximum=1.0,
                                 value=default_det,
                                 step=0.05,
-                                label="Crisp Detail Scale (detail_scale)",
-                                info="0.0 = Stage-1 faithful | 0.5-1.0 = Stage-2 crisp photographic detail (0% overshoot)",
+                                label="Generative Detail Strength",
+                                info="0.0 = Faithful restored base | 0.4-0.7 = Realistic texture | 0.8-1.0 = Strong SD-Turbo redraw",
                                 scale=3,
                             )
                             upscale_radio = gr.Radio(
@@ -401,6 +401,41 @@ def build_gradio_app(
                                 label="Output Upscale",
                                 info="2x/4x runs bicubic pre-upscale + tiled Super-Resolution",
                                 scale=2,
+                            )
+                        with gr.Row():
+                            gen_refine_chk = gr.Checkbox(
+                                value=True,
+                                label="Enable SD-Turbo Generative Refine Pass",
+                                info="Uses frozen pretrained SD-Turbo + CLIP prompt to synthesize fine detail",
+                                scale=2,
+                            )
+                            gen_prompt_box = gr.Textbox(
+                                value="",
+                                label="Scene / Subject Prompt (Optional)",
+                                placeholder="e.g. marching band playing brass saxophones, crisp faces, red and gold uniforms",
+                                scale=4,
+                            )
+                        with gr.Row():
+                            gen_lock_slider = gr.Slider(
+                                minimum=0.0,
+                                maximum=1.0,
+                                value=float(getattr(inferencer.config, "DEFAULT_GEN_STRUCTURE_LOCK", 0.55)),
+                                step=0.05,
+                                label="Structure & Color Lock",
+                                info="0.0 = creative freedom | 1.0 = strictly lock restored colors & layout",
+                                scale=3,
+                            )
+                            gen_steps_radio = gr.Radio(
+                                choices=[1, 2, 4],
+                                value=int(getattr(inferencer.config, "DEFAULT_GEN_REFINE_STEPS", 2)),
+                                label="Refine Steps",
+                                scale=1,
+                            )
+                            gen_seed_num = gr.Number(
+                                value=42,
+                                precision=0,
+                                label="Seed",
+                                scale=1,
                             )
 
                         with gr.Accordion("Localized Spatial Mask / 1-Click Semantic Object Control", open=False):
@@ -682,6 +717,11 @@ def build_gradio_app(
             clean_gt_np: Optional[np.ndarray],
             d_scale: float,
             up_val: int,
+            gen_refine_on: bool,
+            gen_prompt_txt: str,
+            gen_lock_val: float,
+            gen_steps_val: int,
+            gen_seed_val: float,
             tile_val: int,
             lens_k1_val: float,
             *slider_vals,
@@ -726,6 +766,7 @@ def build_gradio_app(
                 mask_preview = render_mask_overlay_preview(rgb, active_mask)
 
             up_factor = max(1, int(up_val or 1))
+            gen_str = float(d_scale) if bool(gen_refine_on) else 0.0
             t0 = time.perf_counter()
             with _INFER_LOCK:
                 restored_u8, _, _ = inferencer.restore(
@@ -739,6 +780,11 @@ def build_gradio_app(
                     tile_size=int(tile_val),
                     lens_distortion_k1=float(lens_k1_val),
                     upscale=up_factor,
+                    gen_refine_strength=gen_str,
+                    gen_prompt=str(gen_prompt_txt or ""),
+                    gen_structure_lock=float(gen_lock_val),
+                    gen_refine_steps=int(gen_steps_val or 2),
+                    gen_seed=int(gen_seed_val or 42),
                 )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -757,7 +803,7 @@ def build_gradio_app(
             summary_parts = [
                 f"**Resolution:** `{w}×{h}`" + (f" (`{up_factor}x` SR)" if up_factor > 1 else ""),
                 f"**Latency:** `{elapsed_ms:.0f} ms`",
-                f"**Crisp Detail:** `{float(d_scale):.2f}`",
+                f"**Gen Detail:** `{float(d_scale):.2f}`" + (f" (SD-Turbo `{int(gen_steps_val or 2)}`st, lock `{float(gen_lock_val):.2f}`)" if gen_str > 1e-4 else " (refine off)"),
                 f"**Pixel Δ:** mean `{mean_px_diff:.2f}` / max `{max_px_diff:.1f}` (out of 255)",
             ]
             if clean_gt_np is not None and clean_gt_np.shape == restored_u8.shape:
@@ -795,6 +841,11 @@ def build_gradio_app(
                 clean_ref_state,
                 detail_slider,
                 upscale_radio,
+                gen_refine_chk,
+                gen_prompt_box,
+                gen_lock_slider,
+                gen_steps_radio,
+                gen_seed_num,
                 tile_slider,
                 lens_k1_slider,
                 *slider_controls,
