@@ -74,6 +74,14 @@ python train.py --resume /kaggle/input/<controllable_resteration_v1>/model_best.
 ```
 Outputs are written to `checkpoints/finetune_detail/` (with the new `model_best.pt` saved there) and `logs/finetune_detail/` so the resumed checkpoint is not overwritten. Pass `--ft-pixel-lr 0` to freeze the fidelity (`detail_scale=0`) path completely.
 
+**Text-Free DINOv2 Visual Projector (trains only the ~6M projector against frozen SD-Turbo, ~10–20 min on T4):**
+```bash
+python train_visual_projector.py \
+  --train-root "/kaggle/input/<df2k-ost>/train" \
+  --epochs 2 --steps-per-epoch 1000 --batch-size 8 --patch-size 320
+```
+Saves `checkpoints/visual_projector/visual_projector_best.pt` (with calibrated `fidelity_delta` steering vector). Pass `--visual-projector checkpoints/visual_projector/visual_projector_best.pt` to `inference.py` or `app.py` (or load it from the Gradio UI).
+
 ### 3. Controllable Inference, 2×/4× Super-Resolution & Gradio Studio
 ```bash
 # 2x Super-Resolution + DeJPEG with crisp Stage-2 detail + SD-Turbo Generative Refine pass:

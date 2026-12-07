@@ -2,12 +2,15 @@
 
 Reuses the already-loaded frozen SD-Turbo UNet and VAE inside `ControllableRestorer`
 (with all restoration LoRAs and spatial action mods temporarily disabled) to run a
-1-to-4-step noise-injected img2img pass guided by CLIP text embeddings, followed by
-optional frequency-separated low-frequency structure locking.
+1-to-4-step noise-injected img2img pass with:
+  1. Fidelity score-space steering (`eps_pos + w * (eps_pos - eps_neg)`) — zero training
+  2. In-loop latent low-frequency anchoring between denoising steps — stops geometry drift
+  3. Adaptive spatial strength mask from `|restored - input|` — protects sharp/flat areas
+  4. Optional text-free `DINOv2VisualProjector` conditioning + learned `fidelity_delta` steering
 """
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import torch
 import torch.nn.functional as F
@@ -15,6 +18,7 @@ import torch.nn.functional as F
 from models.controllable_restorer import ControllableRestorer, _spatial_action_context
 from models.lora_layers import generator_lora_context, infer_module_dtype
 from models.semantic_encoder import load_hf_public_safe
+from models.visual_projector import DINOv2VisualProjector
 
 
 def _build_gaussian_kernel_1d(sigma: float, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -34,12 +38,12 @@ def _gaussian_lowpass(x: torch.Tensor, sigma: float = 8.0) -> torch.Tensor:
     k1d = _build_gaussian_kernel_1d(sigma, device=x.device, dtype=torch.float32)
     rad = k1d.numel() // 2
     x_f = x.float()
-    # Clamp reflect pad to < spatial size
     pad_x = min(rad, max(0, x_f.shape[-1] - 1))
     pad_y = min(rad, max(0, x_f.shape[-2] - 1))
     if pad_x < rad or pad_y < rad:
-        # Fallback for tiny tensors
-        k_eff = _build_gaussian_kernel_1d(min(sigma, max(0.5, min(x_f.shape[-2], x_f.shape[-1]) / 6.0)), x.device, torch.float32)
+        k_eff = _build_gaussian_kernel_1d(
+            min(sigma, max(0.5, min(x_f.shape[-2], x_f.shape[-1]) / 6.0)), x.device, torch.float32
+        )
         rad = min(k_eff.numel() // 2, max(0, min(x_f.shape[-2], x_f.shape[-1]) - 1))
         if rad == 0:
             return x_f
@@ -76,9 +80,7 @@ def compute_refine_timesteps(
     t_start = max(1, min(num_train_timesteps - 1, t_start))
     if n_steps == 1:
         return [t_start]
-    # Evenly spaced descending schedule from t_start toward 0 (e.g. [650, 325] for 2 steps)
     raw = [max(1, int(round(t_start * (n_steps - i) / float(n_steps)))) for i in range(n_steps)]
-    # Deduplicate while preserving descending order
     out: List[int] = []
     for t in raw:
         if not out or t < out[-1]:
@@ -86,14 +88,56 @@ def compute_refine_timesteps(
     return out
 
 
+def compute_adaptive_spatial_mask(
+    restored_01: torch.Tensor,
+    src_01: torch.Tensor,
+    floor: float = 0.35,
+    sigma: float = 6.0,
+) -> torch.Tensor:
+    """Build a smooth [B, 1, H, W] refinement map stronger where `|restored - src|` is large."""
+    diff = (restored_01.float() - src_01.float()).abs().mean(dim=1, keepdim=True)
+    diff_s = _gaussian_lowpass(diff, sigma=sigma)
+    mean_v = diff_s.mean(dim=(2, 3), keepdim=True)
+    std_v = diff_s.std(dim=(2, 3), keepdim=True)
+    scale = (mean_v + 2.0 * std_v).clamp(min=0.04)
+    norm_w = (diff_s / scale).clamp(0.0, 1.0)
+    fl = min(1.0, max(0.0, float(floor)))
+    return fl + (1.0 - fl) * norm_w
+
+
 class GenerativeDetailRefiner:
     """Zero-extra-VRAM SD-Turbo img2img detail refiner sharing weights with `ControllableRestorer`."""
 
-    def __init__(self, restorer: ControllableRestorer):
+    def __init__(
+        self,
+        restorer: ControllableRestorer,
+        visual_projector: Optional[DINOv2VisualProjector] = None,
+    ):
         self.restorer = restorer
+        self.visual_projector: Optional[DINOv2VisualProjector] = visual_projector
+        self.visual_projector_path: Optional[str] = None
         self._tokenizer = None
         self._text_encoder = None
         self._prompt_cache: Dict[str, torch.Tensor] = {}
+
+    def set_visual_projector(
+        self,
+        projector: Optional[DINOv2VisualProjector],
+        path: Optional[str] = None,
+    ) -> None:
+        self.visual_projector = projector
+        self.visual_projector_path = path
+
+    def load_visual_projector(self, ckpt_path: str, device: Optional[torch.device] = None) -> DINOv2VisualProjector:
+        dev = device or next(self.restorer.parameters()).device
+        proj = DINOv2VisualProjector.from_checkpoint(
+            ckpt_path,
+            device=dev,
+            base_prompt_embeds=self.restorer.pos_prompt_embeds,
+        )
+        self.visual_projector = proj
+        self.visual_projector_path = str(ckpt_path)
+        return proj
 
     def _ensure_clip_cpu(self) -> bool:
         if self._tokenizer is not None and self._text_encoder is not None:
@@ -158,17 +202,32 @@ class GenerativeDetailRefiner:
         if emb.ndim != 3 or emb.shape[-1] != cross_dim:
             return self.restorer.pos_prompt_embeds
 
-        # Keep cache bounded
         if len(self._prompt_cache) >= 32:
             self._prompt_cache.pop(next(iter(self._prompt_cache)))
         self._prompt_cache[full_prompt] = emb.contiguous()
         return self._prompt_cache[full_prompt]
+
+    def _raw_to_eps(
+        self,
+        raw_out: torch.Tensor,
+        z_t: torch.Tensor,
+        sqrt_ab: torch.Tensor,
+        sqrt_om: torch.Tensor,
+    ) -> torch.Tensor:
+        pred_type = getattr(self.restorer, "prediction_type", "epsilon")
+        if pred_type == "v_prediction":
+            return sqrt_om * z_t.float() + sqrt_ab * raw_out.float()
+        if pred_type == "sample":
+            return (z_t.float() - sqrt_ab * raw_out.float()) / sqrt_om.clamp(min=1e-6)
+        return raw_out.float()
 
     def _predict_x0_frozen(
         self,
         z_t: torch.Tensor,
         t_val: int,
         prompt_emb: torch.Tensor,
+        neg_emb: Optional[torch.Tensor] = None,
+        guidance_scale: float = 0.0,
     ) -> torch.Tensor:
         bsz = z_t.shape[0]
         dev = z_t.device
@@ -183,10 +242,31 @@ class GenerativeDetailRefiner:
         sqrt_om = torch.sqrt((1.0 - alpha_bar).clamp(min=0.0))
 
         unet_dtype = infer_module_dtype(self.restorer.unet, fallback=z_t.dtype)
+        pos_in = prompt_emb.to(device=dev, dtype=unet_dtype)
+        if pos_in.shape[0] == 1 and bsz > 1:
+            pos_in = pos_in.expand(bsz, -1, -1)
+
+        w_cfg = max(0.0, float(guidance_scale))
+        if w_cfg > 1e-4 and neg_emb is not None:
+            neg_in = neg_emb.to(device=dev, dtype=unet_dtype)
+            if neg_in.shape[0] == 1 and bsz > 1:
+                neg_in = neg_in.expand(bsz, -1, -1)
+            cat_z = torch.cat([z_t, z_t], dim=0).to(unet_dtype)
+            cat_t = torch.cat([t_tensor, t_tensor], dim=0)
+            cat_emb = torch.cat([pos_in, neg_in], dim=0)
+            raw_all = self.restorer.unet(cat_z, cat_t, encoder_hidden_states=cat_emb).sample.float()
+            raw_pos, raw_neg = raw_all.chunk(2, dim=0)
+            eps_pos = self._raw_to_eps(raw_pos, z_t, sqrt_ab, sqrt_om)
+            eps_neg = self._raw_to_eps(raw_neg, z_t, sqrt_ab, sqrt_om)
+            # Gentle clamp keeps distilled SD-Turbo free of contrast/color burn
+            delta = (eps_pos - eps_neg).clamp(-2.5, 2.5)
+            eps_guided = eps_pos + w_cfg * delta
+            return (z_t.float() - sqrt_om * eps_guided) / sqrt_ab
+
         raw_pred = self.restorer.unet(
             z_t.to(unet_dtype),
             t_tensor,
-            encoder_hidden_states=prompt_emb.to(device=dev, dtype=unet_dtype).expand(bsz, -1, -1),
+            encoder_hidden_states=pos_in,
         ).sample.float()
 
         pred_type = getattr(self.restorer, "prediction_type", "epsilon")
@@ -201,8 +281,14 @@ class GenerativeDetailRefiner:
         self,
         tile_01: torch.Tensor,
         timesteps: List[int],
-        prompt_emb: torch.Tensor,
+        text_emb: torch.Tensor,
+        neg_emb: Optional[torch.Tensor],
+        guidance_scale: float,
+        structure_lock: float,
         seed: int,
+        has_user_prompt: bool = False,
+        use_visual_projector: bool = True,
+        visual_steer_alpha: float = 1.0,
         tile_noise_slice: Optional[List[torch.Tensor]] = None,
     ) -> torch.Tensor:
         _, _, th, tw = tile_01.shape
@@ -220,10 +306,31 @@ class GenerativeDetailRefiner:
             else self.restorer.alphas_cumprod.to(dev)
         )
 
+        # Optional text-free dense DINOv2 visual conditioning for this tile
+        cond_emb = text_emb
+        if use_visual_projector and self.visual_projector is not None:
+            sem_out = self.restorer.semantic_encoder(tile_padded)
+            proj_dev = next(self.visual_projector.parameters()).device
+            vis_emb = self.visual_projector(
+                sem_out["tokens"].to(proj_dev),
+                sem_out["global"].to(proj_dev),
+                steer_alpha=float(visual_steer_alpha),
+            ).to(dev)
+            if has_user_prompt:
+                t_e = text_emb.to(device=dev, dtype=vis_emb.dtype)
+                if t_e.shape[0] == 1 and vis_emb.shape[0] > 1:
+                    t_e = t_e.expand(vis_emb.shape[0], -1, -1)
+                cond_emb = 0.65 * vis_emb + 0.35 * t_e
+            else:
+                cond_emb = vis_emb
+
+        lock = min(1.0, max(0.0, float(structure_lock)))
+
         with generator_lora_context(
             lambda_pix=0.0, lambda_sem=0.0, device=dev, spatial_action_map=None
         ), _spatial_action_context(None, device=dev):
             z_0 = self.restorer.skip_vae.encode_target_latents(tile_padded).float()
+            lp_z0 = _gaussian_lowpass(z_0, sigma=2.0) if (lock > 1e-4 and len(timesteps) > 1) else None
 
             gen = torch.Generator(device="cpu")
             gen.manual_seed(int(seed) & 0x7FFFFFFF)
@@ -243,8 +350,18 @@ class GenerativeDetailRefiner:
 
             hat_z_0 = z_0
             for idx, t_val in enumerate(timesteps):
-                hat_z_0 = self._predict_x0_frozen(z_t, t_val, prompt_emb)
+                hat_z_0 = self._predict_x0_frozen(
+                    z_t,
+                    t_val,
+                    cond_emb,
+                    neg_emb=neg_emb,
+                    guidance_scale=guidance_scale,
+                )
                 if idx + 1 < len(timesteps):
+                    # In-loop latent low-frequency anchoring stops faces/geometry from drifting
+                    if lp_z0 is not None:
+                        lp_hat = _gaussian_lowpass(hat_z_0, sigma=2.0)
+                        hat_z_0 = hat_z_0 + (0.75 * lock) * (lp_z0 - lp_hat)
                     t_next = timesteps[idx + 1]
                     abar_n = abar_table[t_next].float()
                     eps_n = _get_eps(idx + 1)
@@ -268,8 +385,13 @@ class GenerativeDetailRefiner:
         tile_size: int = 512,
         tile_overlap: int = 96,
         mask_2d: Optional[torch.Tensor] = None,
+        guidance_scale: float = 0.35,
+        src_01: Optional[torch.Tensor] = None,
+        adaptive_strength: bool = True,
+        use_visual_projector: bool = True,
+        visual_steer_alpha: float = 1.0,
     ) -> torch.Tensor:
-        """Apply tiled SD-Turbo generative refinement + low-frequency structure lock."""
+        """Apply tiled SD-Turbo generative refinement with score steering, in-loop anchoring & adaptive masking."""
         s = min(1.0, max(0.0, float(strength)))
         if s <= 1e-4:
             return restored_01
@@ -279,12 +401,25 @@ class GenerativeDetailRefiner:
         if not timesteps:
             return restored_01
 
-        prompt_emb = self.encode_prompt(prompt)
+        has_user_prompt = bool((prompt or "").strip())
+        text_emb = self.encode_prompt(prompt)
+        neg_emb = getattr(self.restorer, "neg_prompt_embeds", None)
         bsz, _, h, w = restored_01.shape
         dev = restored_01.device
 
         if tile_size <= 0 or (h <= tile_size and w <= tile_size):
-            gen_01 = self._refine_tile(restored_01, timesteps, prompt_emb, seed=seed)
+            gen_01 = self._refine_tile(
+                restored_01,
+                timesteps,
+                text_emb=text_emb,
+                neg_emb=neg_emb,
+                guidance_scale=guidance_scale,
+                structure_lock=structure_lock,
+                seed=seed,
+                has_user_prompt=has_user_prompt,
+                use_visual_projector=use_visual_projector,
+                visual_steer_alpha=visual_steer_alpha,
+            )
         else:
             tile_h = min(h, int(tile_size))
             tile_w = min(w, int(tile_size))
@@ -292,7 +427,6 @@ class GenerativeDetailRefiner:
             y_starts = ControllableRestorer._compute_tile_starts(h, tile_h, overlap)
             x_starts = ControllableRestorer._compute_tile_starts(w, tile_w, overlap)
 
-            # Shared full-image latent noise grid so overlapping tiles stay spatially coherent
             lat_ch = int(getattr(self.restorer.unet.config, "in_channels", 4))
             lat_h = (h + 7) // 8
             lat_w = (w + 7) // 8
@@ -319,7 +453,17 @@ class GenerativeDetailRefiner:
                             tile_slice = [n[:, :, ly0:ly1, lx0:lx1] for n in full_noises]
                     tile_seed = int(seed) + ty_i * 1009 + tx_i * 37
                     tile_out = self._refine_tile(
-                        src_tile, timesteps, prompt_emb, seed=tile_seed, tile_noise_slice=tile_slice
+                        src_tile,
+                        timesteps,
+                        text_emb=text_emb,
+                        neg_emb=neg_emb,
+                        guidance_scale=guidance_scale,
+                        structure_lock=structure_lock,
+                        seed=tile_seed,
+                        has_user_prompt=has_user_prompt,
+                        use_visual_projector=use_visual_projector,
+                        visual_steer_alpha=visual_steer_alpha,
+                        tile_noise_slice=tile_slice,
                     )
                     win = ControllableRestorer._build_tile_feather_window(
                         y0, y1, x0, x1, h, w, overlap, device=dev
@@ -331,8 +475,6 @@ class GenerativeDetailRefiner:
 
         lock = min(1.0, max(0.0, float(structure_lock)))
         if lock > 1e-4:
-            # Higher structure lock uses a tighter low-pass sigma (down to ~3px at lock=1.0)
-            # so faces, edges & geometry stay anchored while micro-texture passes through.
             sigma = 10.0 - 7.0 * lock
             lp_rest = _gaussian_lowpass(restored_01.float(), sigma=sigma)
             lp_gen = _gaussian_lowpass(gen_01.float(), sigma=sigma)
@@ -341,10 +483,14 @@ class GenerativeDetailRefiner:
             out_01 = gen_01.float().clamp_(0.0, 1.0)
 
         # Smooth blend ramp over strength in (0, 0.30] eliminates the discontinuous jump
-        # at low slider values (e.g. 0.05) while preserving 100% generative output >= 0.30.
         blend_alpha = min(1.0, s / 0.30)
         if blend_alpha < 1.0:
             out_01 = (restored_01.float() * (1.0 - blend_alpha) + out_01 * blend_alpha).clamp_(0.0, 1.0)
+
+        # Adaptive spatial mask: refine stronger where restorer reconstructed heavy degradation
+        if adaptive_strength and src_01 is not None and src_01.shape == restored_01.shape:
+            adapt_w = compute_adaptive_spatial_mask(restored_01, src_01, floor=0.35, sigma=6.0)
+            out_01 = (restored_01.float() * (1.0 - adapt_w) + out_01 * adapt_w).clamp_(0.0, 1.0)
 
         if mask_2d is not None:
             m = mask_2d.to(device=dev, dtype=torch.float32)

@@ -84,6 +84,9 @@ class Config:
     DEFAULT_GEN_REFINE_STRENGTH = 0.0
     DEFAULT_GEN_REFINE_STEPS = 2
     DEFAULT_GEN_STRUCTURE_LOCK = 0.55
+    DEFAULT_GEN_GUIDANCE_SCALE = 0.35
+    DEFAULT_GEN_ADAPTIVE_STRENGTH = True
+    DEFAULT_VISUAL_STEER_ALPHA = 1.0
 
     # Native 1-Step ADD-distilled SD-Turbo midpoint (`t=499`: 1/sqrt_ab=1.90, strong crisp prior, stable FP16)
     DEFAULT_INFERENCE_STEPS = 1

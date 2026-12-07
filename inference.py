@@ -36,7 +36,13 @@ from utils.semantic_mask import (
 class ControllableInferencer:
     """High-level wrapper for V4 controllable global, directional & localized image restoration."""
 
-    def __init__(self, checkpoint_path: Optional[str] = None, config: Optional[Config] = None, device: str = "cuda"):
+    def __init__(
+        self,
+        checkpoint_path: Optional[str] = None,
+        config: Optional[Config] = None,
+        device: str = "cuda",
+        visual_projector_path: Optional[str] = None,
+    ):
         sys.last_traceback = None
         sys.last_value = None
         gc.collect()
@@ -77,6 +83,14 @@ class ControllableInferencer:
 
         self.model.eval()
         self.refiner = GenerativeDetailRefiner(self.model)
+        if visual_projector_path and os.path.isfile(visual_projector_path):
+            self.load_visual_projector(visual_projector_path)
+
+    def load_visual_projector(self, ckpt_path: str) -> str:
+        """Load a trained DINOv2VisualProjector checkpoint for text-free semantic refinement."""
+        self.refiner.load_visual_projector(ckpt_path, device=self.device)
+        print(f"[VisualProjector] Loaded {ckpt_path}", flush=True)
+        return str(ckpt_path)
 
     def _sync_config_from_dict(self, cfg_dict: dict) -> None:
         for key, val in cfg_dict.items():
@@ -130,8 +144,11 @@ class ControllableInferencer:
             del adapter_state
             gc.collect()
 
+        prev_proj = self.refiner.visual_projector if hasattr(self, "refiner") else None
+        prev_proj_path = self.refiner.visual_projector_path if hasattr(self, "refiner") else None
         self.model.eval()
-        self.refiner = GenerativeDetailRefiner(self.model)
+        self.refiner = GenerativeDetailRefiner(self.model, visual_projector=prev_proj)
+        self.refiner.visual_projector_path = prev_proj_path
         return {
             "path": self.checkpoint_path,
             "epoch": self.ckpt_epoch,
@@ -171,6 +188,10 @@ class ControllableInferencer:
         gen_refine_steps: int = 2,
         gen_seed: int = 42,
         bypass_trained: bool = False,
+        gen_guidance_scale: float = 0.35,
+        gen_adaptive_strength: bool = True,
+        use_visual_projector: bool = True,
+        visual_steer_alpha: float = 1.0,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
         if abs(float(lens_distortion_k1)) > 1e-4:
@@ -304,6 +325,11 @@ class ControllableInferencer:
                         tile_size=eff_tile,
                         tile_overlap=eff_overlap,
                         mask_2d=mask_t,
+                        guidance_scale=float(gen_guidance_scale),
+                        src_01=(None if bypass_trained else src_t),
+                        adaptive_strength=(bool(gen_adaptive_strength) and not bypass_trained),
+                        use_visual_projector=bool(use_visual_projector),
+                        visual_steer_alpha=float(visual_steer_alpha),
                     )
                 if return_trajectory and traj_tensors is not None:
                     traj_tensors = list(traj_tensors) + [pred_t]
@@ -450,6 +476,29 @@ def main():
         action="store_true",
         help="Ablation: skip trained restoration adapters and run raw pretrained SD-Turbo img2img only",
     )
+    parser.add_argument(
+        "--gen-guidance",
+        type=float,
+        default=0.35,
+        help="Fidelity score steering weight w in [0.0, 1.0] for --gen-refine (default: 0.35)",
+    )
+    parser.add_argument(
+        "--no-adaptive-refine",
+        action="store_true",
+        help="Disable adaptive spatial strength masking during --gen-refine",
+    )
+    parser.add_argument(
+        "--visual-projector",
+        type=str,
+        default=None,
+        help="Optional trained DINOv2VisualProjector .pt checkpoint for text-free semantic refinement",
+    )
+    parser.add_argument(
+        "--visual-steer-alpha",
+        type=float,
+        default=1.0,
+        help="Fidelity steering multiplier alpha for DINOv2VisualProjector (default: 1.0)",
+    )
     parser.add_argument("--fidelity-scale", type=float, default=None, help="Internal base adapter scale (default: 1.0)")
     parser.add_argument("--steps", type=int, default=1, help="Number of passes (default: 1)")
     parser.add_argument("--tile-size", type=int, default=None, help="Seamless tile size for 2K/4K photos (default: 512)")
@@ -483,7 +532,11 @@ def main():
         cfg.GENERATOR_BACKBONE = "mock_tiny"
         cfg.SEMANTIC_ENCODER_TYPE = "mock_tiny"
 
-    inferencer = ControllableInferencer(checkpoint_path=args.model, config=cfg)
+    inferencer = ControllableInferencer(
+        checkpoint_path=args.model,
+        config=cfg,
+        visual_projector_path=args.visual_projector,
+    )
 
     bgr = cv2.imread(args.image)
     if bgr is None:
@@ -530,6 +583,10 @@ def main():
         gen_refine_steps=args.gen_steps,
         gen_seed=args.seed,
         bypass_trained=args.bypass_trained,
+        gen_guidance_scale=args.gen_guidance,
+        gen_adaptive_strength=(not args.no_adaptive_refine),
+        use_visual_projector=True,
+        visual_steer_alpha=args.visual_steer_alpha,
     )
 
     out_dir = Path(args.output_dir)

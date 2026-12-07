@@ -442,6 +442,52 @@ def build_gradio_app(
                                 label="Seed",
                                 scale=1,
                             )
+                        with gr.Row():
+                            gen_guidance_slider = gr.Slider(
+                                minimum=0.0,
+                                maximum=1.0,
+                                value=float(getattr(inferencer.config, "DEFAULT_GEN_GUIDANCE_SCALE", 0.35)),
+                                step=0.05,
+                                label="Fidelity Score Guidance (w)",
+                                info="Zero-training score steering (eps_pos - eps_neg); keep <=0.6 on SD-Turbo",
+                                scale=3,
+                            )
+                            gen_adaptive_chk = gr.Checkbox(
+                                value=bool(getattr(inferencer.config, "DEFAULT_GEN_ADAPTIVE_STRENGTH", True)),
+                                label="Adaptive Spatial Strength",
+                                info="Refines harder where the restorer fixed heavy blur, protects already-sharp areas",
+                                scale=2,
+                            )
+                        with gr.Accordion("Text-Free DINOv2 Visual Projector (Option #2)", open=False):
+                            proj_status_txt = (
+                                f"Loaded: `{inferencer.refiner.visual_projector_path}`"
+                                if inferencer.refiner.visual_projector is not None
+                                else "Not loaded — train with `train_visual_projector.py` to enable text-free semantic steering."
+                            )
+                            proj_status_md = gr.Markdown(proj_status_txt)
+                            with gr.Row():
+                                proj_path_box = gr.Textbox(
+                                    value=str(inferencer.refiner.visual_projector_path or "./checkpoints/visual_projector/visual_projector_best.pt"),
+                                    label="Visual Projector Checkpoint (.pt)",
+                                    scale=4,
+                                )
+                                load_proj_btn = gr.Button("Load Projector", scale=1)
+                            with gr.Row():
+                                use_vis_proj_chk = gr.Checkbox(
+                                    value=True,
+                                    label="Use Visual Projector Conditioning",
+                                    info="Feeds dense DINOv2 tokens directly into SD-Turbo (no text prompt needed)",
+                                    scale=2,
+                                )
+                                vis_steer_slider = gr.Slider(
+                                    minimum=0.0,
+                                    maximum=2.0,
+                                    value=float(getattr(inferencer.config, "DEFAULT_VISUAL_STEER_ALPHA", 1.0)),
+                                    step=0.05,
+                                    label="Fidelity Steering (α)",
+                                    info="Moves visual embedding along calibrated E[clean - degraded] direction",
+                                    scale=3,
+                                )
 
                         with gr.Accordion("Localized Spatial Mask / 1-Click Semantic Object Control", open=False):
                             mask_mode = gr.Radio(
@@ -629,6 +675,17 @@ def build_gradio_app(
         refresh_btn.click(_on_refresh_checkpoints, outputs=[ckpt_dropdown])
         load_ckpt_btn.click(_on_load_checkpoint, inputs=[ckpt_dropdown], outputs=[status_md, detail_slider])
 
+        def _on_load_visual_projector(proj_path: str):
+            p_str = (proj_path or "").strip()
+            if not p_str or not os.path.isfile(p_str):
+                raise gr.Error(f"Visual projector checkpoint not found: {p_str}")
+            with _INFER_LOCK:
+                inferencer.load_visual_projector(p_str)
+            has_delta = bool(inferencer.refiner.visual_projector.has_fidelity_delta.item())
+            return f"Loaded: `{p_str}` (`fidelity_delta`: {'calibrated' if has_delta else 'none'})"
+
+        load_proj_btn.click(_on_load_visual_projector, inputs=[proj_path_box], outputs=[proj_status_md])
+
         def _on_preset_change(preset_name: str):
             vals = RESTORE_PRESETS.get(preset_name)
             if vals is None:
@@ -728,6 +785,10 @@ def build_gradio_app(
             gen_lock_val: float,
             gen_steps_val: int,
             gen_seed_val: float,
+            gen_guidance_val: float,
+            gen_adaptive_on: bool,
+            use_vis_proj_on: bool,
+            vis_steer_val: float,
             tile_val: int,
             lens_k1_val: float,
             *slider_vals,
@@ -792,6 +853,10 @@ def build_gradio_app(
                     gen_refine_steps=int(gen_steps_val or 2),
                     gen_seed=int(gen_seed_val or 42),
                     bypass_trained=bool(bypass_trained_on),
+                    gen_guidance_scale=float(gen_guidance_val),
+                    gen_adaptive_strength=bool(gen_adaptive_on),
+                    use_visual_projector=bool(use_vis_proj_on),
+                    visual_steer_alpha=float(vis_steer_val),
                 )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -855,6 +920,10 @@ def build_gradio_app(
                 gen_lock_slider,
                 gen_steps_radio,
                 gen_seed_num,
+                gen_guidance_slider,
+                gen_adaptive_chk,
+                use_vis_proj_chk,
+                vis_steer_slider,
                 tile_slider,
                 lens_k1_slider,
                 *slider_controls,
@@ -979,6 +1048,7 @@ def launch_app(
     port: Optional[int] = None,
     mock: bool = False,
     block: Optional[bool] = None,
+    visual_projector_path: Optional[str] = None,
 ):
     """Python-callable launcher ideal for Kaggle / Colab / Jupyter notebook cells."""
     try:
@@ -1000,7 +1070,17 @@ def launch_app(
         cfg.GENERATOR_BACKBONE = "mock_tiny"
         cfg.SEMANTIC_ENCODER_TYPE = "mock_tiny"
 
-    inferencer = ControllableInferencer(checkpoint_path=resolved_ckpt, config=cfg)
+    resolved_proj = visual_projector_path
+    if resolved_proj is None:
+        default_proj = os.path.join(cfg.CHECKPOINT_DIR, "visual_projector", "visual_projector_best.pt")
+        if os.path.isfile(default_proj):
+            resolved_proj = default_proj
+
+    inferencer = ControllableInferencer(
+        checkpoint_path=resolved_ckpt,
+        config=cfg,
+        visual_projector_path=resolved_proj,
+    )
     demo = build_gradio_app(inferencer, discovered)
 
     in_nb = _in_ipython_kernel()
@@ -1023,6 +1103,12 @@ def launch_app(
 def main():
     parser = argparse.ArgumentParser(description="Launch Gradio Web UI for Controllable Image Restoration (V4)")
     parser.add_argument("--model", type=str, default=None, help="Path to checkpoint (auto-discovers model_best.pt)")
+    parser.add_argument(
+        "--visual-projector",
+        type=str,
+        default=None,
+        help="Optional trained DINOv2VisualProjector checkpoint (.pt)",
+    )
     parser.add_argument("--share", action="store_true", default=None, help="Create a public *.gradio.live share URL")
     parser.add_argument("--no-share", action="store_true", help="Disable public *.gradio.live share tunnel")
     parser.add_argument("--port", type=int, default=None, help="Optional local server port (e.g. 7860)")
@@ -1037,6 +1123,7 @@ def main():
         port=args.port,
         mock=args.mock,
         block=True if args.block else None,
+        visual_projector_path=args.visual_projector,
     )
 
 

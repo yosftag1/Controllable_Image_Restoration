@@ -668,10 +668,12 @@ def test_text_and_pair_discovery():
 
 
 def test_generative_refiner_mock():
+    import tempfile
     import torch
     from config import DebugConfig
     from models.controllable_restorer import ControllableRestorer
     from models.generative_refiner import GenerativeDetailRefiner, compute_refine_timesteps
+    from models.visual_projector import DINOv2VisualProjector
 
     assert compute_refine_timesteps(0.0, steps=2) == []
     ts2 = compute_refine_timesteps(0.6, steps=2)
@@ -686,28 +688,62 @@ def test_generative_refiner_mock():
     refiner = GenerativeDetailRefiner(model)
 
     x = torch.rand(1, 3, 64, 64)
+    src = (x + 0.05 * torch.randn_like(x)).clamp(0.0, 1.0)
     # strength=0 -> exact identity
     y0 = refiner.refine(x, strength=0.0)
     assert torch.equal(y0, x)
 
-    # Non-zero strength + mask isolation + tiling
+    # Option #1: fidelity score guidance + in-loop anchoring + adaptive mask + tiling + mask isolation
     mask = torch.zeros(64, 64)
     mask[:, :32] = 1.0
     y_tiled = refiner.refine(
         x,
         strength=0.65,
-        prompt="marching band, brass saxophones",
+        prompt="",
         structure_lock=0.6,
         steps=2,
         seed=42,
         tile_size=48,
         tile_overlap=16,
         mask_2d=mask,
+        guidance_scale=0.40,
+        src_01=src,
+        adaptive_strength=True,
     )
     assert y_tiled.shape == x.shape
     assert float(y_tiled.min()) >= 0.0 and float(y_tiled.max()) <= 1.0
     assert torch.allclose(y_tiled[:, :, :, 32:], x[:, :, :, 32:], atol=1e-6)
-    print("[PASS] GenerativeDetailRefiner schedule, tiling, structure lock & mask isolation verified.")
+
+    # Option #2: DINOv2VisualProjector + fidelity_delta steering + checkpoint reload
+    proj = DINOv2VisualProjector(
+        sem_spatial_dim=model.semantic_encoder.spatial_dim,
+        sem_global_dim=model.semantic_encoder.global_dim,
+        cross_attn_dim=model.cross_attn_dim,
+        prompt_seq_len=model.prompt_seq_len,
+        hidden_dim=64,
+        num_layers=1,
+        num_heads=4,
+        base_prompt_embeds=model.pos_prompt_embeds,
+    )
+    proj.set_fidelity_delta(torch.ones(1, model.prompt_seq_len, model.cross_attn_dim) * 0.01)
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt_p = Path(tmp) / "vp.pt"
+        torch.save({"projector_config": proj.get_config_dict(), "state_dict": proj.state_dict()}, str(ckpt_p))
+        refiner.load_visual_projector(str(ckpt_p))
+        y_vis = refiner.refine(
+            x,
+            strength=0.50,
+            prompt="",
+            structure_lock=0.5,
+            steps=2,
+            guidance_scale=0.35,
+            src_01=src,
+            use_visual_projector=True,
+            visual_steer_alpha=1.0,
+        )
+        assert y_vis.shape == x.shape
+        assert float(y_vis.min()) >= 0.0 and float(y_vis.max()) <= 1.0
+    print("[PASS] GenerativeDetailRefiner (#1 steering/anchoring/adaptive) & DINOv2VisualProjector (#2) verified.")
 
 
 if __name__ == "__main__":
