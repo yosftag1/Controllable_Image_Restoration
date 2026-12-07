@@ -443,6 +443,15 @@ def build_gradio_app(
                                 scale=1,
                             )
                         with gr.Row():
+                            gen_pnp_slider = gr.Slider(
+                                minimum=0.0,
+                                maximum=1.0,
+                                value=float(getattr(inferencer.config, "DEFAULT_GEN_PNP_LOCK", 0.50)),
+                                step=0.05,
+                                label="PnP Attention Lock (UNet Q/K)",
+                                info="Injects restored self-attention Q/K inside SD-Turbo so high strength adds detail without warping faces/edges",
+                                scale=3,
+                            )
                             gen_guidance_slider = gr.Slider(
                                 minimum=0.0,
                                 maximum=1.0,
@@ -450,7 +459,7 @@ def build_gradio_app(
                                 step=0.05,
                                 label="Fidelity Score Guidance (w)",
                                 info="Zero-training score steering (eps_pos - eps_neg); keep <=0.6 on SD-Turbo",
-                                scale=3,
+                                scale=2,
                             )
                             gen_adaptive_chk = gr.Checkbox(
                                 value=bool(getattr(inferencer.config, "DEFAULT_GEN_ADAPTIVE_STRENGTH", True)),
@@ -785,6 +794,7 @@ def build_gradio_app(
             gen_lock_val: float,
             gen_steps_val: int,
             gen_seed_val: float,
+            gen_pnp_val: float,
             gen_guidance_val: float,
             gen_adaptive_on: bool,
             use_vis_proj_on: bool,
@@ -857,6 +867,7 @@ def build_gradio_app(
                     gen_adaptive_strength=bool(gen_adaptive_on),
                     use_visual_projector=bool(use_vis_proj_on),
                     visual_steer_alpha=float(vis_steer_val),
+                    gen_pnp_lock=float(gen_pnp_val),
                 )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -920,6 +931,7 @@ def build_gradio_app(
                 gen_lock_slider,
                 gen_steps_radio,
                 gen_seed_num,
+                gen_pnp_slider,
                 gen_guidance_slider,
                 gen_adaptive_chk,
                 use_vis_proj_chk,

@@ -192,6 +192,7 @@ class ControllableInferencer:
         gen_adaptive_strength: bool = True,
         use_visual_projector: bool = True,
         visual_steer_alpha: float = 1.0,
+        gen_pnp_lock: float = 0.50,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
         if abs(float(lens_distortion_k1)) > 1e-4:
@@ -330,6 +331,7 @@ class ControllableInferencer:
                         adaptive_strength=(bool(gen_adaptive_strength) and not bypass_trained),
                         use_visual_projector=bool(use_visual_projector),
                         visual_steer_alpha=float(visual_steer_alpha),
+                        pnp_lock=float(gen_pnp_lock),
                     )
                 if return_trajectory and traj_tensors is not None:
                     traj_tensors = list(traj_tensors) + [pred_t]
@@ -499,6 +501,12 @@ def main():
         default=1.0,
         help="Fidelity steering multiplier alpha for DINOv2VisualProjector (default: 1.0)",
     )
+    parser.add_argument(
+        "--pnp-lock",
+        type=float,
+        default=0.50,
+        help="Plug-and-Play (PnP) UNet self-attention Q/K & spatial feature injection strength in [0.0, 1.0] (default: 0.50)",
+    )
     parser.add_argument("--fidelity-scale", type=float, default=None, help="Internal base adapter scale (default: 1.0)")
     parser.add_argument("--steps", type=int, default=1, help="Number of passes (default: 1)")
     parser.add_argument("--tile-size", type=int, default=None, help="Seamless tile size for 2K/4K photos (default: 512)")
@@ -587,6 +595,7 @@ def main():
         gen_adaptive_strength=(not args.no_adaptive_refine),
         use_visual_projector=True,
         visual_steer_alpha=args.visual_steer_alpha,
+        gen_pnp_lock=args.pnp_lock,
     )
 
     out_dir = Path(args.output_dir)

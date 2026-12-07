@@ -105,6 +105,30 @@ def compute_adaptive_spatial_mask(
     return fl + (1.0 - fl) * norm_w
 
 
+def _collect_pnp_targets(unet: torch.nn.Module):
+    """Locate decoder self-attention Q/K projections (up_blocks 1 & 2) and early spatial ResNet (up_blocks 1)."""
+    attn_qk = []
+    feat_target = None
+    up_blocks = getattr(unet, "up_blocks", None)
+    if up_blocks is None:
+        return attn_qk, feat_target
+
+    for idx in (1, 2):
+        if idx >= len(up_blocks):
+            continue
+        blk = up_blocks[idx]
+        for mname, mod in blk.named_modules():
+            if mname.endswith(".attn1.to_q") or mname.endswith(".attn1.to_k"):
+                attn_qk.append((f"up{idx}.{mname}", mod))
+
+    if len(up_blocks) > 1:
+        inner = getattr(up_blocks[1], "block", up_blocks[1])
+        resnets = getattr(inner, "resnets", None)
+        if resnets is not None and len(resnets) > 1:
+            feat_target = ("up1.res1", resnets[1])
+    return attn_qk, feat_target
+
+
 class GenerativeDetailRefiner:
     """Zero-extra-VRAM SD-Turbo img2img detail refiner sharing weights with `ControllableRestorer`."""
 
@@ -289,6 +313,7 @@ class GenerativeDetailRefiner:
         has_user_prompt: bool = False,
         use_visual_projector: bool = True,
         visual_steer_alpha: float = 1.0,
+        pnp_lock: float = 0.50,
         tile_noise_slice: Optional[List[torch.Tensor]] = None,
     ) -> torch.Tensor:
         _, _, th, tw = tile_01.shape
@@ -325,12 +350,17 @@ class GenerativeDetailRefiner:
                 cond_emb = vis_emb
 
         lock = min(1.0, max(0.0, float(structure_lock)))
+        pnp_w = min(1.0, max(0.0, float(pnp_lock)))
+        pnp_attn_mods, pnp_feat_mod = _collect_pnp_targets(self.restorer.unet) if pnp_w > 1e-4 else ([], None)
+        use_pnp = bool(pnp_w > 1e-4 and (pnp_attn_mods or pnp_feat_mod is not None))
 
         with generator_lora_context(
             lambda_pix=0.0, lambda_sem=0.0, device=dev, spatial_action_map=None
         ), _spatial_action_context(None, device=dev):
             z_0 = self.restorer.skip_vae.encode_target_latents(tile_padded).float()
             lp_z0 = _gaussian_lowpass(z_0, sigma=2.0) if (lock > 1e-4 and len(timesteps) > 1) else None
+            unet_dtype = infer_module_dtype(self.restorer.unet, fallback=z_0.dtype)
+            bsz = z_0.shape[0]
 
             gen = torch.Generator(device="cpu")
             gen.manual_seed(int(seed) & 0x7FFFFFFF)
@@ -350,13 +380,66 @@ class GenerativeDetailRefiner:
 
             hat_z_0 = z_0
             for idx, t_val in enumerate(timesteps):
-                hat_z_0 = self._predict_x0_frozen(
-                    z_t,
-                    t_val,
-                    cond_emb,
-                    neg_emb=neg_emb,
-                    guidance_scale=guidance_scale,
-                )
+                pnp_cache: Dict[str, torch.Tensor] = {}
+                if use_pnp:
+                    # Pass 1 (PnP capture): record clean restored Q/K (and early ResNet spatial map)
+                    cap_handles = []
+
+                    def _make_cap(k_name: str):
+                        def _cap(_m, _i, out):
+                            if isinstance(out, torch.Tensor):
+                                pnp_cache[k_name] = out.detach()
+                        return _cap
+
+                    for k_name, mod in pnp_attn_mods:
+                        cap_handles.append(mod.register_forward_hook(_make_cap(k_name)))
+                    if idx == 0 and pnp_feat_mod is not None:
+                        cap_handles.append(pnp_feat_mod[1].register_forward_hook(_make_cap(pnp_feat_mod[0])))
+                    try:
+                        t_ref = torch.full((bsz,), int(t_val), device=dev, dtype=torch.long)
+                        ref_emb = cond_emb.to(device=dev, dtype=unet_dtype)
+                        if ref_emb.shape[0] == 1 and bsz > 1:
+                            ref_emb = ref_emb.expand(bsz, -1, -1)
+                        _ = self.restorer.unet(z_0.to(unet_dtype), t_ref, encoder_hidden_states=ref_emb)
+                    finally:
+                        for h_cap in cap_handles:
+                            h_cap.remove()
+
+                inj_handles = []
+                if use_pnp and pnp_cache:
+                    def _make_inj(ref_t: torch.Tensor, w_blend: float):
+                        def _inj(_m, _i, out):
+                            if not isinstance(out, torch.Tensor):
+                                return out
+                            r = ref_t.to(device=out.device, dtype=out.dtype)
+                            if out.shape[0] != r.shape[0] and out.shape[0] % r.shape[0] == 0:
+                                reps = out.shape[0] // r.shape[0]
+                                r = r.repeat(reps, *([1] * (r.ndim - 1)))
+                            if r.shape != out.shape:
+                                return out
+                            return out * (1.0 - w_blend) + r * w_blend
+                        return _inj
+
+                    for k_name, mod in pnp_attn_mods:
+                        if k_name in pnp_cache:
+                            inj_handles.append(mod.register_forward_hook(_make_inj(pnp_cache[k_name], pnp_w)))
+                    if idx == 0 and pnp_feat_mod is not None and pnp_feat_mod[0] in pnp_cache:
+                        inj_handles.append(
+                            pnp_feat_mod[1].register_forward_hook(_make_inj(pnp_cache[pnp_feat_mod[0]], 0.60 * pnp_w))
+                        )
+
+                try:
+                    hat_z_0 = self._predict_x0_frozen(
+                        z_t,
+                        t_val,
+                        cond_emb,
+                        neg_emb=neg_emb,
+                        guidance_scale=guidance_scale,
+                    )
+                finally:
+                    for h_inj in inj_handles:
+                        h_inj.remove()
+
                 if idx + 1 < len(timesteps):
                     # In-loop latent low-frequency anchoring stops faces/geometry from drifting
                     if lp_z0 is not None:
@@ -390,6 +473,7 @@ class GenerativeDetailRefiner:
         adaptive_strength: bool = True,
         use_visual_projector: bool = True,
         visual_steer_alpha: float = 1.0,
+        pnp_lock: float = 0.50,
     ) -> torch.Tensor:
         """Apply tiled SD-Turbo generative refinement with score steering, in-loop anchoring & adaptive masking."""
         s = min(1.0, max(0.0, float(strength)))
@@ -419,6 +503,7 @@ class GenerativeDetailRefiner:
                 has_user_prompt=has_user_prompt,
                 use_visual_projector=use_visual_projector,
                 visual_steer_alpha=visual_steer_alpha,
+                pnp_lock=pnp_lock,
             )
         else:
             tile_h = min(h, int(tile_size))
@@ -463,6 +548,7 @@ class GenerativeDetailRefiner:
                         has_user_prompt=has_user_prompt,
                         use_visual_projector=use_visual_projector,
                         visual_steer_alpha=visual_steer_alpha,
+                        pnp_lock=pnp_lock,
                         tile_noise_slice=tile_slice,
                     )
                     win = ControllableRestorer._build_tile_feather_window(
