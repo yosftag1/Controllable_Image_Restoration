@@ -728,15 +728,16 @@ def test_generative_refiner_mock():
         base_prompt_embeds=model.pos_prompt_embeds,
     )
     proj.set_fidelity_delta(torch.ones(1, model.prompt_seq_len, model.cross_attn_dim) * 0.01)
+    in_ch = int(getattr(model.unet.config, "in_channels", 4))
     ch_map = probe_unet_up_channels(
         model.unet,
         target_indices=(0, 1),
-        in_channels=int(getattr(model.unet.config, "in_channels", 4)),
+        in_channels=in_ch,
         cross_attn_dim=model.cross_attn_dim,
         prompt_seq_len=model.prompt_seq_len,
     )
     assert ch_map, "probe_unet_up_channels should discover mock UNet up_blocks"
-    corr = UNetFeatureCorrector(layer_channels=ch_map, hidden_dim=32)
+    corr = UNetFeatureCorrector(layer_channels=ch_map, ref_channels=in_ch, hidden_dim=32)
     with tempfile.TemporaryDirectory() as tmp:
         ckpt_p = Path(tmp) / "vp.pt"
         torch.save({"projector_config": proj.get_config_dict(), "state_dict": proj.state_dict()}, str(ckpt_p))

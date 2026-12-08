@@ -5,12 +5,13 @@ inside frozen SD-Turbo is concentrated in decoder blocks `up_1` (H/16) and `up_2
 and is spatially local (`DirCons ~ 0.14-0.22`).
 
 Each target block attaches a lightweight zero-initialized 3x3 spatial residual corrector
-that takes `[h_gen, h_ref]` + timestep `t` and predicts a sharp, phase-aligned residual
-`delta_h` directly in the UNet's native feature space (~3-4M params total).
+that takes `h_gen` (noisy UNet decoder features) + un-noised `z_ref` (clean restored VAE
+latent encoded through a lightweight spatial stem) + timestep `t`, and predicts a sharp,
+phase-aligned residual `delta_h` directly in the UNet's native feature space (~2.8M params).
 """
 
 import math
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional
 
 import torch
 import torch.nn as nn
@@ -27,15 +28,26 @@ def _pick_group_count(channels: int, max_groups: int = 32) -> int:
 
 
 class _SpatialResidualCorrectorBlock(nn.Module):
-    """Lightweight timestep-conditioned 3x3 spatial corrector predicting `delta_h` in UNet space."""
+    """Timestep-conditioned 3x3 spatial corrector fusing noisy `h_gen` with un-noised `z_ref`."""
 
-    def __init__(self, channels: int, hidden_dim: int = 192):
+    def __init__(self, channels: int, ref_channels: int = 4, hidden_dim: int = 192, ref_embed_dim: int = 64):
         super().__init__()
         self.channels = int(channels)
+        self.ref_channels = int(ref_channels)
         self.hidden_dim = int(hidden_dim)
+        self.ref_embed_dim = int(ref_embed_dim)
 
+        # Lightweight spatial encoder on un-noised `z_ref` so 4 latent channels aren't drowned out by 1280 UNet channels
+        self.ref_stem = nn.Sequential(
+            nn.Conv2d(self.ref_channels, self.ref_embed_dim, kernel_size=3, padding=1),
+            nn.GroupNorm(_pick_group_count(self.ref_embed_dim), self.ref_embed_dim),
+            nn.SiLU(),
+            nn.Conv2d(self.ref_embed_dim, self.ref_embed_dim, kernel_size=3, padding=1),
+            nn.GroupNorm(_pick_group_count(self.ref_embed_dim), self.ref_embed_dim),
+            nn.SiLU(),
+        )
         self.in_proj = nn.Sequential(
-            nn.Conv2d(self.channels * 2, self.hidden_dim, kernel_size=1),
+            nn.Conv2d(self.channels + self.ref_embed_dim, self.hidden_dim, kernel_size=1),
             nn.GroupNorm(_pick_group_count(self.hidden_dim), self.hidden_dim),
             nn.SiLU(),
         )
@@ -66,15 +78,16 @@ class _SpatialResidualCorrectorBlock(nn.Module):
         args = t_norm.float().view(-1, 1) * self.t_freqs.to(device=t_norm.device).view(1, -1) * math.pi
         return torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
 
-    def forward(self, h_gen: torch.Tensor, h_ref: torch.Tensor, t_norm: torch.Tensor) -> torch.Tensor:
+    def forward(self, h_gen: torch.Tensor, z_ref: torch.Tensor, t_norm: torch.Tensor) -> torch.Tensor:
         bsz = h_gen.shape[0]
-        r = h_ref.to(device=h_gen.device, dtype=torch.float32)
+        r = z_ref.to(device=h_gen.device, dtype=torch.float32)
         if r.shape[0] != bsz and bsz % r.shape[0] == 0:
             r = r.repeat(bsz // r.shape[0], 1, 1, 1)
         if r.shape[-2:] != h_gen.shape[-2:]:
             r = F.interpolate(r, size=h_gen.shape[-2:], mode="bilinear", align_corners=False)
 
-        x = torch.cat([h_gen.float(), r], dim=1)
+        ref_feat = self.ref_stem(r)
+        x = torch.cat([h_gen.float(), ref_feat], dim=1)
         h = self.in_proj(x)
 
         t_vec = t_norm.to(device=h.device, dtype=torch.float32)
@@ -146,21 +159,27 @@ def probe_unet_up_channels(
 
 
 class UNetFeatureCorrector(nn.Module):
-    """Collection of per-block spatial feature correctors for frozen SD-Turbo decoder blocks."""
+    """Collection of per-block spatial feature correctors conditioned on un-noised `z_ref`."""
 
     def __init__(
         self,
         layer_channels: Dict[str, int],
+        ref_channels: int = 4,
         hidden_dim: int = 192,
+        ref_embed_dim: int = 64,
     ):
         super().__init__()
         self.layer_channels = {str(k): int(v) for k, v in layer_channels.items()}
+        self.ref_channels = int(ref_channels)
         self.hidden_dim = int(hidden_dim)
+        self.ref_embed_dim = int(ref_embed_dim)
         self.blocks = nn.ModuleDict(
             {
                 k: _SpatialResidualCorrectorBlock(
                     channels=ch,
+                    ref_channels=self.ref_channels,
                     hidden_dim=min(self.hidden_dim, max(64, ch // 4)),
+                    ref_embed_dim=self.ref_embed_dim,
                 )
                 for k, ch in self.layer_channels.items()
             }
@@ -183,21 +202,23 @@ class UNetFeatureCorrector(nn.Module):
     def get_config_dict(self) -> dict:
         return {
             "layer_channels": dict(self.layer_channels),
+            "ref_channels": self.ref_channels,
             "hidden_dim": self.hidden_dim,
+            "ref_embed_dim": self.ref_embed_dim,
         }
 
     def forward_layer(
         self,
         layer_key: str,
         h_gen: torch.Tensor,
-        h_ref: torch.Tensor,
+        z_ref: torch.Tensor,
         t_val: torch.Tensor,
         strength: float = 1.0,
     ) -> torch.Tensor:
         if layer_key not in self.blocks or abs(float(strength)) <= 1e-5:
             return h_gen
         t_norm = t_val.float() / 1000.0
-        delta = self.blocks[layer_key](h_gen, h_ref, t_norm)
+        delta = self.blocks[layer_key](h_gen, z_ref, t_norm)
         return h_gen + float(strength) * delta
 
     @classmethod
@@ -215,7 +236,9 @@ class UNetFeatureCorrector(nn.Module):
             raise ValueError(f"Invalid feature corrector checkpoint (missing 'corrector_config'): {ckpt_path}")
         mod = cls(
             layer_channels=cfg["layer_channels"],
+            ref_channels=int(cfg.get("ref_channels", 4)),
             hidden_dim=int(cfg.get("hidden_dim", 192)),
+            ref_embed_dim=int(cfg.get("ref_embed_dim", 64)),
         )
         state = ckpt.get("state_dict") or ckpt
         mod.load_state_dict(state, strict=True)

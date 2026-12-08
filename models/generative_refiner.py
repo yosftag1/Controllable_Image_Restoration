@@ -469,7 +469,7 @@ class GenerativeDetailRefiner:
                             def _cinj(_m, _i, out):
                                 if not isinstance(out, torch.Tensor):
                                     return out
-                                return corr_mod.forward_layer(k_name, out, out.detach(), t_ref, strength=corr_w)
+                                return corr_mod.forward_layer(k_name, out, z_0, t_ref, strength=corr_w)
                             return _cinj
 
                         for uidx in corr_up_idxs:

@@ -1,14 +1,17 @@
 """Fast Multi-GPU (DDP) Trainer for Targeted In-Space SD-Turbo Feature Corrector (`up_1` + `up_2`).
 
-Trains only `UNetFeatureCorrector` (~3.4M params) while keeping SD-Turbo UNet, VAE,
+Trains only `UNetFeatureCorrector` (~2.8M params) while keeping SD-Turbo UNet, VAE,
 and your Stage-1 ControllableRestorer completely frozen in FP16.
 Automatically launches 2-GPU DDP on Kaggle 2x T4 (pass `--no-ddp` to force 1 GPU).
 
-Objective (sharpness-first, no heavy pixel L1):
-  1. Direct internal feature alignment on `up_1` & `up_2`: L1(h_corr, h_clean)
-  2. Low-pass RGB Charbonnier anchor (preserves colors/layout without blurring texture)
-  3. Real VGG-LPIPS perceptual loss (loaded directly without unused VGG19)
-  4. Full-res UNet Pixel Discriminator GAN loss (after short 200-step D warmup)
+Key design (verified against `probe_unet_space.py`):
+  - Grounded timesteps `t in {199, 299, 399}` (abar = 0.76, 0.59, 0.43) so SD-Turbo
+    adds crisp micro-texture without hallucinating unrelated objects.
+  - Conditions `up_1` & `up_2` directly on un-noised `z_rest` (zero extra UNet pass).
+  - Focuses training on detail-starved tasks (`super_resolution`, `deblur_motion`, `deartifact`).
+  - Sharpness-first loss: Real VGG-LPIPS (1.0) + low-pass RGB anchor (0.35) +
+    full-res Pixel GAN (0.20 after 200-step warmup) + light cosine feature regularizer (0.05).
+  - Logs `lpips` side-by-side against `rest_lpips` (Stage-1 baseline) on every log line.
 """
 
 import argparse
@@ -114,22 +117,86 @@ def _to_u8(t_chw: torch.Tensor) -> np.ndarray:
     return np.clip(np.round(t_chw.detach().float().clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy() * 255.0), 0, 255).astype(np.uint8)
 
 
-def _save_preview_strip(
+@torch.no_grad()
+def _render_and_save_preview(
     deg_01: torch.Tensor,
-    rest_01: torch.Tensor,
-    corr_01: torch.Tensor,
     clean_01: torch.Tensor,
+    restorer: ControllableRestorer,
+    corrector: UNetFeatureCorrector,
+    all_act_1: torch.Tensor,
+    abar_table: torch.Tensor,
+    pos_emb_1: torch.Tensor,
+    pred_type: str,
+    unet_dtype: torch.dtype,
+    use_amp: bool,
+    has_stage1_ckpt: bool,
+    detail_scale: float,
+    preview_t: int,
     out_path: Path,
 ) -> None:
+    """Render clean apple-to-apples strip: degraded | Stage-1 restorer | +corrector (@t=preview_t) | clean."""
+    device = deg_01.device
+    bsz = deg_01.shape[0]
+    corrector.eval()
+
+    if has_stage1_ckpt:
+        with torch.amp.autocast("cuda", enabled=use_amp):
+            rest_01 = restorer.sample(
+                src_01=deg_01,
+                action_input=all_act_1.expand(bsz, -1),
+                steps=1,
+                fidelity_scale=1.0,
+                detail_scale=float(detail_scale),
+            ).float()
+    else:
+        rest_01 = deg_01
+
+    num_sched = int(abar_table.numel())
+    t_val = max(1, min(num_sched - 1, int(preview_t)))
+    t_idx = torch.full((bsz,), t_val, device=device, dtype=torch.long)
+    abar = abar_table.index_select(0, t_idx).view(-1, 1, 1, 1).float()
+    sqrt_ab = torch.sqrt(abar.clamp(min=1e-6))
+    sqrt_om = torch.sqrt((1.0 - abar).clamp(min=0.0))
+    pos_emb = pos_emb_1.expand(bsz, -1, -1)
+
+    with generator_lora_context(
+        lambda_pix=0.0, lambda_sem=0.0, device=device, spatial_action_map=None
+    ), _spatial_action_context(None, device=device), torch.amp.autocast("cuda", enabled=use_amp):
+        z_rest = restorer.skip_vae.encode_target_latents(rest_01).float()
+        gen = torch.Generator(device="cpu").manual_seed(42)
+        eps = torch.randn(z_rest.shape, generator=gen, dtype=torch.float32).to(device)
+        z_t_rest = sqrt_ab * z_rest + sqrt_om * eps
+
+        inj_handles = []
+        for uidx in corrector.target_up_indices():
+            k = f"up_{uidx}"
+
+            def _mk(key):
+                def _hk(_m, _i, out):
+                    if isinstance(out, torch.Tensor):
+                        return corrector.forward_layer(key, out, z_rest, t_idx, strength=1.0)
+                    return out
+                return _hk
+
+            inj_handles.append(restorer.unet.up_blocks[uidx].register_forward_hook(_mk(k)))
+        try:
+            raw_pred = restorer.unet(z_t_rest.to(unet_dtype), t_idx, encoder_hidden_states=pos_emb).sample.float()
+            hat_z_0 = _predict_x0(pred_type, raw_pred, z_t_rest, sqrt_ab, sqrt_om)
+            corr_01 = restorer.skip_vae.decode_latents(hat_z_0)
+        finally:
+            for h in inj_handles:
+                h.remove()
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    n = min(4, deg_01.shape[0])
+    n = min(4, bsz)
     rows = [
         np.concatenate([_to_u8(deg_01[i]), _to_u8(rest_01[i]), _to_u8(corr_01[i]), _to_u8(clean_01[i])], axis=1)
         for i in range(n)
     ]
     grid = np.concatenate(rows, axis=0)
     cv2.imwrite(str(out_path), cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
-    print(f"Saved preview strip (deg | restorer | +corrector | clean) -> {out_path}", flush=True)
+    print(f"Saved preview strip @ t={t_val} (deg | restorer | +corrector | clean) -> {out_path}", flush=True)
+    corrector.train()
 
 
 def train_corrector(args) -> None:
@@ -181,6 +248,11 @@ def train_corrector(args) -> None:
                 print(f"[FeatureCorrector] Loaded Stage-1 restorer from {args.model} (epoch={ckpt.get('epoch')})", flush=True)
 
         train_ds = create_controllable_dataset(cfg, is_train=True, align_only=True, verbose=is_main)
+        # Focus training heavily on detail-starved tasks (SR 42%, Motion Deblur 40%, Deartifact 10%)
+        train_ds.set_detail_stage_focus(True)
+        if is_main:
+            print("[FeatureCorrector] Enabled detail_stage_focus=True (SR 42% / Motion 40% / Deartifact 10%).", flush=True)
+
         per_gpu_bs = max(1, int(args.batch_size) // world_size)
         nw = 0 if args.debug else min(4, int(args.num_workers))
         sampler = DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True) if is_ddp else None
@@ -196,7 +268,6 @@ def train_corrector(args) -> None:
             persistent_workers=(nw > 0),
         )
 
-        # Load frozen backbones sequentially on rank 0 first to avoid parallel HF download contention
         if is_ddp:
             if is_main:
                 restorer = ControllableRestorer(cfg).to(device)
@@ -227,9 +298,12 @@ def train_corrector(args) -> None:
         if not layer_channels:
             raise RuntimeError(f"Could not probe target up_blocks {target_indices} on UNet.")
 
-        raw_corrector = UNetFeatureCorrector(layer_channels=layer_channels, hidden_dim=int(args.hidden_dim)).to(device)
+        raw_corrector = UNetFeatureCorrector(
+            layer_channels=layer_channels,
+            ref_channels=in_ch,
+            hidden_dim=int(args.hidden_dim),
+        ).to(device)
 
-        # Lightweight LPIPS only (no unused VGG19!)
         lpips_net = None
         if not args.mock:
             try:
@@ -278,19 +352,11 @@ def train_corrector(args) -> None:
             if is_main:
                 print(f"Resumed feature corrector from {args.resume} (epoch {start_epoch - 1})", flush=True)
 
-        if is_ddp:
-            corrector = torch.nn.parallel.DistributedDataParallel(
-                raw_corrector, device_ids=[local_rank], output_device=local_rank
-            )
-            disc = (
-                torch.nn.parallel.DistributedDataParallel(
-                    raw_disc, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False
-                )
-                if raw_disc is not None
-                else None
+        if is_ddp and raw_disc is not None:
+            disc = torch.nn.parallel.DistributedDataParallel(
+                raw_disc, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False
             )
         else:
-            corrector = raw_corrector
             disc = raw_disc
 
         total_epochs = start_epoch + int(args.epochs) - 1 if args.resume else int(args.epochs)
@@ -301,15 +367,6 @@ def train_corrector(args) -> None:
 
         n_params = sum(p.numel() for p in raw_corrector.parameters() if p.requires_grad)
         grad_accum = max(1, int(args.grad_accum))
-        if is_main:
-            print(
-                f"[FeatureCorrector] Target blocks: {layer_channels} | Trainable params: {n_params:,} | "
-                f"GPUs: {world_size} (bs/gpu={per_gpu_bs}, accum={grad_accum}, eff_bs={per_gpu_bs * world_size * grad_accum}) | "
-                f"Epochs: {start_epoch}..{total_epochs} | Opt steps/ep: {args.steps_per_epoch} | "
-                f"GAN w={args.gan_weight} (warmup={args.gan_warmup})",
-                flush=True,
-            )
-
         abar_table = restorer.alphas_cumprod.to(device)
         num_sched = int(abar_table.numel())
         pred_type = getattr(restorer, "prediction_type", "epsilon")
@@ -317,6 +374,16 @@ def train_corrector(args) -> None:
         pos_emb_1 = restorer.pos_prompt_embeds.to(device=device, dtype=unet_dtype)
         target_up_idxs = raw_corrector.target_up_indices()
         t_choices = [max(1, min(num_sched - 1, int(t.strip()))) for t in str(args.timesteps).split(",") if t.strip()]
+
+        if is_main:
+            print(
+                f"[FeatureCorrector] Target blocks: {layer_channels} (z_ref={in_ch}ch) | Trainable params: {n_params:,} | "
+                f"Timesteps: {t_choices} | GPUs: {world_size} (bs/gpu={per_gpu_bs}, accum={grad_accum}, "
+                f"eff_bs={per_gpu_bs * world_size * grad_accum}) | Epochs: {start_epoch}..{total_epochs} | "
+                f"Weights: lpips={args.lpips_weight}, lp={args.lp_weight}, feat_cos={args.feat_weight}, "
+                f"gan={args.gan_weight} (warmup={args.gan_warmup})",
+                flush=True,
+            )
 
         signed_types = getattr(cfg, "SIGNED_ACTION_TYPES", ["exposure", "warmth"])
         all_vec = parse_action_spec("all", cfg.DEGRADATION_TYPES, signed_types=signed_types)
@@ -328,14 +395,14 @@ def train_corrector(args) -> None:
         for epoch in range(start_epoch, total_epochs + 1):
             if sampler is not None:
                 sampler.set_epoch(epoch)
-            corrector.train()
-            running = {"feat": 0.0, "lp": 0.0, "lpips": 0.0, "g_gan": 0.0, "d_loss": 0.0, "total": 0.0}
+            raw_corrector.train()
+            running = {"feat": 0.0, "lp": 0.0, "lpips": 0.0, "rest_lpips": 0.0, "g_gan": 0.0, "d_loss": 0.0, "total": 0.0}
             opt_steps_done = 0
             t_ep = time.perf_counter()
 
             loader_iter = iter(train_loader)
             max_opt_steps = int(args.steps_per_epoch) if int(args.steps_per_epoch) > 0 else max(1, len(train_loader) // grad_accum)
-            last_preview = None
+            preview_pair = None
 
             for opt_step in range(1, max_opt_steps + 1):
                 optimizer.zero_grad(set_to_none=True)
@@ -350,7 +417,6 @@ def train_corrector(args) -> None:
                 step_cleans = []
 
                 for micro_i in range(grad_accum):
-                    is_sync = micro_i == (grad_accum - 1)
                     try:
                         batch = next(loader_iter)
                     except StopIteration:
@@ -361,6 +427,9 @@ def train_corrector(args) -> None:
                     deg = batch["source"].to(device, non_blocking=True)
                     bsz = clean.shape[0]
                     pos_emb = pos_emb_1.expand(bsz, -1, -1)
+
+                    if is_main and preview_pair is None:
+                        preview_pair = (deg.detach().clone(), clean.detach().clone())
 
                     use_rest = (ckpt_state is not None) and (random.random() < float(args.restorer_prob))
                     with torch.no_grad():
@@ -375,6 +444,14 @@ def train_corrector(args) -> None:
                                 ).float()
                         else:
                             rest = deg
+
+                        # Stage-1 baseline LPIPS on the exact same batch for immediate sanity tracking
+                        if lpips_net is not None:
+                            rest_lpips_val = float(
+                                lpips_net(rest.float() * 2.0 - 1.0, clean.float() * 2.0 - 1.0).mean().item()
+                            )
+                        else:
+                            rest_lpips_val = 0.0
 
                         with generator_lora_context(
                             lambda_pix=0.0, lambda_sem=0.0, device=device, spatial_action_map=None
@@ -394,111 +471,114 @@ def train_corrector(args) -> None:
                             z_t_clean = sqrt_ab * z_clean + sqrt_om * eps
                             z_t_rest = sqrt_ab * z_rest + sqrt_om * eps
 
-                            # Pass 1: Capture clean target features on `up_1`, `up_2`
+                            # Pass 1: Capture clean target features on `up_1`, `up_2` (only if feat_weight > 0)
                             h_clean: Dict[str, torch.Tensor] = {}
-                            c_handles = []
-                            for uidx in target_up_idxs:
-                                k = f"up_{uidx}"
+                            if float(args.feat_weight) > 0.0:
+                                c_handles = []
+                                for uidx in target_up_idxs:
+                                    k = f"up_{uidx}"
 
-                                def _mk_cap(store, key):
-                                    def _hk(_m, _i, out):
-                                        t_o = out[0] if isinstance(out, (tuple, list)) else out
-                                        if isinstance(t_o, torch.Tensor):
-                                            store[key] = t_o.detach()
-                                    return _hk
+                                    def _mk_cap(store, key):
+                                        def _hk(_m, _i, out):
+                                            t_o = out[0] if isinstance(out, (tuple, list)) else out
+                                            if isinstance(t_o, torch.Tensor):
+                                                store[key] = t_o.detach()
+                                        return _hk
 
-                                c_handles.append(restorer.unet.up_blocks[uidx].register_forward_hook(_mk_cap(h_clean, k)))
-                            try:
-                                _ = restorer.unet(z_t_clean.to(unet_dtype), t_idx, encoder_hidden_states=pos_emb)
-                            finally:
-                                for hc in c_handles:
-                                    hc.remove()
+                                    c_handles.append(
+                                        restorer.unet.up_blocks[uidx].register_forward_hook(_mk_cap(h_clean, k))
+                                    )
+                                try:
+                                    _ = restorer.unet(z_t_clean.to(unet_dtype), t_idx, encoder_hidden_states=pos_emb)
+                                finally:
+                                    for hc in c_handles:
+                                        hc.remove()
 
-                    # Pass 2: Single corrected UNet pass (eliminates redundant un-corrected ref pass!)
+                    # Pass 2: Corrected UNet pass conditioned on un-noised `z_rest`
                     h_corr: Dict[str, torch.Tensor] = {}
                     inj_handles = []
-                    sync_ctx = corrector.no_sync() if (is_ddp and not is_sync) else nullcontext()
-                    with sync_ctx:
-                        with torch.amp.autocast("cuda", enabled=use_amp):
-                            for uidx in target_up_idxs:
-                                k = f"up_{uidx}"
+                    with torch.amp.autocast("cuda", enabled=use_amp):
+                        for uidx in target_up_idxs:
+                            k = f"up_{uidx}"
 
-                                def _mk_inj(key):
-                                    def _hk(_m, _i, out):
-                                        if isinstance(out, torch.Tensor):
-                                            corr_t = raw_corrector.forward_layer(key, out, out.detach(), t_idx, strength=1.0)
-                                            h_corr[key] = corr_t
-                                            return corr_t
-                                        return out
-                                    return _hk
+                            def _mk_inj(key):
+                                def _hk(_m, _i, out):
+                                    if isinstance(out, torch.Tensor):
+                                        corr_t = raw_corrector.forward_layer(key, out, z_rest, t_idx, strength=1.0)
+                                        h_corr[key] = corr_t
+                                        return corr_t
+                                    return out
+                                return _hk
 
-                                inj_handles.append(restorer.unet.up_blocks[uidx].register_forward_hook(_mk_inj(k)))
+                            inj_handles.append(restorer.unet.up_blocks[uidx].register_forward_hook(_mk_inj(k)))
 
-                            try:
-                                with generator_lora_context(
-                                    lambda_pix=0.0, lambda_sem=0.0, device=device, spatial_action_map=None
-                                ), _spatial_action_context(None, device=device):
-                                    raw_pred = restorer.unet(
-                                        z_t_rest.to(unet_dtype), t_idx, encoder_hidden_states=pos_emb
-                                    ).sample.float()
-                                    hat_z_0 = _predict_x0(pred_type, raw_pred, z_t_rest, sqrt_ab, sqrt_om)
-                                    pred_01 = restorer.skip_vae.decode_latents(hat_z_0)
-                            finally:
-                                for hi in inj_handles:
-                                    hi.remove()
+                        try:
+                            with generator_lora_context(
+                                lambda_pix=0.0, lambda_sem=0.0, device=device, spatial_action_map=None
+                            ), _spatial_action_context(None, device=device):
+                                raw_pred = restorer.unet(
+                                    z_t_rest.to(unet_dtype), t_idx, encoder_hidden_states=pos_emb
+                                ).sample.float()
+                                hat_z_0 = _predict_x0(pred_type, raw_pred, z_t_rest, sqrt_ab, sqrt_om)
+                                pred_01 = restorer.skip_vae.decode_latents(hat_z_0)
+                        finally:
+                            for hi in inj_handles:
+                                hi.remove()
 
-                            # 1. Direct internal feature alignment on `up_1` & `up_2`
-                            loss_feat = pred_01.new_zeros(())
+                        # 1. Light bounded cosine feature regularizer on `up_1` & `up_2` (never drowns out pixels!)
+                        loss_feat = pred_01.new_zeros(())
+                        if float(args.feat_weight) > 0.0 and h_corr:
+                            n_f = 0
                             for k in h_corr:
                                 if k in h_clean:
-                                    loss_feat = loss_feat + F.l1_loss(h_corr[k].float(), h_clean[k].float())
-                            if h_corr:
-                                loss_feat = loss_feat / float(len(h_corr))
+                                    cos_m = F.cosine_similarity(h_corr[k].float(), h_clean[k].float(), dim=1).mean()
+                                    loss_feat = loss_feat + (1.0 - cos_m)
+                                    n_f += 1
+                            if n_f > 0:
+                                loss_feat = loss_feat / float(n_f)
 
-                            # 2. Low-pass RGB anchor
-                            loss_lp = _lowpass_charbonnier(pred_01, clean)
+                        # 2. Low-pass RGB anchor
+                        loss_lp = _lowpass_charbonnier(pred_01, clean)
 
-                            # 3. Real VGG-LPIPS perceptual sharpness
-                            if lpips_net is not None:
-                                with torch.amp.autocast(device_type=device.type, enabled=False):
-                                    loss_lpips = lpips_net(
-                                        pred_01.float() * 2.0 - 1.0, clean.detach().float() * 2.0 - 1.0
-                                    ).mean()
-                            else:
-                                loss_lpips = pred_01.new_zeros(())
-
-                            # 4. Full-res Pixel Discriminator GAN loss
-                            loss_g_gan = pred_01.new_zeros(())
-                            if raw_disc is not None and eff_gan_w > 0.0:
-                                for dp in raw_disc.parameters():
-                                    dp.requires_grad = False
-                                loss_g_gan = raw_disc.compute_g_loss(pred_01)
-
-                            total = (
-                                float(args.feat_weight) * loss_feat
-                                + float(args.lp_weight) * loss_lp
-                                + float(args.lpips_weight) * loss_lpips
-                                + eff_gan_w * loss_g_gan
-                            )
-
-                        scaled = total / float(grad_accum)
-                        if scaler is not None and use_amp:
-                            scaler.scale(scaled).backward()
+                        # 3. Real VGG-LPIPS perceptual sharpness
+                        if lpips_net is not None:
+                            with torch.amp.autocast(device_type=device.type, enabled=False):
+                                loss_lpips = lpips_net(
+                                    pred_01.float() * 2.0 - 1.0, clean.detach().float() * 2.0 - 1.0
+                                ).mean()
                         else:
-                            scaled.backward()
+                            loss_lpips = pred_01.new_zeros(())
+
+                        # 4. Full-res Pixel Discriminator GAN loss
+                        loss_g_gan = pred_01.new_zeros(())
+                        if raw_disc is not None and eff_gan_w > 0.0:
+                            for dp in raw_disc.parameters():
+                                dp.requires_grad = False
+                            loss_g_gan = raw_disc.compute_g_loss(pred_01)
+
+                        total = (
+                            float(args.feat_weight) * loss_feat
+                            + float(args.lp_weight) * loss_lp
+                            + float(args.lpips_weight) * loss_lpips
+                            + eff_gan_w * loss_g_gan
+                        )
+
+                    scaled = total / float(grad_accum)
+                    if scaler is not None and use_amp:
+                        scaler.scale(scaled).backward()
+                    else:
+                        scaled.backward()
 
                     step_preds_det.append(pred_01.detach())
                     step_cleans.append(clean.detach())
                     running["feat"] += float(loss_feat.detach().item()) / float(grad_accum)
                     running["lp"] += float(loss_lp.detach().item()) / float(grad_accum)
                     running["lpips"] += float(loss_lpips.detach().item()) / float(grad_accum)
+                    running["rest_lpips"] += rest_lpips_val / float(grad_accum)
                     running["g_gan"] += float(loss_g_gan.detach().item()) / float(grad_accum)
                     running["total"] += float(total.detach().item()) / float(grad_accum)
 
-                    if is_main and opt_step == max_opt_steps and is_sync:
-                        last_preview = (deg.detach(), rest.detach(), pred_01.detach(), clean.detach())
-
-                # Manual DDP all-reduce on raw_corrector grads (since forward_layer was called via hook)
+                # Sync gradients across DDP ranks
                 if is_ddp:
                     for p in raw_corrector.parameters():
                         if p.grad is not None:
@@ -537,8 +617,9 @@ def train_corrector(args) -> None:
                     dt = time.perf_counter() - t_ep
                     print(
                         f"[Epoch {epoch:02d}/{total_epochs:02d}] {opt_step:04d}/{max_opt_steps:04d} | "
-                        f"tot={running['total'] / opt_steps_done:.4f} feat={running['feat'] / opt_steps_done:.4f} "
-                        f"lp={running['lp'] / opt_steps_done:.4f} lpips={running['lpips'] / opt_steps_done:.4f} "
+                        f"tot={running['total'] / opt_steps_done:.4f} "
+                        f"lpips={running['lpips'] / opt_steps_done:.4f} (rest={running['rest_lpips'] / opt_steps_done:.4f}) "
+                        f"lp={running['lp'] / opt_steps_done:.4f} fcos={running['feat'] / opt_steps_done:.4f} "
                         f"g_gan={running['g_gan'] / opt_steps_done:.3f} d={running['d_loss'] / opt_steps_done:.3f} | "
                         f"lr={optimizer.param_groups[0]['lr']:.2e} | {dt / opt_steps_done:.2f}s/step",
                         flush=True,
@@ -547,8 +628,24 @@ def train_corrector(args) -> None:
             scheduler.step()
             if is_main:
                 ep_lpips = running["lpips"] / max(1, opt_steps_done)
-                if last_preview is not None:
-                    _save_preview_strip(*last_preview, preview_dir / f"epoch_{epoch:02d}_preview.png")
+                if preview_pair is not None:
+                    mid_t = t_choices[len(t_choices) // 2]
+                    _render_and_save_preview(
+                        deg_01=preview_pair[0],
+                        clean_01=preview_pair[1],
+                        restorer=restorer,
+                        corrector=raw_corrector,
+                        all_act_1=all_act_1,
+                        abar_table=abar_table,
+                        pos_emb_1=pos_emb_1,
+                        pred_type=pred_type,
+                        unet_dtype=unet_dtype,
+                        use_amp=use_amp,
+                        has_stage1_ckpt=(ckpt_state is not None),
+                        detail_scale=float(args.detail_scale),
+                        preview_t=mid_t,
+                        out_path=preview_dir / f"epoch_{epoch:02d}_preview.png",
+                    )
 
                 _save_corrector(
                     raw_corrector, optimizer, raw_disc, disc_opt, epoch, best_lpips, ckpt_dir / "feature_corrector_latest.pt"
@@ -576,7 +673,7 @@ def main():
     parser.add_argument("--preview-dir", type=str, default="./outputs/feature_corrector_previews")
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--target-up-blocks", type=str, default="1,2", help="Comma-separated UNet up_block indices")
-    parser.add_argument("--timesteps", type=str, default="499,749", help="Native SD-Turbo timesteps to train on")
+    parser.add_argument("--timesteps", type=str, default="199,299,399", help="Grounded SD-Turbo timesteps to train on")
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--steps-per-epoch", type=int, default=800)
     parser.add_argument("--batch-size", type=int, default=4, help="Global micro-batch size across all GPUs")
@@ -587,8 +684,8 @@ def main():
     parser.add_argument("--hidden-dim", type=int, default=192)
     parser.add_argument("--restorer-prob", type=float, default=0.70)
     parser.add_argument("--detail-scale", type=float, default=0.50)
-    parser.add_argument("--feat-weight", type=float, default=0.50)
-    parser.add_argument("--lp-weight", type=float, default=0.25)
+    parser.add_argument("--feat-weight", type=float, default=0.05)
+    parser.add_argument("--lp-weight", type=float, default=0.35)
     parser.add_argument("--lpips-weight", type=float, default=1.0)
     parser.add_argument("--gan-weight", type=float, default=0.20)
     parser.add_argument("--gan-warmup", type=int, default=200)
