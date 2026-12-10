@@ -351,7 +351,7 @@ def build_gradio_app(
                             )
                             restore_btn = gr.Button("Restore Image", variant="primary", scale=2)
 
-                        gr.Markdown("#### A. Structural Restoration & Super-Resolution (`0.0` = Preserve, `1.0` = Full Fix)")
+                        gr.Markdown("#### A. Stage-1 Restoration, Tone & Upscale")
                         slider_controls = []
                         for row_slice in ((0, 2), (2, 4), (4, 5)):
                             with gr.Row():
@@ -366,7 +366,6 @@ def build_gradio_app(
                                     )
                                     slider_controls.append(s)
 
-                        gr.Markdown("#### B. Directional Tone & White Balance (`-1.0`  ↔  `0.0` Keep  ↔  `+1.0`)")
                         with gr.Row():
                             for _, label_txt, info_txt, lo_v, hi_v, def_v in SLIDER_SPECS[5:7]:
                                 s = gr.Slider(
@@ -379,7 +378,6 @@ def build_gradio_app(
                                 )
                                 slider_controls.append(s)
 
-                        gr.Markdown("#### C. Generative Detail (SD-Turbo Refine Pass) & Super-Resolution Upscale")
                         default_det = (
                             0.0
                             if inferencer.ckpt_stage == "pixel_stage"
@@ -391,8 +389,8 @@ def build_gradio_app(
                                 maximum=1.0,
                                 value=default_det,
                                 step=0.05,
-                                label="Generative Detail Strength",
-                                info="0.0 = Faithful restored base | 0.4-0.7 = Realistic texture | 0.8-1.0 = Strong SD-Turbo redraw",
+                                label="Stage-1 Detail Scale (detail_scale)",
+                                info="Controls your trained Stage-1 restorer's detail branch (0.0 = faithful, 1.0 = max Stage-1 detail)",
                                 scale=3,
                             )
                             upscale_radio = gr.Radio(
@@ -402,126 +400,165 @@ def build_gradio_app(
                                 info="2x/4x runs bicubic pre-upscale + tiled Super-Resolution",
                                 scale=2,
                             )
-                        with gr.Row():
-                            gen_refine_chk = gr.Checkbox(
-                                value=True,
-                                label="Enable SD-Turbo Generative Refine Pass",
-                                info="Uses frozen pretrained SD-Turbo + CLIP prompt to synthesize fine detail",
-                                scale=2,
-                            )
-                            bypass_trained_chk = gr.Checkbox(
-                                value=False,
-                                label="Ablation: Raw SD-Turbo Only (Bypass Trained Weights)",
-                                info="Skips all trained LoRAs/adapters to compare directly against vanilla SD-Turbo",
-                                scale=2,
-                            )
-                        gen_prompt_box = gr.Textbox(
-                            value="",
-                            label="Scene / Subject Prompt (Optional)",
-                            placeholder="e.g. marching band playing brass saxophones, crisp faces, red and gold uniforms",
+
+                        gr.Markdown("#### B. Stage-2 Generative Refine Pass (SD-Turbo)")
+                        gen_refine_chk = gr.Checkbox(
+                            value=True,
+                            label="Enable Generative Refine Pass",
+                            info="Master switch for Stage-2 SD-Turbo detail refinement (uncheck for pure Stage-1 restoration)",
                         )
-                        with gr.Row():
-                            gen_lock_slider = gr.Slider(
-                                minimum=0.0,
-                                maximum=1.0,
-                                value=float(getattr(inferencer.config, "DEFAULT_GEN_STRUCTURE_LOCK", 0.55)),
-                                step=0.05,
-                                label="Structure & Color Lock",
-                                info="0.0 = creative freedom | 1.0 = strictly lock restored colors & layout",
-                                scale=3,
-                            )
-                            gen_steps_radio = gr.Radio(
-                                choices=[1, 2, 4],
-                                value=int(getattr(inferencer.config, "DEFAULT_GEN_REFINE_STEPS", 2)),
-                                label="Refine Steps",
-                                scale=1,
-                            )
-                            gen_seed_num = gr.Number(
-                                value=42,
-                                precision=0,
-                                label="Seed",
-                                scale=1,
-                            )
-                        with gr.Row():
-                            gen_pnp_slider = gr.Slider(
-                                minimum=0.0,
-                                maximum=1.0,
-                                value=float(getattr(inferencer.config, "DEFAULT_GEN_PNP_LOCK", 0.50)),
-                                step=0.05,
-                                label="PnP Attention Lock (UNet Q/K)",
-                                info="Injects restored self-attention Q/K inside SD-Turbo so high strength adds detail without warping faces/edges",
-                                scale=3,
-                            )
-                            gen_guidance_slider = gr.Slider(
-                                minimum=0.0,
-                                maximum=1.0,
-                                value=float(getattr(inferencer.config, "DEFAULT_GEN_GUIDANCE_SCALE", 0.35)),
-                                step=0.05,
-                                label="Fidelity Score Guidance (w)",
-                                info="Zero-training score steering (eps_pos - eps_neg); keep <=0.6 on SD-Turbo",
-                                scale=2,
-                            )
-                            gen_adaptive_chk = gr.Checkbox(
-                                value=bool(getattr(inferencer.config, "DEFAULT_GEN_ADAPTIVE_STRENGTH", True)),
-                                label="Adaptive Spatial Strength",
-                                info="Refines harder where the restorer fixed heavy blur, protects already-sharp areas",
-                                scale=2,
-                            )
-                        with gr.Accordion("In-Space Feature Corrector (up_1 + up_2 — Recommended)", open=False):
-                            corr_status_txt = (
-                                f"Loaded: `{inferencer.refiner.feature_corrector_path}`"
-                                if inferencer.refiner.feature_corrector is not None
-                                else "Not loaded — train with `train_feature_corrector.py` (~20-30 min on T4)."
-                            )
-                            corr_status_md = gr.Markdown(corr_status_txt)
+                        with gr.Group(visible=True) as gen_refine_group:
                             with gr.Row():
-                                corr_path_box = gr.Textbox(
-                                    value=str(
-                                        inferencer.refiner.feature_corrector_path
-                                        or "./checkpoints/feature_corrector/feature_corrector_best.pt"
-                                    ),
-                                    label="Feature Corrector Checkpoint (.pt)",
-                                    scale=4,
-                                )
-                                load_corr_btn = gr.Button("Load Corrector", scale=1)
-                            corr_strength_slider = gr.Slider(
-                                minimum=0.0,
-                                maximum=1.5,
-                                value=float(getattr(inferencer.config, "DEFAULT_CORRECTOR_STRENGTH", 1.0)),
-                                step=0.05,
-                                label="In-Space Corrector Strength",
-                                info="0.0 = off | 1.0 = full trained up_1 + up_2 spatial texture correction",
-                            )
-                        with gr.Accordion("Text-Free DINOv2 Visual Projector (Option #2)", open=False):
-                            proj_status_txt = (
-                                f"Loaded: `{inferencer.refiner.visual_projector_path}`"
-                                if inferencer.refiner.visual_projector is not None
-                                else "Not loaded — train with `train_visual_projector.py` to enable text-free semantic steering."
-                            )
-                            proj_status_md = gr.Markdown(proj_status_txt)
-                            with gr.Row():
-                                proj_path_box = gr.Textbox(
-                                    value=str(inferencer.refiner.visual_projector_path or "./checkpoints/visual_projector/visual_projector_best.pt"),
-                                    label="Visual Projector Checkpoint (.pt)",
-                                    scale=4,
-                                )
-                                load_proj_btn = gr.Button("Load Projector", scale=1)
-                            with gr.Row():
-                                use_vis_proj_chk = gr.Checkbox(
-                                    value=True,
-                                    label="Use Visual Projector Conditioning",
-                                    info="Feeds dense DINOv2 tokens directly into SD-Turbo (no text prompt needed)",
-                                    scale=2,
-                                )
-                                vis_steer_slider = gr.Slider(
+                                gen_strength_slider = gr.Slider(
                                     minimum=0.0,
-                                    maximum=2.0,
-                                    value=float(getattr(inferencer.config, "DEFAULT_VISUAL_STEER_ALPHA", 1.0)),
+                                    maximum=1.0,
+                                    value=0.45,
                                     step=0.05,
-                                    label="Fidelity Steering (α)",
-                                    info="Moves visual embedding along calibrated E[clean - degraded] direction",
+                                    label="Refine Strength",
+                                    info="0.15-0.30 = subtle grounded texture | 0.40-0.65 = rich detail | 0.75-1.0 = strong redraw",
                                     scale=3,
                                 )
+                                gen_steps_radio = gr.Radio(
+                                    choices=[1, 2, 4],
+                                    value=int(getattr(inferencer.config, "DEFAULT_GEN_REFINE_STEPS", 2)),
+                                    label="Steps",
+                                    scale=1,
+                                )
+                                gen_seed_num = gr.Number(
+                                    value=42,
+                                    precision=0,
+                                    label="Seed",
+                                    scale=1,
+                                )
+                            gen_prompt_box = gr.Textbox(
+                                value="",
+                                label="Scene / Subject Prompt (Optional)",
+                                placeholder="Leave empty for automatic quality prompt, or describe subject (e.g. marching band, brass saxophones)",
+                            )
+
+                            with gr.Row():
+                                use_corr_chk = gr.Checkbox(
+                                    value=True,
+                                    label="Enable In-Space Feature Corrector (up_1 + up_2)",
+                                    info="Applies your trained spatial feature corrector inside SD-Turbo",
+                                    scale=2,
+                                )
+                                corr_strength_slider = gr.Slider(
+                                    minimum=0.0,
+                                    maximum=1.5,
+                                    value=float(getattr(inferencer.config, "DEFAULT_CORRECTOR_STRENGTH", 1.0)),
+                                    step=0.05,
+                                    label="Corrector Strength",
+                                    info="0.5-1.0 recommended when loaded",
+                                    scale=3,
+                                )
+                            with gr.Accordion("Feature Corrector Checkpoint", open=(inferencer.refiner.feature_corrector is None)):
+                                corr_status_txt = (
+                                    f"Loaded: `{inferencer.refiner.feature_corrector_path}`"
+                                    if inferencer.refiner.feature_corrector is not None
+                                    else "Not loaded — train with `train_feature_corrector.py` or point to `feature_corrector_best.pt`."
+                                )
+                                corr_status_md = gr.Markdown(corr_status_txt)
+                                with gr.Row():
+                                    corr_path_box = gr.Textbox(
+                                        value=str(
+                                            inferencer.refiner.feature_corrector_path
+                                            or "./checkpoints/feature_corrector/feature_corrector_best.pt"
+                                        ),
+                                        label="Feature Corrector Checkpoint (.pt)",
+                                        scale=4,
+                                    )
+                                    load_corr_btn = gr.Button("Load Corrector", scale=1)
+
+                            with gr.Accordion("Structure & Steering Controls (All Toggleable)", open=False):
+                                with gr.Row():
+                                    use_lock_chk = gr.Checkbox(
+                                        value=True,
+                                        label="Structure & Color Lock",
+                                        info="Preserves Stage-1 low-frequency colors & layout",
+                                        scale=2,
+                                    )
+                                    gen_lock_slider = gr.Slider(
+                                        minimum=0.0,
+                                        maximum=1.0,
+                                        value=float(getattr(inferencer.config, "DEFAULT_GEN_STRUCTURE_LOCK", 0.55)),
+                                        step=0.05,
+                                        label="Lock Strength",
+                                        scale=3,
+                                    )
+                                with gr.Row():
+                                    use_pnp_chk = gr.Checkbox(
+                                        value=True,
+                                        label="PnP Attention Lock (UNet Q/K)",
+                                        info="Copies Stage-1 self-attention layout so faces/edges don't warp",
+                                        scale=2,
+                                    )
+                                    gen_pnp_slider = gr.Slider(
+                                        minimum=0.0,
+                                        maximum=1.0,
+                                        value=float(getattr(inferencer.config, "DEFAULT_GEN_PNP_LOCK", 0.50)),
+                                        step=0.05,
+                                        label="PnP Strength",
+                                        scale=3,
+                                    )
+                                with gr.Row():
+                                    use_guidance_chk = gr.Checkbox(
+                                        value=True,
+                                        label="Fidelity Score Guidance (w)",
+                                        info="Pushes away from blurry/plastic (off = faster)",
+                                        scale=2,
+                                    )
+                                    gen_guidance_slider = gr.Slider(
+                                        minimum=0.0,
+                                        maximum=1.0,
+                                        value=float(getattr(inferencer.config, "DEFAULT_GEN_GUIDANCE_SCALE", 0.35)),
+                                        step=0.05,
+                                        label="Guidance (w)",
+                                        info="Keep <= 0.6 on SD-Turbo",
+                                        scale=3,
+                                    )
+                                gen_adaptive_chk = gr.Checkbox(
+                                    value=bool(getattr(inferencer.config, "DEFAULT_GEN_ADAPTIVE_STRENGTH", True)),
+                                    label="Adaptive Spatial Strength",
+                                    info="Refines harder where Stage-1 fixed heavy blur, protects already-sharp areas",
+                                )
+
+                            with gr.Accordion("Experimental / Ablation (Visual Projector & Raw SD-Turbo)", open=False):
+                                bypass_trained_chk = gr.Checkbox(
+                                    value=False,
+                                    label="Ablation: Raw SD-Turbo Only (Bypass Trained Restorer)",
+                                    info="Skips all trained Stage-1 LoRAs/adapters to compare against vanilla SD-Turbo",
+                                )
+                                proj_status_txt = (
+                                    f"Loaded: `{inferencer.refiner.visual_projector_path}`"
+                                    if inferencer.refiner.visual_projector is not None
+                                    else "Not loaded — optional text-free DINOv2 projector (`train_visual_projector.py`)."
+                                )
+                                proj_status_md = gr.Markdown(proj_status_txt)
+                                with gr.Row():
+                                    proj_path_box = gr.Textbox(
+                                        value=str(
+                                            inferencer.refiner.visual_projector_path
+                                            or "./checkpoints/visual_projector/visual_projector_best.pt"
+                                        ),
+                                        label="Visual Projector Checkpoint (.pt)",
+                                        scale=4,
+                                    )
+                                    load_proj_btn = gr.Button("Load Projector", scale=1)
+                                with gr.Row():
+                                    use_vis_proj_chk = gr.Checkbox(
+                                        value=(inferencer.refiner.visual_projector is not None),
+                                        label="Use Visual Projector",
+                                        scale=2,
+                                    )
+                                    vis_steer_slider = gr.Slider(
+                                        minimum=0.0,
+                                        maximum=2.0,
+                                        value=float(getattr(inferencer.config, "DEFAULT_VISUAL_STEER_ALPHA", 1.0)),
+                                        step=0.05,
+                                        label="Fidelity Steering (α)",
+                                        scale=3,
+                                    )
 
                         with gr.Accordion("Localized Spatial Mask / 1-Click Semantic Object Control", open=False):
                             mask_mode = gr.Radio(
@@ -731,6 +768,12 @@ def build_gradio_app(
 
         load_corr_btn.click(_on_load_feature_corrector, inputs=[corr_path_box], outputs=[corr_status_md])
 
+        gen_refine_chk.change(
+            lambda on: gr.update(visible=bool(on)),
+            inputs=[gen_refine_chk],
+            outputs=[gen_refine_group],
+        )
+
         def _on_preset_change(preset_name: str):
             vals = RESTORE_PRESETS.get(preset_name)
             if vals is None:
@@ -825,14 +868,19 @@ def build_gradio_app(
             d_scale: float,
             up_val: int,
             gen_refine_on: bool,
+            gen_strength_val: float,
             bypass_trained_on: bool,
             gen_prompt_txt: str,
+            use_lock_on: bool,
             gen_lock_val: float,
             gen_steps_val: int,
             gen_seed_val: float,
+            use_pnp_on: bool,
             gen_pnp_val: float,
+            use_guidance_on: bool,
             gen_guidance_val: float,
             gen_adaptive_on: bool,
+            use_corr_on: bool,
             corr_strength_val: float,
             use_vis_proj_on: bool,
             vis_steer_val: float,
@@ -880,7 +928,11 @@ def build_gradio_app(
                 mask_preview = render_mask_overlay_preview(rgb, active_mask)
 
             up_factor = max(1, int(up_val or 1))
-            gen_str = float(d_scale) if (bool(gen_refine_on) or bool(bypass_trained_on)) else 0.0
+            gen_str = float(gen_strength_val) if (bool(gen_refine_on) or bool(bypass_trained_on)) else 0.0
+            eff_lock = float(gen_lock_val) if bool(use_lock_on) else 0.0
+            eff_pnp = float(gen_pnp_val) if bool(use_pnp_on) else 0.0
+            eff_guidance = float(gen_guidance_val) if bool(use_guidance_on) else 0.0
+            eff_corr = float(corr_strength_val) if bool(use_corr_on) else 0.0
             t0 = time.perf_counter()
             with _INFER_LOCK:
                 restored_u8, _, _ = inferencer.restore(
@@ -896,16 +948,16 @@ def build_gradio_app(
                     upscale=up_factor,
                     gen_refine_strength=gen_str,
                     gen_prompt=str(gen_prompt_txt or ""),
-                    gen_structure_lock=float(gen_lock_val),
+                    gen_structure_lock=eff_lock,
                     gen_refine_steps=int(gen_steps_val or 2),
                     gen_seed=int(gen_seed_val or 42),
                     bypass_trained=bool(bypass_trained_on),
-                    gen_guidance_scale=float(gen_guidance_val),
+                    gen_guidance_scale=eff_guidance,
                     gen_adaptive_strength=bool(gen_adaptive_on),
                     use_visual_projector=bool(use_vis_proj_on),
                     visual_steer_alpha=float(vis_steer_val),
-                    gen_pnp_lock=float(gen_pnp_val),
-                    gen_corrector_strength=float(corr_strength_val),
+                    gen_pnp_lock=eff_pnp,
+                    gen_corrector_strength=eff_corr,
                 )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -921,11 +973,27 @@ def build_gradio_app(
             png_path = _save_temp_png(restored_u8, prefix="restored")
 
             h, w = restored_u8.shape[:2]
+            if gen_str > 1e-4:
+                ref_tags = [f"{int(gen_steps_val or 2)}st"]
+                if inferencer.refiner.feature_corrector is not None and eff_corr > 1e-4:
+                    ref_tags.append(f"corr={eff_corr:.2f}")
+                if eff_lock > 1e-4:
+                    ref_tags.append(f"lock={eff_lock:.2f}")
+                if eff_pnp > 1e-4:
+                    ref_tags.append(f"pnp={eff_pnp:.2f}")
+                if eff_guidance > 1e-4:
+                    ref_tags.append(f"w={eff_guidance:.2f}")
+                if gen_adaptive_on:
+                    ref_tags.append("adapt")
+                refine_summary = f"`{gen_str:.2f}` (`{', '.join(ref_tags)}`)"
+            else:
+                refine_summary = "`OFF`"
             summary_parts = [
-                f"**Mode:** `RAW SD-TURBO ABLATION (trained weights bypassed)`" if bypass_trained_on else f"**Mode:** `Trained Restorer`",
+                f"**Mode:** `RAW SD-TURBO ABLATION`" if bypass_trained_on else f"**Mode:** `Trained Restorer`",
                 f"**Resolution:** `{w}×{h}`" + (f" (`{up_factor}x` SR)" if up_factor > 1 else ""),
                 f"**Latency:** `{elapsed_ms:.0f} ms`",
-                f"**Gen Detail:** `{float(d_scale):.2f}`" + (f" (SD-Turbo `{int(gen_steps_val or 2)}`st, lock `{float(gen_lock_val):.2f}`)" if gen_str > 1e-4 else " (refine off)"),
+                f"**Stage-1 Detail:** `{float(d_scale):.2f}`",
+                f"**Refine:** {refine_summary}",
                 f"**Pixel Δ:** mean `{mean_px_diff:.2f}` / max `{max_px_diff:.1f}` (out of 255)",
             ]
             if clean_gt_np is not None and clean_gt_np.shape == restored_u8.shape:
@@ -964,14 +1032,19 @@ def build_gradio_app(
                 detail_slider,
                 upscale_radio,
                 gen_refine_chk,
+                gen_strength_slider,
                 bypass_trained_chk,
                 gen_prompt_box,
+                use_lock_chk,
                 gen_lock_slider,
                 gen_steps_radio,
                 gen_seed_num,
+                use_pnp_chk,
                 gen_pnp_slider,
+                use_guidance_chk,
                 gen_guidance_slider,
                 gen_adaptive_chk,
+                use_corr_chk,
                 corr_strength_slider,
                 use_vis_proj_chk,
                 vis_steer_slider,

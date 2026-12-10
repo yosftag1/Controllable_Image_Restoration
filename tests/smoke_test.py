@@ -765,6 +765,167 @@ def test_generative_refiner_mock():
     print("[PASS] GenerativeDetailRefiner (PnP, steering, adaptive), VisualProjector & UNetFeatureCorrector verified.")
 
 
+def test_comprehensive_eval_offline():
+    """Verify eval_metrics, eval_reporting, paired discovery (incl. RealSR *_LR4/*_HR), resume & REPORT.md without torch."""
+    import json
+    import tempfile
+    import cv2
+    import numpy as np
+
+    from config import DebugConfig
+    from evaluate_comprehensive import (
+        CachedEvalRunner,
+        build_arg_parser,
+        build_preset_suite,
+        discover_all_paired_benchmarks,
+        run_evaluation,
+    )
+    from utils.eval_metrics import (
+        compute_color_delta_e,
+        compute_edge_grad_l1,
+        compute_image_characteristics,
+        compute_masked_metrics,
+        compute_psnr_rgb,
+        compute_psnr_y,
+        compute_ssim_rgb,
+        compute_ssim_y,
+        estimate_noise_sigma_mad,
+    )
+
+    # 1. Metric sanity checks
+    rng = np.random.default_rng(7)
+    clean = rng.integers(30, 225, size=(128, 128, 3), dtype=np.uint8)
+    noisy = np.clip(clean.astype(np.float32) + rng.normal(0, 18.0, clean.shape), 0, 255).astype(np.uint8)
+
+    assert compute_psnr_rgb(clean, clean) == 99.99
+    assert compute_psnr_y(clean, clean) == 99.99
+    assert 18.0 < compute_psnr_y(noisy, clean) < 30.0
+    assert abs(compute_ssim_rgb(clean, clean) - 1.0) < 1e-4
+    assert abs(compute_ssim_y(clean, clean) - 1.0) < 1e-4
+    assert compute_color_delta_e(clean, clean) < 1e-4
+    assert compute_color_delta_e(noisy, clean) > 1.0
+    assert compute_edge_grad_l1(clean, clean) < 1e-5
+    assert estimate_noise_sigma_mad(noisy) > estimate_noise_sigma_mad(cv2.GaussianBlur(clean, (5, 5), 1.5))
+
+    chars = compute_image_characteristics(noisy)
+    for k in ("blur_bucket", "noise_bucket", "lighting_bucket", "texture_bucket"):
+        assert k in chars
+
+    mask = np.zeros((128, 128), dtype=np.float32)
+    mask[:, :64] = 1.0
+    half_restored = noisy.copy()
+    half_restored[:, :64] = clean[:, :64]
+    mm = compute_masked_metrics(half_restored, clean, noisy, mask)
+    assert mm["bg_leakage_max_u8"] == 0.0 and mm["fg_psnr_gain_db"] > 10.0
+
+    # 2. Preset filtering checks
+    p_base = build_preset_suite("standard", has_feature_corrector=False, has_visual_projector=False)
+    p_full = build_preset_suite("exhaustive", has_feature_corrector=True, has_visual_projector=True)
+    assert len(p_full) > len(p_base) and any(p.family == "s2_full" for p in p_full)
+    assert not any(p.family in ("s2_corr", "s2_vp", "s2_full") for p in p_base)
+
+    # 3. End-to-end offline evaluation with dummy runner + paired discovery (GoPro + RealSR *_LR4/*_HR) + --resume
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        val_dir = tmp_p / "DIV2K_valid"
+        gopro_blur = tmp_p / "paired" / "GoPro" / "test" / "blur"
+        gopro_sharp = tmp_p / "paired" / "GoPro" / "test" / "sharp"
+        realsr_dir = tmp_p / "paired" / "RealSR" / "test"
+        wild_dir = tmp_p / "wild"
+        out_dir = tmp_p / "eval_out"
+        for d in (val_dir, gopro_blur, gopro_sharp, realsr_dir, wild_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        for i in range(2):
+            im = np.clip(clean.astype(np.int32) + i * 10, 0, 255).astype(np.uint8)
+            im_blur = cv2.GaussianBlur(im, (5, 5), 1.5)
+            im_lr4 = cv2.resize(im_blur, (32, 32), interpolation=cv2.INTER_AREA)
+            cv2.imwrite(str(val_dir / f"080{i}.png"), cv2.cvtColor(im, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(gopro_blur / f"frame_{i:02d}.png"), cv2.cvtColor(im_blur, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(gopro_sharp / f"frame_{i:02d}.png"), cv2.cvtColor(im, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(realsr_dir / f"Canon_{i:02d}_LR4.png"), cv2.cvtColor(im_lr4, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(realsr_dir / f"Canon_{i:02d}_HR.png"), cv2.cvtColor(im, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(wild_dir / f"photo_{i:02d}.jpg"), cv2.cvtColor(im_blur, cv2.COLOR_RGB2BGR))
+
+        discovered = discover_all_paired_benchmarks(str(tmp_p / "paired"))
+        assert "gopro" in discovered and len(discovered["gopro"]) == 2
+        assert "realsr" in discovered and len(discovered["realsr"]) == 2
+
+        def _dummy_restore(rgb_u8, action, preset, bg_action="none", mask_2d=None):
+            if action.strip().lower() in ("none", "zero", "identity"):
+                return rgb_u8.copy()
+            # Mild deterministic sharpening scaled by detail_scale + gen_refine
+            k = 0.15 + 0.25 * float(preset.detail_scale) + 0.20 * float(preset.gen_refine)
+            blur = cv2.GaussianBlur(rgb_u8, (3, 3), 0.8)
+            out = np.clip(rgb_u8.astype(np.float32) + k * (rgb_u8.astype(np.float32) - blur.astype(np.float32)), 0, 255).astype(np.uint8)
+            if mask_2d is not None:
+                m3 = np.clip(mask_2d, 0.0, 1.0)[:, :, None]
+                out = np.clip(np.round(m3 * out + (1.0 - m3) * rgb_u8), 0, 255).astype(np.uint8)
+            return out
+
+        parser = build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--val-root", str(val_dir),
+                "--paired-roots", str(tmp_p / "paired"),
+                "--wild-dir", str(wild_dir),
+                "--output-dir", str(out_dir),
+                "--sweep-tier", "fast",
+                "--debug",
+                "--mock",
+                "--feature-corrector", "dummy_fc.pt",
+                "--visual-projector", "dummy_vp.pt",
+                "--max-visual-samples", "1",
+            ]
+        )
+        runner = CachedEvalRunner(config=DebugConfig(), custom_fn=_dummy_restore, seed=42)
+        summary = run_evaluation(args, custom_runner=runner)
+
+        assert (out_dir / "REPORT.md").is_file()
+        assert (out_dir / "summary.json").is_file()
+        assert (out_dir / "sweet_spot_recommendations.json").is_file()
+        assert (out_dir / "per_image_metrics.csv").is_file()
+        assert (out_dir / "aggregated_by_regime.csv").is_file()
+        assert (out_dir / "controllability_metrics.csv").is_file()
+        assert len(summary["plots"]) >= 5
+        for rel_p in summary["plots"]:
+            assert (out_dir / rel_p).is_file(), f"Missing plot: {rel_p}"
+
+        # Verify --resume does not duplicate rows
+        n_rows_before = len((out_dir / "per_image_metrics.csv").read_text(encoding="utf-8").splitlines())
+        args.resume = True
+        run_evaluation(args, custom_runner=runner)
+        n_rows_after = len((out_dir / "per_image_metrics.csv").read_text(encoding="utf-8").splitlines())
+        assert n_rows_after == n_rows_before, f"Resume duplicated rows: {n_rows_before} -> {n_rows_after}"
+
+        sweet = json.loads((out_dir / "sweet_spot_recommendations.json").read_text(encoding="utf-8"))
+        assert sweet.get("by_regime") and sweet.get("by_image_characteristic") and sweet.get("sweep_2d_optima")
+    print("[PASS] Comprehensive eval metrics, paired discovery (GoPro + RealSR LR4/HR), resume, plots & REPORT.md verified.")
+
+
+def test_comprehensive_eval_torch_mock():
+    """Verify evaluate_comprehensive.py end-to-end with PyTorch mock_tiny backbones."""
+    import tempfile
+    from evaluate_comprehensive import build_arg_parser, run_evaluation
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = Path(tmp) / "torch_eval"
+        args = build_arg_parser().parse_args(
+            [
+                "--output-dir", str(out_dir),
+                "--suites", "synthetic,controllability,sweeps_1d",
+                "--sweep-tier", "fast",
+                "--debug",
+                "--mock",
+                "--max-visual-samples", "1",
+            ]
+        )
+        run_evaluation(args)
+        assert (out_dir / "REPORT.md").is_file()
+        assert (out_dir / "per_image_metrics.csv").is_file()
+    print("[PASS] Comprehensive eval PyTorch --mock end-to-end verified.")
+
+
 if __name__ == "__main__":
     test_syntax_all_files()
     try:
@@ -773,6 +934,7 @@ if __name__ == "__main__":
 
         test_selective_pipeline()
         test_text_and_pair_discovery()
+        test_comprehensive_eval_offline()
     except ImportError as exc:
         print(f"[SKIP] NumPy/OpenCV check skipped in current env ({exc}).")
 
@@ -782,5 +944,6 @@ if __name__ == "__main__":
         test_lora_fusion_equivalence()
         test_model_and_stages_mock()
         test_generative_refiner_mock()
+        test_comprehensive_eval_torch_mock()
     except ImportError as exc:
         print(f"[SKIP] PyTorch runtime check skipped in current env ({exc}).")

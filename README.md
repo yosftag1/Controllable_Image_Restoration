@@ -115,3 +115,20 @@ python inference.py \
 !pip install -q gradio
 %run app.py --model ./checkpoints/model_best.pt
 ```
+
+### 4. Comprehensive Multi-Dataset Evaluation & Sweet-Spot Discovery
+Runs all 6 evaluation suites (`synthetic`, `controllability`, `paired`, `wild`, `sweeps_1d`, `sweeps_2d`) across Stage-1 and Stage-2 presets, outputting `REPORT.md`, `sweet_spot_recommendations.json`, incremental CSVs (`--resume`-safe), Pareto/2D-heatmap plots, and 2.5× zoomed visual contact sheets:
+```bash
+pip install -q pyiqa  # optional, enables MUSIQ / CLIPIQA / NIQE / DISTS
+
+python evaluate_comprehensive.py \
+  --model /kaggle/input/<your-ckpt>/model_best.pt \
+  --feature-corrector /kaggle/input/<your-fc>/feature_corrector_best.pt \
+  --visual-projector /kaggle/input/<your-vp>/visual_projector_best.pt \
+  --val-root /kaggle/input/datasets/thaihoa1476050/df2k-ost/test/DIV2K_valid \
+  --paired-roots /kaggle/input/datasets/jishnuparayilshibu/a-curated-list-of-image-deblurring-datasets \
+  --sweep-tier standard \
+  --output-dir ./outputs/comprehensive_eval \
+  --resume
+```
+Pass `--sweep-tier fast` for a ~5–10 min smoke benchmark or `--sweep-tier exhaustive` for all 22 presets + full 2D grids; add `--extra-models ft=/path/to/finetune_detail/model_best.pt` to compare checkpoints head-to-head.
