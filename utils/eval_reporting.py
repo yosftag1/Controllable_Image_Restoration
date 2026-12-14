@@ -1034,7 +1034,6 @@ def write_markdown_report(report_path: Path, summary: Dict[str, Any]) -> Path:
     if meta.get("extra_models"):
         lines.append(f"- **Extra Models Compared:** `{meta['extra_models']}`")
     lines.append(f"- **Feature Corrector (`up_1+up_2`):** `{meta.get('feature_corrector_path', 'not loaded')}`")
-    lines.append(f"- **Visual Projector (DINOv2→CLIP):** `{meta.get('visual_projector_path', 'not loaded')}`")
     lines.append(
         f"- **Sweep Tier:** `{meta.get('sweep_tier', 'standard')}` | "
         f"**Eval Size:** `{meta.get('eval_size', 512)}px` | "

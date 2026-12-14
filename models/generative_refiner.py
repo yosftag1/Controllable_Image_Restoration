@@ -6,7 +6,7 @@ Reuses the already-loaded frozen SD-Turbo UNet and VAE inside `ControllableResto
   1. Fidelity score-space steering (`eps_pos + w * (eps_pos - eps_neg)`) — zero training
   2. In-loop latent low-frequency anchoring between denoising steps — stops geometry drift
   3. Adaptive spatial strength mask from `|restored - input|` — protects sharp/flat areas
-  4. Optional text-free `DINOv2VisualProjector` conditioning + learned `fidelity_delta` steering
+  4. Optional trained `UNetFeatureCorrector` (`up_1 + up_2`) in-space texture correction
 """
 
 import math
@@ -19,7 +19,6 @@ from models.controllable_restorer import ControllableRestorer, _spatial_action_c
 from models.feature_corrector import UNetFeatureCorrector
 from models.lora_layers import generator_lora_context, infer_module_dtype
 from models.semantic_encoder import load_hf_public_safe
-from models.visual_projector import DINOv2VisualProjector
 
 
 def _build_gaussian_kernel_1d(sigma: float, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -136,12 +135,9 @@ class GenerativeDetailRefiner:
     def __init__(
         self,
         restorer: ControllableRestorer,
-        visual_projector: Optional[DINOv2VisualProjector] = None,
         feature_corrector: Optional[UNetFeatureCorrector] = None,
     ):
         self.restorer = restorer
-        self.visual_projector: Optional[DINOv2VisualProjector] = visual_projector
-        self.visual_projector_path: Optional[str] = None
         self.feature_corrector: Optional[UNetFeatureCorrector] = feature_corrector
         self.feature_corrector_path: Optional[str] = None
         self._tokenizer = None
@@ -162,25 +158,6 @@ class GenerativeDetailRefiner:
         self.feature_corrector = mod
         self.feature_corrector_path = str(ckpt_path)
         return mod
-
-    def set_visual_projector(
-        self,
-        projector: Optional[DINOv2VisualProjector],
-        path: Optional[str] = None,
-    ) -> None:
-        self.visual_projector = projector
-        self.visual_projector_path = path
-
-    def load_visual_projector(self, ckpt_path: str, device: Optional[torch.device] = None) -> DINOv2VisualProjector:
-        dev = device or next(self.restorer.parameters()).device
-        proj = DINOv2VisualProjector.from_checkpoint(
-            ckpt_path,
-            device=dev,
-            base_prompt_embeds=self.restorer.pos_prompt_embeds,
-        )
-        self.visual_projector = proj
-        self.visual_projector_path = str(ckpt_path)
-        return proj
 
     def _ensure_clip_cpu(self) -> bool:
         if self._tokenizer is not None and self._text_encoder is not None:
@@ -329,10 +306,7 @@ class GenerativeDetailRefiner:
         guidance_scale: float,
         structure_lock: float,
         seed: int,
-        has_user_prompt: bool = False,
-        use_visual_projector: bool = True,
-        visual_steer_alpha: float = 1.0,
-        pnp_lock: float = 0.50,
+        pnp_lock: float = 0.0,
         corrector_strength: float = 1.0,
         tile_noise_slice: Optional[List[torch.Tensor]] = None,
     ) -> torch.Tensor:
@@ -351,23 +325,7 @@ class GenerativeDetailRefiner:
             else self.restorer.alphas_cumprod.to(dev)
         )
 
-        # Optional text-free dense DINOv2 visual conditioning for this tile
         cond_emb = text_emb
-        if use_visual_projector and self.visual_projector is not None:
-            sem_out = self.restorer.semantic_encoder(tile_padded)
-            proj_dev = next(self.visual_projector.parameters()).device
-            vis_emb = self.visual_projector(
-                sem_out["tokens"].to(proj_dev),
-                sem_out["global"].to(proj_dev),
-                steer_alpha=float(visual_steer_alpha),
-            ).to(dev)
-            if has_user_prompt:
-                t_e = text_emb.to(device=dev, dtype=vis_emb.dtype)
-                if t_e.shape[0] == 1 and vis_emb.shape[0] > 1:
-                    t_e = t_e.expand(vis_emb.shape[0], -1, -1)
-                cond_emb = 0.65 * vis_emb + 0.35 * t_e
-            else:
-                cond_emb = vis_emb
 
         lock = min(1.0, max(0.0, float(structure_lock)))
         pnp_w = min(1.0, max(0.0, float(pnp_lock)))
@@ -521,9 +479,7 @@ class GenerativeDetailRefiner:
         guidance_scale: float = 0.35,
         src_01: Optional[torch.Tensor] = None,
         adaptive_strength: bool = True,
-        use_visual_projector: bool = True,
-        visual_steer_alpha: float = 1.0,
-        pnp_lock: float = 0.50,
+        pnp_lock: float = 0.0,
         corrector_strength: float = 1.0,
     ) -> torch.Tensor:
         """Apply tiled SD-Turbo generative refinement with score steering, in-loop anchoring & adaptive masking."""
@@ -536,7 +492,6 @@ class GenerativeDetailRefiner:
         if not timesteps:
             return restored_01
 
-        has_user_prompt = bool((prompt or "").strip())
         text_emb = self.encode_prompt(prompt)
         neg_emb = getattr(self.restorer, "neg_prompt_embeds", None)
         bsz, _, h, w = restored_01.shape
@@ -551,9 +506,6 @@ class GenerativeDetailRefiner:
                 guidance_scale=guidance_scale,
                 structure_lock=structure_lock,
                 seed=seed,
-                has_user_prompt=has_user_prompt,
-                use_visual_projector=use_visual_projector,
-                visual_steer_alpha=visual_steer_alpha,
                 pnp_lock=pnp_lock,
                 corrector_strength=corrector_strength,
             )
@@ -597,9 +549,6 @@ class GenerativeDetailRefiner:
                         guidance_scale=guidance_scale,
                         structure_lock=structure_lock,
                         seed=tile_seed,
-                        has_user_prompt=has_user_prompt,
-                        use_visual_projector=use_visual_projector,
-                        visual_steer_alpha=visual_steer_alpha,
                         pnp_lock=pnp_lock,
                         corrector_strength=corrector_strength,
                         tile_noise_slice=tile_slice,

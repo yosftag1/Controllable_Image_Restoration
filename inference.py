@@ -41,13 +41,12 @@ class ControllableInferencer:
         checkpoint_path: Optional[str] = None,
         config: Optional[Config] = None,
         device: str = "cuda",
-        visual_projector_path: Optional[str] = None,
         feature_corrector_path: Optional[str] = None,
     ):
         sys.last_traceback = None
         sys.last_value = None
         gc.collect()
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and not os.environ.get("SPACES_ZERO_GPU"):
             torch.cuda.empty_cache()
 
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
@@ -84,16 +83,8 @@ class ControllableInferencer:
 
         self.model.eval()
         self.refiner = GenerativeDetailRefiner(self.model)
-        if visual_projector_path and os.path.isfile(visual_projector_path):
-            self.load_visual_projector(visual_projector_path)
         if feature_corrector_path and os.path.isfile(feature_corrector_path):
             self.load_feature_corrector(feature_corrector_path)
-
-    def load_visual_projector(self, ckpt_path: str) -> str:
-        """Load a trained DINOv2VisualProjector checkpoint for text-free semantic refinement."""
-        self.refiner.load_visual_projector(ckpt_path, device=self.device)
-        print(f"[VisualProjector] Loaded {ckpt_path}", flush=True)
-        return str(ckpt_path)
 
     def load_feature_corrector(self, ckpt_path: str) -> str:
         """Load a trained UNetFeatureCorrector checkpoint (up_1 + up_2 in-space corrector)."""
@@ -142,7 +133,7 @@ class ControllableInferencer:
             self._loaded_model_config = dict(new_cfg)
             del self.model
             gc.collect()
-            if torch.cuda.is_available():
+            if torch.cuda.is_available() and not os.environ.get("SPACES_ZERO_GPU"):
                 torch.cuda.empty_cache()
             self.model = ControllableRestorer(self.config).to(self.device)
             if self.device.type == "cuda" and self.config.USE_AMP:
@@ -153,15 +144,12 @@ class ControllableInferencer:
             del adapter_state
             gc.collect()
 
-        prev_proj = self.refiner.visual_projector if hasattr(self, "refiner") else None
-        prev_proj_path = self.refiner.visual_projector_path if hasattr(self, "refiner") else None
         prev_corr = self.refiner.feature_corrector if hasattr(self, "refiner") else None
         prev_corr_path = self.refiner.feature_corrector_path if hasattr(self, "refiner") else None
         self.model.eval()
         self.refiner = GenerativeDetailRefiner(
-            self.model, visual_projector=prev_proj, feature_corrector=prev_corr
+            self.model, feature_corrector=prev_corr
         )
-        self.refiner.visual_projector_path = prev_proj_path
         self.refiner.feature_corrector_path = prev_corr_path
         return {
             "path": self.checkpoint_path,
@@ -204,9 +192,7 @@ class ControllableInferencer:
         bypass_trained: bool = False,
         gen_guidance_scale: float = 0.35,
         gen_adaptive_strength: bool = True,
-        use_visual_projector: bool = True,
-        visual_steer_alpha: float = 1.0,
-        gen_pnp_lock: float = 0.50,
+        gen_pnp_lock: float = 0.0,
         gen_corrector_strength: float = 1.0,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
@@ -344,8 +330,6 @@ class ControllableInferencer:
                         guidance_scale=float(gen_guidance_scale),
                         src_01=(None if bypass_trained else src_t),
                         adaptive_strength=(bool(gen_adaptive_strength) and not bypass_trained),
-                        use_visual_projector=bool(use_visual_projector),
-                        visual_steer_alpha=float(visual_steer_alpha),
                         pnp_lock=float(gen_pnp_lock),
                         corrector_strength=float(gen_corrector_strength),
                     )
@@ -506,22 +490,10 @@ def main():
         help="Disable adaptive spatial strength masking during --gen-refine",
     )
     parser.add_argument(
-        "--visual-projector",
-        type=str,
-        default=None,
-        help="Optional trained DINOv2VisualProjector .pt checkpoint for text-free semantic refinement",
-    )
-    parser.add_argument(
-        "--visual-steer-alpha",
-        type=float,
-        default=1.0,
-        help="Fidelity steering multiplier alpha for DINOv2VisualProjector (default: 1.0)",
-    )
-    parser.add_argument(
         "--pnp-lock",
         type=float,
-        default=0.50,
-        help="Plug-and-Play (PnP) UNet self-attention Q/K & spatial feature injection strength in [0.0, 1.0] (default: 0.50)",
+        default=0.0,
+        help="Plug-and-Play (PnP) UNet self-attention Q/K & spatial feature injection strength in [0.0, 1.0] (default: 0.0)",
     )
     parser.add_argument(
         "--feature-corrector",
@@ -571,7 +543,6 @@ def main():
     inferencer = ControllableInferencer(
         checkpoint_path=args.model,
         config=cfg,
-        visual_projector_path=args.visual_projector,
         feature_corrector_path=args.feature_corrector,
     )
 
@@ -622,8 +593,6 @@ def main():
         bypass_trained=args.bypass_trained,
         gen_guidance_scale=args.gen_guidance,
         gen_adaptive_strength=(not args.no_adaptive_refine),
-        use_visual_projector=True,
-        visual_steer_alpha=args.visual_steer_alpha,
         gen_pnp_lock=args.pnp_lock,
         gen_corrector_strength=args.corrector_strength,
     )

@@ -1213,11 +1213,92 @@ _TEXT_OVERLAY_WORDS = (
 )
 
 
+_LATIN_FONT_PREFIXES = (
+    "dejavusans",
+    "dejavuserif",
+    "liberationsans",
+    "liberationserif",
+    "liberationmono",
+    "freesans",
+    "freeserif",
+    "freemono",
+    "roboto",
+    "opensans",
+    "ubuntu",
+    "inter",
+    "cabin",
+    "cantarell",
+    "lato",
+    "montserrat",
+    "sourcesans",
+    "sourceserif",
+    "ptsans",
+    "ptserif",
+    "carlito",
+    "caladea",
+    "arial",
+    "helvetica",
+    "times",
+    "georgia",
+    "verdana",
+    "tahoma",
+    "courier",
+    "notosans-",
+    "notoserif-",
+    "notosansmono-",
+    "go-",
+)
+
+_BLOCKED_FONT_SUBSTRINGS = (
+    "symbol",
+    "dingbat",
+    "wingding",
+    "webding",
+    "emoji",
+    "awesome",
+    "icon",
+    "math",
+    "music",
+    "braille",
+    "initials",
+    "ornament",
+    "marlett",
+    "signwriting",
+    "color",
+)
+
+
+def _is_valid_latin_font_path(fpath: str) -> Tuple[bool, bool]:
+    """Return `(is_preferred, is_allowed)` for a candidate font file path."""
+    lower_path = fpath.lower()
+    if any(bad in lower_path for bad in _BLOCKED_FONT_SUBSTRINGS):
+        return False, False
+    stem = os.path.splitext(os.path.basename(lower_path))[0]
+    is_pref = any(stem.startswith(pref) for pref in _LATIN_FONT_PREFIXES)
+    return is_pref, True
+
+
+def _font_renders_latin_glyphs(fpath: str) -> bool:
+    """Fallback glyph check ensuring a font renders distinct, non-empty Latin glyphs."""
+    try:
+        from PIL import ImageFont
+
+        font = ImageFont.truetype(fpath, size=20)
+        m_a = font.getmask("A")
+        m_7 = font.getmask("7")
+        b_a = bytes(m_a)
+        b_7 = bytes(m_7)
+        return len(b_a) > 0 and len(b_7) > 0 and any(b_a) and any(b_7) and b_a != b_7
+    except Exception:
+        return False
+
+
 def _discover_text_fonts() -> List[str]:
     global _CACHED_TEXT_FONTS
     if _CACHED_TEXT_FONTS is not None:
         return _CACHED_TEXT_FONTS
-    found: List[str] = []
+    preferred: List[str] = []
+    fallback: List[str] = []
     search_roots = ["/usr/share/fonts", "/usr/share/fonts/truetype/dejavu"]
     seen = set()
     for root in search_roots:
@@ -1229,8 +1310,15 @@ def _discover_text_fonts() -> List[str]:
                     fpath = os.path.join(cur_dir, fname)
                     if fpath not in seen:
                         seen.add(fpath)
-                        found.append(fpath)
-    _CACHED_TEXT_FONTS = sorted(found)
+                        is_pref, is_allowed = _is_valid_latin_font_path(fpath)
+                        if is_pref:
+                            preferred.append(fpath)
+                        elif is_allowed:
+                            fallback.append(fpath)
+    if preferred:
+        _CACHED_TEXT_FONTS = sorted(preferred)
+    else:
+        _CACHED_TEXT_FONTS = sorted(p for p in fallback if _font_renders_latin_glyphs(p))
     return _CACHED_TEXT_FONTS
 
 

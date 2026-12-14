@@ -83,14 +83,6 @@ python train_feature_corrector.py \
 ```
 Saves `checkpoints/feature_corrector/feature_corrector_best.pt` and preview strips in `outputs/feature_corrector_previews/`. Pass `--feature-corrector checkpoints/feature_corrector/feature_corrector_best.pt` to `inference.py` or `app.py` (auto-loaded by `app.py` if present).
 
-**Text-Free DINOv2 Visual Projector (trains only the ~6M projector against frozen SD-Turbo, ~10–20 min on T4):**
-```bash
-python train_visual_projector.py \
-  --train-root "/kaggle/input/<df2k-ost>/train" \
-  --epochs 2 --steps-per-epoch 1000 --batch-size 8 --patch-size 320
-```
-Saves `checkpoints/visual_projector/visual_projector_best.pt` (with calibrated `fidelity_delta` steering vector). Pass `--visual-projector checkpoints/visual_projector/visual_projector_best.pt` to `inference.py` or `app.py` (or load it from the Gradio UI).
-
 ### 3. Controllable Inference, 2×/4× Super-Resolution & Gradio Studio
 ```bash
 # 2x Super-Resolution + DeJPEG with crisp Stage-2 detail + SD-Turbo Generative Refine pass:
@@ -124,11 +116,40 @@ pip install -q pyiqa  # optional, enables MUSIQ / CLIPIQA / NIQE / DISTS
 python evaluate_comprehensive.py \
   --model /kaggle/input/<your-ckpt>/model_best.pt \
   --feature-corrector /kaggle/input/<your-fc>/feature_corrector_best.pt \
-  --visual-projector /kaggle/input/<your-vp>/visual_projector_best.pt \
   --val-root /kaggle/input/datasets/thaihoa1476050/df2k-ost/test/DIV2K_valid \
   --paired-roots /kaggle/input/datasets/jishnuparayilshibu/a-curated-list-of-image-deblurring-datasets \
   --sweep-tier standard \
   --output-dir ./outputs/comprehensive_eval \
   --resume
 ```
-Pass `--sweep-tier fast` for a ~5–10 min smoke benchmark or `--sweep-tier exhaustive` for all 22 presets + full 2D grids; add `--extra-models ft=/path/to/finetune_detail/model_best.pt` to compare checkpoints head-to-head.
+Pass `--sweep-tier fast` for a ~5–10 min smoke benchmark or `--sweep-tier exhaustive` for all presets + full 2D grids; add `--extra-models ft=/path/to/finetune_detail/model_best.pt` to compare checkpoints head-to-head.
+
+### 5. Exporting a Multi-Scene Web Showcase Gallery (`export_showcase.py`)
+Generates clean, un-annotated WebP pairs (for interactive drag sliders on GitHub Pages) plus annotated QA contact sheets, `showcase_manifest.json`, and `GALLERY.md` across diverse scene categories (`landscapes`, `cities`, `people`, `animals`, `nature`, `night`, `text`) and all 10 modalities (`single`, `upscale`, `compound`, `selective`, `sliders`, `detail_scale`, `spatial`, `ablation`, `paired`, `wild`):
+```bash
+python export_showcase.py \
+  --model /kaggle/input/<your-ckpt>/model_best.pt \
+  --feature-corrector /kaggle/input/<your-fc>/feature_corrector_best.pt \
+  --val-root "/kaggle/input/datasets/thaihoa1476050/df2k-ost/test/DIV2K_valid,/kaggle/input/datasets/thaihoa1476050/df2k-ost/train/OST" \
+  --paired-roots "/kaggle/input/datasets/jishnuparayilshibu/a-curated-list-of-image-deblurring-datasets" \
+  --scenes-per-category 2 \
+  --eval-size 640 \
+  --output-dir ./outputs/showcase
+```
+Add `--scenes-dir /path/to/custom_photos` (optionally organized into `landscapes/`, `cities/`, `people/`, `animals/`, `nature/`, `night/`, `text/`) and `--wild-dir /path/to/wild_photos` to include your own photography.
+
+### 6. Hosting a Free Public Demo on Hugging Face Spaces (ZeroGPU)
+`app.py` natively supports **Hugging Face Spaces ZeroGPU** (`@spaces.GPU` with `import spaces` loaded before PyTorch, public-safe UI mode, and automatic checkpoint download from a Hugging Face Model Repo):
+1. Upload `model_best.pt` (and optionally `feature_corrector_best.pt`) to a Hugging Face Model Repo (e.g. `your-username/controllable-image-restoration-v7`).
+2. Create a new **Gradio** Space with **ZeroGPU** hardware (free personal accounts can host up to 2 ZeroGPU Spaces) and add this YAML header to the Space's `README.md`:
+   ```yaml
+   ---
+   title: Controllable Image Restoration (V7 SD-Turbo)
+   sdk: gradio
+   app_file: app.py
+   hardware: zero-a10g
+   ---
+   ```
+3. Push this repository (optionally placing a few sample photos in `assets/examples/` for 1-click demo buttons) and set the Space environment variable:
+   - `HF_REPO_ID=your-username/controllable-image-restoration-v7`
+   - Optional overrides: `HF_MODEL_FILENAME=model_best.pt`, `HF_CORRECTOR_FILENAME=feature_corrector_best.pt`

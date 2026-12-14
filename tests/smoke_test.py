@@ -24,12 +24,20 @@ if str(PROJECT_ROOT) not in sys.path:
 
 
 def test_syntax_all_files():
+    from config import Config
+
+    assert not (PROJECT_ROOT / "models" / "visual_projector.py").exists(), "visual_projector.py should be removed"
+    assert not (PROJECT_ROOT / "train_visual_projector.py").exists(), "train_visual_projector.py should be removed"
+    assert Config.DEFAULT_DETAIL_SCALE == 0.65
+    assert Config.DEFAULT_GEN_PNP_LOCK == 0.0
+    assert not hasattr(Config, "DEFAULT_VISUAL_STEER_ALPHA")
+
     py_files = sorted(PROJECT_ROOT.rglob("*.py"))
     assert py_files, "No Python files found!"
     for path in py_files:
         source = path.read_text(encoding="utf-8")
         ast.parse(source, filename=str(path))
-    print(f"[PASS] AST syntax verified across {len(py_files)} Python files.")
+    print(f"[PASS] AST syntax & config defaults verified across {len(py_files)} Python files.")
 
 
 def test_selective_pipeline():
@@ -622,7 +630,10 @@ def test_text_and_pair_discovery():
     from config import Config, apply_detail_finetune_overrides
     from data.selective_dataset import (
         ControllableRestorationDataset,
+        _BLOCKED_FONT_SUBSTRINGS,
+        _discover_text_fonts,
         _infer_paired_dataset_bucket,
+        _load_pil_font,
         discover_paired_blur_datasets,
         render_text_overlay,
     )
@@ -648,8 +659,16 @@ def test_text_and_pair_discovery():
         buckets = {_infer_paired_dataset_bucket(bp) for bp, _sp, _ch in pairs}
         assert buckets == {"gopro", "textocr"}, f"Unexpected paired buckets: {buckets}"
 
-    gray = np.full((320, 320, 3), 128, dtype=np.uint8)
+    fonts = _discover_text_fonts()
+    assert fonts, "Expected at least one valid Latin font in /usr/share/fonts"
+    for fpath in fonts:
+        low = fpath.lower()
+        assert not any(bad in low for bad in _BLOCKED_FONT_SUBSTRINGS), f"Non-Latin/symbol font leaked: {fpath}"
     rng = np.random.default_rng(7)
+    loaded_font = _load_pil_font(24, rng)
+    assert loaded_font is not None
+
+    gray = np.full((320, 320, 3), 128, dtype=np.uint8)
     overlaid = render_text_overlay(gray, rng=rng)
     assert overlaid.shape == gray.shape and overlaid.dtype == np.uint8
     assert not np.array_equal(overlaid, gray), "render_text_overlay should draw visible text onto gray image"
@@ -673,7 +692,6 @@ def test_generative_refiner_mock():
     from config import DebugConfig
     from models.controllable_restorer import ControllableRestorer
     from models.generative_refiner import GenerativeDetailRefiner, compute_refine_timesteps
-    from models.visual_projector import DINOv2VisualProjector
 
     assert compute_refine_timesteps(0.0, steps=2) == []
     ts2 = compute_refine_timesteps(0.6, steps=2)
@@ -714,20 +732,9 @@ def test_generative_refiner_mock():
     assert float(y_tiled.min()) >= 0.0 and float(y_tiled.max()) <= 1.0
     assert torch.allclose(y_tiled[:, :, :, 32:], x[:, :, :, 32:], atol=1e-6)
 
-    # Option #2: DINOv2VisualProjector + fidelity_delta steering + checkpoint reload
+    # Option #2: UNetFeatureCorrector checkpoint reload + refine
     from models.feature_corrector import UNetFeatureCorrector, probe_unet_up_channels
 
-    proj = DINOv2VisualProjector(
-        sem_spatial_dim=model.semantic_encoder.spatial_dim,
-        sem_global_dim=model.semantic_encoder.global_dim,
-        cross_attn_dim=model.cross_attn_dim,
-        prompt_seq_len=model.prompt_seq_len,
-        hidden_dim=64,
-        num_layers=1,
-        num_heads=4,
-        base_prompt_embeds=model.pos_prompt_embeds,
-    )
-    proj.set_fidelity_delta(torch.ones(1, model.prompt_seq_len, model.cross_attn_dim) * 0.01)
     in_ch = int(getattr(model.unet.config, "in_channels", 4))
     ch_map = probe_unet_up_channels(
         model.unet,
@@ -739,10 +746,6 @@ def test_generative_refiner_mock():
     assert ch_map, "probe_unet_up_channels should discover mock UNet up_blocks"
     corr = UNetFeatureCorrector(layer_channels=ch_map, ref_channels=in_ch, hidden_dim=32)
     with tempfile.TemporaryDirectory() as tmp:
-        ckpt_p = Path(tmp) / "vp.pt"
-        torch.save({"projector_config": proj.get_config_dict(), "state_dict": proj.state_dict()}, str(ckpt_p))
-        refiner.load_visual_projector(str(ckpt_p))
-
         corr_p = Path(tmp) / "fc.pt"
         torch.save({"corrector_config": corr.get_config_dict(), "state_dict": corr.state_dict()}, str(corr_p))
         refiner.load_feature_corrector(str(corr_p))
@@ -755,14 +758,12 @@ def test_generative_refiner_mock():
             steps=2,
             guidance_scale=0.35,
             src_01=src,
-            use_visual_projector=True,
-            visual_steer_alpha=1.0,
-            pnp_lock=0.5,
+            pnp_lock=0.0,
             corrector_strength=1.0,
         )
         assert y_vis.shape == x.shape
         assert float(y_vis.min()) >= 0.0 and float(y_vis.max()) <= 1.0
-    print("[PASS] GenerativeDetailRefiner (PnP, steering, adaptive), VisualProjector & UNetFeatureCorrector verified.")
+    print("[PASS] GenerativeDetailRefiner (PnP, steering, adaptive) & UNetFeatureCorrector verified.")
 
 
 def test_comprehensive_eval_offline():
@@ -819,10 +820,10 @@ def test_comprehensive_eval_offline():
     assert mm["bg_leakage_max_u8"] == 0.0 and mm["fg_psnr_gain_db"] > 10.0
 
     # 2. Preset filtering checks
-    p_base = build_preset_suite("standard", has_feature_corrector=False, has_visual_projector=False)
-    p_full = build_preset_suite("exhaustive", has_feature_corrector=True, has_visual_projector=True)
-    assert len(p_full) > len(p_base) and any(p.family == "s2_full" for p in p_full)
-    assert not any(p.family in ("s2_corr", "s2_vp", "s2_full") for p in p_base)
+    p_base = build_preset_suite("standard", has_feature_corrector=False)
+    p_full = build_preset_suite("exhaustive", has_feature_corrector=True)
+    assert len(p_full) > len(p_base) and any(p.family == "s2_corr" for p in p_full)
+    assert not any(p.family == "s2_corr" for p in p_base)
 
     # 3. End-to-end offline evaluation with dummy runner + paired discovery (GoPro + RealSR *_LR4/*_HR) + --resume
     with tempfile.TemporaryDirectory() as tmp:
@@ -874,7 +875,6 @@ def test_comprehensive_eval_offline():
                 "--debug",
                 "--mock",
                 "--feature-corrector", "dummy_fc.pt",
-                "--visual-projector", "dummy_vp.pt",
                 "--max-visual-samples", "1",
             ]
         )
@@ -926,6 +926,90 @@ def test_comprehensive_eval_torch_mock():
     print("[PASS] Comprehensive eval PyTorch --mock end-to-end verified.")
 
 
+def test_showcase_exporter_offline():
+    """Verify export_showcase.py across all 10 modalities, scene categories, WebP export & manifest without torch."""
+    import json
+    import tempfile
+    import cv2
+    import numpy as np
+    from export_showcase import ALL_MODALITIES, build_arg_parser, run_showcase
+
+    rng = np.random.default_rng(11)
+    base = rng.integers(35, 220, size=(160, 200, 3), dtype=np.uint8)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        scenes_dir = tmp_p / "scenes"
+        for idx, cat in enumerate(("landscapes", "cities", "people", "animals", "nature", "night")):
+            cdir = scenes_dir / cat
+            cdir.mkdir(parents=True, exist_ok=True)
+            im = np.clip(base.astype(np.int32) + idx * 8, 0, 255).astype(np.uint8)
+            cv2.rectangle(im, (30, 30), (140, 120), (235, 200, 140), 3)
+            cv2.imwrite(str(cdir / f"{cat}_01.png"), cv2.cvtColor(im, cv2.COLOR_RGB2BGR))
+
+        paired_dir = tmp_p / "paired"
+        for ds in ("GoPro", "HIDE"):
+            (paired_dir / ds / "test" / "blur").mkdir(parents=True, exist_ok=True)
+            (paired_dir / ds / "test" / "sharp").mkdir(parents=True, exist_ok=True)
+            im_blur = cv2.GaussianBlur(base, (5, 5), 1.5)
+            cv2.imwrite(str(paired_dir / ds / "test" / "blur" / f"{ds.lower()}_01.png"), cv2.cvtColor(im_blur, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(paired_dir / ds / "test" / "sharp" / f"{ds.lower()}_01.png"), cv2.cvtColor(base, cv2.COLOR_RGB2BGR))
+
+        wild_dir = tmp_p / "wild"
+        wild_dir.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(wild_dir / "urban_street_01.jpg"), cv2.cvtColor(base, cv2.COLOR_RGB2BGR))
+
+        out_dir = tmp_p / "showcase_out"
+
+        def _dummy_showcase_restore(
+            rgb_u8,
+            action="all",
+            bg_action="none",
+            mask_2d=None,
+            detail_scale=0.65,
+            gen_refine_strength=0.0,
+            corrector_strength=0.0,
+            bypass_trained=False,
+        ):
+            if action.strip().lower() in ("none", "zero", "identity"):
+                return rgb_u8.copy()
+            k = 0.15 + 0.25 * float(detail_scale) + 0.15 * float(gen_refine_strength)
+            blur = cv2.GaussianBlur(rgb_u8, (3, 3), 0.8)
+            out = np.clip(rgb_u8.astype(np.float32) + k * (rgb_u8.astype(np.float32) - blur.astype(np.float32)), 0, 255).astype(np.uint8)
+            if mask_2d is not None:
+                m3 = np.clip(mask_2d, 0.0, 1.0)[:, :, None]
+                out = np.clip(np.round(m3 * out + (1.0 - m3) * rgb_u8), 0, 255).astype(np.uint8)
+            return out
+
+        args = build_arg_parser().parse_args(
+            [
+                "--scenes-dir", str(scenes_dir),
+                "--paired-roots", str(paired_dir),
+                "--wild-dir", str(wild_dir),
+                "--output-dir", str(out_dir),
+                "--modalities", "all",
+                "--feature-corrector", "dummy_fc.pt",
+                "--debug",
+                "--mock",
+            ]
+        )
+        manifest = run_showcase(args, custom_fn=_dummy_showcase_restore)
+
+        assert (out_dir / "showcase_manifest.json").is_file()
+        assert (out_dir / "GALLERY.md").is_file()
+        loaded = json.loads((out_dir / "showcase_manifest.json").read_text(encoding="utf-8"))
+        assert loaded["metadata"]["total_cases"] == len(manifest["cases"]) and len(manifest["cases"]) >= 15
+
+        found_mods = {c["modality"] for c in manifest["cases"]}
+        assert found_mods == set(ALL_MODALITIES), f"Missing modalities: {set(ALL_MODALITIES) - found_mods}"
+        for c in manifest["cases"]:
+            for rel_im in c["images"].values():
+                assert (out_dir / rel_im).is_file(), f"Missing exported WebP: {rel_im}"
+            if c.get("preview_sheet"):
+                assert (out_dir / c["preview_sheet"]).is_file(), f"Missing preview sheet: {c['preview_sheet']}"
+    print("[PASS] Multi-scene showcase exporter (all 10 modalities, WebP, previews, manifest & GALLERY.md) verified.")
+
+
 if __name__ == "__main__":
     test_syntax_all_files()
     try:
@@ -935,6 +1019,7 @@ if __name__ == "__main__":
         test_selective_pipeline()
         test_text_and_pair_discovery()
         test_comprehensive_eval_offline()
+        test_showcase_exporter_offline()
     except ImportError as exc:
         print(f"[SKIP] NumPy/OpenCV check skipped in current env ({exc}).")
 

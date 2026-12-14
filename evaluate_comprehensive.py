@@ -1,7 +1,6 @@
 """Comprehensive Multi-Dataset Evaluation & Hyperparameter Sweet-Spot Discovery Suite.
 
-Tests `ControllableRestorer` + `GenerativeDetailRefiner` (+ optional `UNetFeatureCorrector` &
-`DINOv2VisualProjector`) across:
+Tests `ControllableRestorer` + `GenerativeDetailRefiner` (+ optional `UNetFeatureCorrector`) across:
   1. `synthetic`       : 15 single & compound degradation regimes on clean HR benchmarks (Targeted + Blind "all")
   2. `controllability` : Identity lock, clean false-positive stability, selective orthogonality (zero-leakage),
                          partial slider monotonicity (0 -> 1), and spatial masking (L/R split, box, 1-click DINOv2)
@@ -88,19 +87,17 @@ class EvalPreset:
     """Single inference configuration evaluated across regimes and datasets."""
 
     name: str
-    family: str  # "stage1", "s2_vanilla", "s2_corr", "s2_vp", "s2_full", "bypass"
+    family: str  # "stage1", "s2_vanilla", "s2_corr", "bypass"
     tier: str = "standard"  # "fast", "standard", "exhaustive"
     steps: int = 1
-    detail_scale: float = 0.50
+    detail_scale: float = 0.65
     fidelity_scale: float = 1.0
     gen_refine: float = 0.0
     gen_steps: int = 2
     structure_lock: float = 0.55
-    pnp_lock: float = 0.50
+    pnp_lock: float = 0.0
     guidance_scale: float = 0.35
     adaptive_strength: bool = True
-    use_visual_projector: bool = False
-    visual_steer_alpha: float = 1.0
     corrector_strength: float = 0.0
     bypass_trained: bool = False
 
@@ -141,6 +138,11 @@ ALL_PRESETS: Tuple[EvalPreset, ...] = (
         corrector_strength=1.0,
     ),
     EvalPreset(
+        "S2_corr_2step_nopnp", "s2_corr", tier="fast", detail_scale=0.65,
+        gen_refine=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.0, guidance_scale=0.35,
+        corrector_strength=1.0,
+    ),
+    EvalPreset(
         "S2_corr_2step_bal", "s2_corr", tier="fast", detail_scale=0.50,
         gen_refine=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.50, guidance_scale=0.35,
         corrector_strength=1.0,
@@ -160,39 +162,7 @@ ALL_PRESETS: Tuple[EvalPreset, ...] = (
         gen_refine=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.50, guidance_scale=0.35,
         adaptive_strength=False, corrector_strength=1.0,
     ),
-    # Tier D: Stage-1 + DINOv2 Visual Projector
-    EvalPreset(
-        "S2_vp_only", "s2_vp", tier="fast", detail_scale=0.50,
-        gen_refine=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.50, guidance_scale=0.35,
-        use_visual_projector=True, visual_steer_alpha=1.0,
-    ),
-    EvalPreset(
-        "S2_vp_steer0", "s2_vp", tier="standard", detail_scale=0.50,
-        gen_refine=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.50, guidance_scale=0.35,
-        use_visual_projector=True, visual_steer_alpha=0.0,
-    ),
-    EvalPreset(
-        "S2_vp_steer1.5", "s2_vp", tier="exhaustive", detail_scale=0.50,
-        gen_refine=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.50, guidance_scale=0.35,
-        use_visual_projector=True, visual_steer_alpha=1.5,
-    ),
-    # Tier E: Full Stack (Stage-1 + FeatureCorrector + VisualProjector)
-    EvalPreset(
-        "S2_full_gentle", "s2_full", tier="standard", detail_scale=0.50,
-        gen_refine=0.35, gen_steps=1, structure_lock=0.60, pnp_lock=0.40, guidance_scale=0.25,
-        use_visual_projector=True, visual_steer_alpha=1.0, corrector_strength=1.0,
-    ),
-    EvalPreset(
-        "S2_full_balanced", "s2_full", tier="fast", detail_scale=0.50,
-        gen_refine=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.50, guidance_scale=0.35,
-        use_visual_projector=True, visual_steer_alpha=1.0, corrector_strength=1.0,
-    ),
-    EvalPreset(
-        "S2_full_detail", "s2_full", tier="exhaustive", detail_scale=0.80,
-        gen_refine=0.65, gen_steps=2, structure_lock=0.40, pnp_lock=0.55, guidance_scale=0.35,
-        use_visual_projector=True, visual_steer_alpha=1.0, corrector_strength=1.0,
-    ),
-    # Tier F: Raw Frozen SD-Turbo Bypass Ablation
+    # Tier D: Raw Frozen SD-Turbo Bypass Ablation
     EvalPreset(
         "Raw_SDTurbo_bypass", "bypass", tier="standard", detail_scale=0.0,
         gen_refine=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.50, guidance_scale=0.35,
@@ -206,7 +176,6 @@ _TIER_ORDER = {"fast": 0, "standard": 1, "exhaustive": 2}
 def build_preset_suite(
     sweep_tier: str = "standard",
     has_feature_corrector: bool = False,
-    has_visual_projector: bool = False,
 ) -> List[EvalPreset]:
     """Filter active presets by tier and loaded auxiliary checkpoints."""
     max_rank = _TIER_ORDER.get(str(sweep_tier).lower(), 1)
@@ -215,10 +184,6 @@ def build_preset_suite(
         if _TIER_ORDER.get(p.tier, 1) > max_rank:
             continue
         if p.family == "s2_corr" and not has_feature_corrector:
-            continue
-        if p.family == "s2_vp" and not has_visual_projector:
-            continue
-        if p.family == "s2_full" and not (has_feature_corrector and has_visual_projector):
             continue
         active.append(p)
     return active
@@ -712,8 +677,6 @@ class CachedEvalRunner:
                         guidance_scale=float(preset.guidance_scale),
                         src_01=(None if preset.bypass_trained else src_t),
                         adaptive_strength=(bool(preset.adaptive_strength) and not preset.bypass_trained),
-                        use_visual_projector=bool(preset.use_visual_projector),
-                        visual_steer_alpha=float(preset.visual_steer_alpha),
                         pnp_lock=float(preset.pnp_lock),
                         corrector_strength=float(preset.corrector_strength),
                     )
@@ -1481,7 +1444,6 @@ def run_2d_sweeps(
     metrics: MetricSuite,
     model_label: str,
     has_feature_corrector: bool,
-    has_visual_projector: bool,
     sweep_tier: str,
     out_dir: Path,
     seed: int,
@@ -1539,9 +1501,8 @@ def run_2d_sweeps(
                         gen_refine=s_v,
                         gen_steps=2,
                         structure_lock=l_v,
-                        pnp_lock=0.50,
+                        pnp_lock=0.0,
                         guidance_scale=0.35,
-                        use_visual_projector=has_visual_projector,
                         corrector_strength=1.0 if has_feature_corrector else 0.0,
                     )
                     pred_u8, rt_ms, _ = runner.run_preset(deg_u8, reg["action"], p, cache_tag=f"sw2a_{r_idx}_{i_idx}")
@@ -1591,7 +1552,6 @@ def run_2d_sweeps(
                         structure_lock=0.55,
                         pnp_lock=pnp_v,
                         guidance_scale=(0.35 if has_feature_corrector else sec_v),
-                        use_visual_projector=has_visual_projector,
                         corrector_strength=(sec_v if has_feature_corrector else 0.0),
                     )
                     pred_u8, rt_ms, _ = runner.run_preset(deg_u8, reg["action"], p, cache_tag=f"sw2b_{r_idx}_{i_idx}")
@@ -1732,7 +1692,6 @@ def run_evaluation(
         inferencer = ControllableInferencer(
             checkpoint_path=args.model,
             config=cfg,
-            visual_projector_path=args.visual_projector,
             feature_corrector_path=args.feature_corrector,
         )
         cfg = inferencer.config
@@ -1744,12 +1703,10 @@ def run_evaluation(
             seed=args.seed,
         )
         has_corr = inferencer.refiner.feature_corrector is not None
-        has_vp = inferencer.refiner.visual_projector is not None
     else:
         runner = custom_runner
         cfg = runner.config
         has_corr = bool(args.feature_corrector)
-        has_vp = bool(args.visual_projector)
 
     nr_list = [] if str(args.nr_metrics).strip().lower() in ("", "none") else [
         s.strip() for s in str(args.nr_metrics).split(",") if s.strip()
@@ -1766,7 +1723,6 @@ def run_evaluation(
     presets = build_preset_suite(
         sweep_tier=args.sweep_tier,
         has_feature_corrector=has_corr,
-        has_visual_projector=has_vp,
     )
     print(
         f"[Eval] Tier='{args.sweep_tier}' | Active presets ({len(presets)}): {[p.name for p in presets]}",
@@ -1889,7 +1845,6 @@ def run_evaluation(
                 metrics=metrics,
                 model_label=m_label,
                 has_feature_corrector=has_corr,
-                has_visual_projector=has_vp,
                 sweep_tier=args.sweep_tier,
                 out_dir=out_dir,
                 seed=int(args.seed),
@@ -1993,7 +1948,6 @@ def run_evaluation(
             "extra_models": args.extra_models,
             "backbone": cfg.GENERATOR_BACKBONE,
             "feature_corrector_path": args.feature_corrector,
-            "visual_projector_path": args.visual_projector,
             "sweep_tier": args.sweep_tier,
             "eval_size": eval_size,
             "active_suites": active_suites,
@@ -2039,7 +1993,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated 'label=path' extra checkpoints to compare (e.g. 'ft=checkpoints/finetune_detail/model_best.pt')",
     )
     parser.add_argument("--feature-corrector", type=str, default=None, help="Path to UNetFeatureCorrector .pt")
-    parser.add_argument("--visual-projector", type=str, default=None, help="Path to DINOv2VisualProjector .pt")
     parser.add_argument("--backbone", type=str, default=None, help="Optional generator backbone override")
     parser.add_argument("--vision-encoder", type=str, default=None, help="Optional vision encoder override")
 

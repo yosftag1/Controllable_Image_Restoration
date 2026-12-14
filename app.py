@@ -14,6 +14,12 @@ import threading
 import time
 from typing import List, Optional, Tuple
 
+# ZeroGPU Golden Rule: `import spaces` MUST run before `import torch` or any CUDA module.
+try:
+    import spaces
+except ImportError:
+    spaces = None
+
 if "/kaggle/working/Controllable_Image_Restoration" not in sys.path:
     sys.path.insert(0, "/kaggle/working/Controllable_Image_Restoration")
 
@@ -181,6 +187,69 @@ def _is_cloud_notebook() -> bool:
     )
 
 
+def _is_hf_space() -> bool:
+    return bool(os.environ.get("SPACE_ID"))
+
+
+def _is_zerogpu() -> bool:
+    return bool(spaces is not None and (os.environ.get("SPACES_ZERO_GPU") or os.environ.get("SPACE_ID")))
+
+
+def _gpu_decorator(duration: int = 60):
+    """Apply `@spaces.GPU(duration=...)` on Hugging Face ZeroGPU, or pass through elsewhere."""
+    if _is_zerogpu():
+        return spaces.GPU(duration=duration)
+    return lambda fn: fn
+
+
+def resolve_hub_checkpoints(
+    checkpoint_path: Optional[str] = None,
+    feature_corrector_path: Optional[str] = None,
+    hf_repo_id: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve Stage-1 & optional FeatureCorrector checkpoints from args, env vars, or HF Hub."""
+    resolved_ckpt = checkpoint_path or os.environ.get("MODEL_PATH") or None
+    resolved_corr = feature_corrector_path or os.environ.get("FEATURE_CORRECTOR_PATH") or None
+    repo_id = (hf_repo_id or os.environ.get("HF_REPO_ID") or "").strip()
+
+    if repo_id and (not resolved_ckpt or not resolved_corr):
+        try:
+            from huggingface_hub import hf_hub_download
+
+            token = os.environ.get("HF_TOKEN") or None
+            if not resolved_ckpt:
+                model_fname = os.environ.get("HF_MODEL_FILENAME", "model_best.pt").strip()
+                print(f"[HF Hub] Downloading Stage-1 checkpoint '{model_fname}' from '{repo_id}'...", flush=True)
+                resolved_ckpt = hf_hub_download(repo_id=repo_id, filename=model_fname, token=token)
+            if not resolved_corr:
+                corr_fname = os.environ.get("HF_CORRECTOR_FILENAME", "feature_corrector_best.pt").strip()
+                if corr_fname:
+                    try:
+                        print(
+                            f"[HF Hub] Downloading optional FeatureCorrector '{corr_fname}' from '{repo_id}'...",
+                            flush=True,
+                        )
+                        resolved_corr = hf_hub_download(repo_id=repo_id, filename=corr_fname, token=token)
+                    except Exception as exc:
+                        print(f"[HF Hub] Optional FeatureCorrector '{corr_fname}' not found ({exc}); skipping.", flush=True)
+        except Exception as exc:
+            print(f"[HF Hub] Checkpoint download from '{repo_id}' failed ({exc}); falling back to local discovery.", flush=True)
+
+    return resolved_ckpt, resolved_corr
+
+
+def _discover_example_images() -> List[str]:
+    """Find optional clickable demo images in `assets/examples/` or `examples/`."""
+    exts = {".jpg", ".jpeg", ".png", ".webp"}
+    found: List[str] = []
+    for rel in (Path(PROJECT_ROOT) / "assets" / "examples", Path(PROJECT_ROOT) / "examples"):
+        if rel.is_dir():
+            for p in sorted(rel.iterdir()):
+                if p.is_file() and p.suffix.lower() in exts:
+                    found.append(str(p))
+    return found
+
+
 def discover_checkpoints(explicit_path: Optional[str] = None) -> List[str]:
     """Locate `.pt` checkpoints across local folders, `/kaggle/working`, and `/kaggle/input`."""
     candidates: List[Path] = []
@@ -279,7 +348,9 @@ def _format_ckpt_banner(inferencer: ControllableInferencer) -> str:
         else "N/A"
     )
     dev_str = str(inferencer.device)
-    if inferencer.device.type == "cuda" and torch.cuda.is_available():
+    if _is_zerogpu():
+        dev_str = "Hugging Face ZeroGPU (On-Demand CUDA)"
+    elif inferencer.device.type == "cuda" and torch.cuda.is_available():
         dev_str = f"{torch.cuda.get_device_name(inferencer.device)} ({inferencer.device})"
     return (
         f"**Active Checkpoint:** `{ckpt_name}` &nbsp;|&nbsp; "
@@ -294,6 +365,8 @@ def build_gradio_app(
     discovered_ckpts: List[str],
 ):
     has_image_slider = hasattr(gr, "ImageSlider")
+    is_hf_space = _is_hf_space()
+    example_imgs = _discover_example_images()
     synth_pipeline = SelectiveDegradationPipeline(inferencer.config)
 
     dropdown_kwargs = {
@@ -320,7 +393,11 @@ def build_gradio_app(
         )
 
         status_md = gr.Markdown(_format_ckpt_banner(inferencer))
-        with gr.Accordion("Switch / Load Another Checkpoint (.pt)", open=not bool(inferencer.checkpoint_path)):
+        with gr.Accordion(
+            "Switch / Load Another Checkpoint (.pt)",
+            open=not bool(inferencer.checkpoint_path),
+            visible=not is_hf_space,
+        ):
             with gr.Row():
                 ckpt_dropdown = gr.Dropdown(**dropdown_kwargs)
                 refresh_btn = gr.Button("Scan Checkpoints", scale=1)
@@ -341,6 +418,12 @@ def build_gradio_app(
                             type="numpy",
                             label="Input Image (Upload photo — or click an object for 1-Click Localized Control!)",
                         )
+                        if example_imgs:
+                            gr.Examples(
+                                examples=[[p] for p in example_imgs],
+                                inputs=[input_image],
+                                label="Click a Sample Photo to Try",
+                            )
 
                         with gr.Row():
                             preset_dropdown = gr.Dropdown(
@@ -401,13 +484,13 @@ def build_gradio_app(
                                 scale=2,
                             )
 
-                        gr.Markdown("#### B. Stage-2 Generative Refine Pass (SD-Turbo)")
+                        gr.Markdown("#### B. Stage-2 Generative Refine Pass (Optional — SD-Turbo + Feature Corrector)")
                         gen_refine_chk = gr.Checkbox(
-                            value=True,
+                            value=False,
                             label="Enable Generative Refine Pass",
-                            info="Master switch for Stage-2 SD-Turbo detail refinement (uncheck for pure Stage-1 restoration)",
+                            info="Optional Stage-2 SD-Turbo detail refinement (off by default — Stage-1 alone is fastest & highest fidelity)",
                         )
-                        with gr.Group(visible=True) as gen_refine_group:
+                        with gr.Group(visible=False) as gen_refine_group:
                             with gr.Row():
                                 gen_strength_slider = gr.Slider(
                                     minimum=0.0,
@@ -452,7 +535,11 @@ def build_gradio_app(
                                     info="0.5-1.0 recommended when loaded",
                                     scale=3,
                                 )
-                            with gr.Accordion("Feature Corrector Checkpoint", open=(inferencer.refiner.feature_corrector is None)):
+                            with gr.Accordion(
+                                "Feature Corrector Checkpoint",
+                                open=(inferencer.refiner.feature_corrector is None),
+                                visible=not is_hf_space,
+                            ):
                                 corr_status_txt = (
                                     f"Loaded: `{inferencer.refiner.feature_corrector_path}`"
                                     if inferencer.refiner.feature_corrector is not None
@@ -488,15 +575,15 @@ def build_gradio_app(
                                     )
                                 with gr.Row():
                                     use_pnp_chk = gr.Checkbox(
-                                        value=True,
+                                        value=False,
                                         label="PnP Attention Lock (UNet Q/K)",
-                                        info="Copies Stage-1 self-attention layout so faces/edges don't warp",
+                                        info="Optional extra Q/K layout copy (off by default — Feature Corrector already anchors layout & saves ~200ms)",
                                         scale=2,
                                     )
                                     gen_pnp_slider = gr.Slider(
                                         minimum=0.0,
                                         maximum=1.0,
-                                        value=float(getattr(inferencer.config, "DEFAULT_GEN_PNP_LOCK", 0.50)),
+                                        value=float(getattr(inferencer.config, "DEFAULT_GEN_PNP_LOCK", 0.0)),
                                         step=0.05,
                                         label="PnP Strength",
                                         scale=3,
@@ -523,42 +610,12 @@ def build_gradio_app(
                                     info="Refines harder where Stage-1 fixed heavy blur, protects already-sharp areas",
                                 )
 
-                            with gr.Accordion("Experimental / Ablation (Visual Projector & Raw SD-Turbo)", open=False):
+                            with gr.Accordion("Ablation: Raw SD-Turbo Bypass", open=False):
                                 bypass_trained_chk = gr.Checkbox(
                                     value=False,
                                     label="Ablation: Raw SD-Turbo Only (Bypass Trained Restorer)",
                                     info="Skips all trained Stage-1 LoRAs/adapters to compare against vanilla SD-Turbo",
                                 )
-                                proj_status_txt = (
-                                    f"Loaded: `{inferencer.refiner.visual_projector_path}`"
-                                    if inferencer.refiner.visual_projector is not None
-                                    else "Not loaded — optional text-free DINOv2 projector (`train_visual_projector.py`)."
-                                )
-                                proj_status_md = gr.Markdown(proj_status_txt)
-                                with gr.Row():
-                                    proj_path_box = gr.Textbox(
-                                        value=str(
-                                            inferencer.refiner.visual_projector_path
-                                            or "./checkpoints/visual_projector/visual_projector_best.pt"
-                                        ),
-                                        label="Visual Projector Checkpoint (.pt)",
-                                        scale=4,
-                                    )
-                                    load_proj_btn = gr.Button("Load Projector", scale=1)
-                                with gr.Row():
-                                    use_vis_proj_chk = gr.Checkbox(
-                                        value=(inferencer.refiner.visual_projector is not None),
-                                        label="Use Visual Projector",
-                                        scale=2,
-                                    )
-                                    vis_steer_slider = gr.Slider(
-                                        minimum=0.0,
-                                        maximum=2.0,
-                                        value=float(getattr(inferencer.config, "DEFAULT_VISUAL_STEER_ALPHA", 1.0)),
-                                        step=0.05,
-                                        label="Fidelity Steering (α)",
-                                        scale=3,
-                                    )
 
                         with gr.Accordion("Localized Spatial Mask / 1-Click Semantic Object Control", open=False):
                             mask_mode = gr.Radio(
@@ -746,17 +803,6 @@ def build_gradio_app(
         refresh_btn.click(_on_refresh_checkpoints, outputs=[ckpt_dropdown])
         load_ckpt_btn.click(_on_load_checkpoint, inputs=[ckpt_dropdown], outputs=[status_md, detail_slider])
 
-        def _on_load_visual_projector(proj_path: str):
-            p_str = (proj_path or "").strip()
-            if not p_str or not os.path.isfile(p_str):
-                raise gr.Error(f"Visual projector checkpoint not found: {p_str}")
-            with _INFER_LOCK:
-                inferencer.load_visual_projector(p_str)
-            has_delta = bool(inferencer.refiner.visual_projector.has_fidelity_delta.item())
-            return f"Loaded: `{p_str}` (`fidelity_delta`: {'calibrated' if has_delta else 'none'})"
-
-        load_proj_btn.click(_on_load_visual_projector, inputs=[proj_path_box], outputs=[proj_status_md])
-
         def _on_load_feature_corrector(corr_path: str):
             p_str = (corr_path or "").strip()
             if not p_str or not os.path.isfile(p_str):
@@ -823,6 +869,7 @@ def build_gradio_app(
             preview = render_mask_overlay_preview(rgb, mask_2d, point_xy=xy)
             return mask_2d, preview
 
+        @_gpu_decorator(duration=30)
         def _on_image_click(
             img_np: Optional[np.ndarray],
             cur_mask_mode: str,
@@ -855,6 +902,7 @@ def build_gradio_app(
             outputs=[click_xy_state, extracted_mask_state, mask_preview_img, mask_mode],
         )
 
+        @_gpu_decorator(duration=60)
         def _run_restore(
             img_np: Optional[np.ndarray],
             mode_str: str,
@@ -882,8 +930,6 @@ def build_gradio_app(
             gen_adaptive_on: bool,
             use_corr_on: bool,
             corr_strength_val: float,
-            use_vis_proj_on: bool,
-            vis_steer_val: float,
             tile_val: int,
             lens_k1_val: float,
             *slider_vals,
@@ -954,8 +1000,6 @@ def build_gradio_app(
                     bypass_trained=bool(bypass_trained_on),
                     gen_guidance_scale=eff_guidance,
                     gen_adaptive_strength=bool(gen_adaptive_on),
-                    use_visual_projector=bool(use_vis_proj_on),
-                    visual_steer_alpha=float(vis_steer_val),
                     gen_pnp_lock=eff_pnp,
                     gen_corrector_strength=eff_corr,
                 )
@@ -1046,8 +1090,6 @@ def build_gradio_app(
                 gen_adaptive_chk,
                 use_corr_chk,
                 corr_strength_slider,
-                use_vis_proj_chk,
-                vis_steer_slider,
                 tile_slider,
                 lens_k1_slider,
                 *slider_controls,
@@ -1130,6 +1172,7 @@ def build_gradio_app(
         )
 
         # ── Tab 3 Callback: Full Benchmark Sheets ──
+        @_gpu_decorator(duration=120)
         def _run_benchmark_suite(img_np: Optional[np.ndarray], b_size: int):
             rgb = _ensure_rgb_u8(img_np)
             if rgb is None:
@@ -1172,17 +1215,21 @@ def launch_app(
     port: Optional[int] = None,
     mock: bool = False,
     block: Optional[bool] = None,
-    visual_projector_path: Optional[str] = None,
     feature_corrector_path: Optional[str] = None,
+    hf_repo_id: Optional[str] = None,
 ):
-    """Python-callable launcher ideal for Kaggle / Colab / Jupyter notebook cells."""
+    """Python-callable launcher ideal for Kaggle / Colab / Jupyter notebooks, local, or HF Spaces."""
     try:
         gr.close_all()
     except Exception:
         pass
 
-    discovered = discover_checkpoints(checkpoint_path)
-    resolved_ckpt = checkpoint_path
+    resolved_ckpt, resolved_corr = resolve_hub_checkpoints(
+        checkpoint_path=checkpoint_path,
+        feature_corrector_path=feature_corrector_path,
+        hf_repo_id=hf_repo_id,
+    )
+    discovered = discover_checkpoints(resolved_ckpt)
     if resolved_ckpt is None and discovered:
         resolved_ckpt = discovered[0]
         print(f"[Gradio] Auto-selected checkpoint: {resolved_ckpt}", flush=True)
@@ -1195,13 +1242,6 @@ def launch_app(
         cfg.GENERATOR_BACKBONE = "mock_tiny"
         cfg.SEMANTIC_ENCODER_TYPE = "mock_tiny"
 
-    resolved_proj = visual_projector_path
-    if resolved_proj is None:
-        default_proj = os.path.join(cfg.CHECKPOINT_DIR, "visual_projector", "visual_projector_best.pt")
-        if os.path.isfile(default_proj):
-            resolved_proj = default_proj
-
-    resolved_corr = feature_corrector_path
     if resolved_corr is None:
         default_corr = os.path.join(cfg.CHECKPOINT_DIR, "feature_corrector", "feature_corrector_best.pt")
         if os.path.isfile(default_corr):
@@ -1210,10 +1250,20 @@ def launch_app(
     inferencer = ControllableInferencer(
         checkpoint_path=resolved_ckpt,
         config=cfg,
-        visual_projector_path=resolved_proj,
         feature_corrector_path=resolved_corr,
     )
     demo = build_gradio_app(inferencer, discovered)
+
+    if _is_hf_space():
+        launch_kwargs = {
+            "share": False,
+            "inline": False,
+            "prevent_thread_lock": False,
+            "server_name": "0.0.0.0",
+        }
+        if port is not None:
+            launch_kwargs["server_port"] = int(port)
+        return demo.launch(**launch_kwargs)
 
     in_nb = _in_ipython_kernel()
     use_share = (_is_cloud_notebook() or in_nb) if share is None else bool(share)
@@ -1233,19 +1283,19 @@ def launch_app(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Launch Gradio Web UI for Controllable Image Restoration (V4)")
+    parser = argparse.ArgumentParser(description="Launch Gradio Web UI for Controllable Image Restoration (V7)")
     parser.add_argument("--model", type=str, default=None, help="Path to checkpoint (auto-discovers model_best.pt)")
-    parser.add_argument(
-        "--visual-projector",
-        type=str,
-        default=None,
-        help="Optional trained DINOv2VisualProjector checkpoint (.pt)",
-    )
     parser.add_argument(
         "--feature-corrector",
         type=str,
         default=None,
         help="Optional trained UNetFeatureCorrector checkpoint (.pt)",
+    )
+    parser.add_argument(
+        "--hf-repo",
+        type=str,
+        default=None,
+        help="Optional Hugging Face Model Repo ID (e.g. 'user/repo') to auto-download model_best.pt & feature_corrector_best.pt",
     )
     parser.add_argument("--share", action="store_true", default=None, help="Create a public *.gradio.live share URL")
     parser.add_argument("--no-share", action="store_true", help="Disable public *.gradio.live share tunnel")
@@ -1261,8 +1311,8 @@ def main():
         port=args.port,
         mock=args.mock,
         block=True if args.block else None,
-        visual_projector_path=args.visual_projector,
         feature_corrector_path=args.feature_corrector,
+        hf_repo_id=args.hf_repo,
     )
 
 
