@@ -153,3 +153,13 @@ Add `--scenes-dir /path/to/custom_photos` (optionally organized into `landscapes
 3. Push this repository (optionally placing a few sample photos in `assets/examples/` for 1-click demo buttons) and set the Space environment variable:
    - `HF_REPO_ID=your-username/controllable-image-restoration-v7`
    - Optional overrides: `HF_MODEL_FILENAME=model_best.pt`, `HF_CORRECTOR_FILENAME=feature_corrector_best.pt`
+
+### 7. Profiling Speed, Peak VRAM, System RAM & Disk Storage (`profile_model.py`)
+Measures exact parameter counts (frozen vs trainable), checkpoint & HF cache disk footprint, steady-state & peak GPU VRAM / host RAM, multi-resolution latency (`256px` → `1080p` tiled), mode comparisons, and a Stage-1 internal sub-module latency breakdown (~45–60s on 1× T4):
+```bash
+python profile_model.py \
+  --model /kaggle/input/<your-ckpt>/model_best.pt \
+  --feature-corrector /kaggle/input/<your-fc>/feature_corrector_best.pt \
+  --output-dir ./outputs/profile
+```
+Outputs `PROFILE_REPORT.md`, `profile_summary.json`, and `profile_charts.png` (add `--profile-cpu` to also benchmark CPU fallback speed).

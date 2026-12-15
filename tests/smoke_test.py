@@ -1010,6 +1010,107 @@ def test_showcase_exporter_offline():
     print("[PASS] Multi-scene showcase exporter (all 10 modalities, WebP, previews, manifest & GALLERY.md) verified.")
 
 
+def test_profile_model_offline():
+    """Verify profile_model.py resolution parsing, RAM/storage measurement, report & chart export without torch."""
+    import json
+    import tempfile
+    from profile_model import (
+        derive_hardware_recommendations,
+        get_process_ram_mb,
+        get_system_hardware_info,
+        measure_file_and_cache_storage,
+        parse_resolutions,
+        plot_profile_charts,
+        write_profile_report,
+    )
+
+    assert parse_resolutions("256,512,1920x1080") == [(256, 256), (512, 512), (1920, 1080)]
+    ram = get_process_ram_mb()
+    assert ram["rss_mb"] > 0.0 and ram["peak_rss_mb"] >= ram["rss_mb"]
+    hw = get_system_hardware_info("cpu")
+    assert hw["cpu_cores"] >= 1
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        dummy_m = tmp_p / "model_best.pt"
+        dummy_c = tmp_p / "feature_corrector_best.pt"
+        dummy_m.write_bytes(b"0" * (2 * 1024 * 1024))
+        dummy_c.write_bytes(b"1" * (512 * 1024))
+
+        storage = measure_file_and_cache_storage(
+            model_path=str(dummy_m),
+            corrector_path=str(dummy_c),
+            backbone_repo_id="nonexistent/repo_a",
+            dinov2_repo_id="nonexistent/repo_b",
+        )
+        assert abs(storage["stage1_checkpoint_mb"] - 2.0) < 0.05
+        assert abs(storage["corrector_checkpoint_mb"] - 0.5) < 0.05
+        assert abs(storage["total_checkpoints_mb"] - 2.5) < 0.05
+
+        sample_summary = {
+            "hardware": hw,
+            "steady_state": {"vram_alloc_mb": 2100.0, "vram_reserved_mb": 2350.0, "ram_rss_mb": ram["rss_mb"], "ram_peak_rss_mb": ram["peak_rss_mb"]},
+            "parameters": {
+                "components": [
+                    {"name": "SD-Turbo UNet (frozen base)", "kind": "frozen_backbone", "params": 865_000_000, "mem_mb": 1650.0, "dtype": "float16"},
+                    {"name": "UNet Pixel + Specialist LoRA-MoE", "kind": "trainable_stage1", "params": 18_500_000, "mem_mb": 70.6, "dtype": "float32"},
+                ],
+                "total_params": 883_500_000,
+                "frozen_params": 865_000_000,
+                "trainable_stage1_params": 18_500_000,
+                "trainable_corrector_params": 0,
+                "trainable_total_params": 18_500_000,
+                "trainable_pct": 2.09,
+                "active_weight_mem_mb": 1720.6,
+                "deploy_fp16_adapters_mb": 35.3,
+            },
+            "storage": storage,
+            "resolution_sweep": [
+                {"resolution": "256x256", "width": 256, "height": 256, "megapixels": 0.066, "tiled": False, "mean_ms": 180.0, "p95_ms": 195.0, "fps": 5.56, "mp_per_sec": 0.36, "vram_peak_alloc_mb": 2500.0, "vram_peak_reserved_mb": 2800.0, "vram_activation_mb": 400.0, "ram_rss_mb": ram["rss_mb"], "ram_peak_rss_mb": ram["peak_rss_mb"]},
+                {"resolution": "512x512", "width": 512, "height": 512, "megapixels": 0.262, "tiled": False, "mean_ms": 420.0, "p95_ms": 450.0, "fps": 2.38, "mp_per_sec": 0.62, "vram_peak_alloc_mb": 3400.0, "vram_peak_reserved_mb": 3800.0, "vram_activation_mb": 1300.0, "ram_rss_mb": ram["rss_mb"], "ram_peak_rss_mb": ram["peak_rss_mb"]},
+            ],
+            "mode_comparison": [
+                {"mode": "Stage-1 Balanced (`d=0.65`, default)", "notes": "1-step SD-Turbo", "ref_size": 512, "mean_ms": 420.0, "p95_ms": 450.0, "fps": 2.38, "vram_peak_alloc_mb": 3400.0},
+            ],
+            "stage1_breakdown": {
+                "ref_size": 512,
+                "total_mean_ms": 420.0,
+                "stages": [
+                    {"stage": "DINOv2-Reg Semantic Encoder", "mean_ms": 55.0, "pct": 13.1},
+                    {"stage": "SD-Turbo UNet (1-Step + LoRA-MoE)", "mean_ms": 240.0, "pct": 57.1},
+                    {"stage": "SkipVAE Decode (+ Detail LoRA)", "mean_ms": 95.0, "pct": 22.6},
+                ],
+            },
+        }
+        sample_summary["recommendations"] = derive_hardware_recommendations(sample_summary)
+        rep = write_profile_report(tmp_p / "PROFILE_REPORT.md", sample_summary)
+        chart = plot_profile_charts(sample_summary, tmp_p / "profile_charts.png")
+        (tmp_p / "profile_summary.json").write_text(json.dumps(sample_summary, indent=2), encoding="utf-8")
+
+        assert rep.is_file() and "Resolution Scaling" in rep.read_text(encoding="utf-8")
+        assert chart is not None and chart.is_file()
+        assert (tmp_p / "profile_summary.json").is_file()
+    print("[PASS] Model profiler offline utilities, storage scan, PROFILE_REPORT.md & chart export verified.")
+
+
+def test_profile_model_torch_mock():
+    """Verify profile_model.py end-to-end with PyTorch mock_tiny backbones."""
+    import tempfile
+    from profile_model import build_arg_parser, run_profile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = Path(tmp) / "profile_out"
+        args = build_arg_parser().parse_args(
+            ["--output-dir", str(out_dir), "--device", "cpu", "--debug", "--mock"]
+        )
+        summary = run_profile(args)
+        assert (out_dir / "PROFILE_REPORT.md").is_file()
+        assert (out_dir / "profile_summary.json").is_file()
+        assert summary["parameters"]["total_params"] > 0
+        assert len(summary["stage1_breakdown"]["stages"]) >= 6
+    print("[PASS] Model profiler PyTorch --mock end-to-end verified.")
+
+
 if __name__ == "__main__":
     test_syntax_all_files()
     try:
@@ -1020,6 +1121,7 @@ if __name__ == "__main__":
         test_text_and_pair_discovery()
         test_comprehensive_eval_offline()
         test_showcase_exporter_offline()
+        test_profile_model_offline()
     except ImportError as exc:
         print(f"[SKIP] NumPy/OpenCV check skipped in current env ({exc}).")
 
@@ -1030,5 +1132,6 @@ if __name__ == "__main__":
         test_model_and_stages_mock()
         test_generative_refiner_mock()
         test_comprehensive_eval_torch_mock()
+        test_profile_model_torch_mock()
     except ImportError as exc:
         print(f"[SKIP] PyTorch runtime check skipped in current env ({exc}).")
