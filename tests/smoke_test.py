@@ -1111,6 +1111,72 @@ def test_profile_model_torch_mock():
     print("[PASS] Model profiler PyTorch --mock end-to-end verified.")
 
 
+def test_hf_space_deployment_offline():
+    """Verify ZeroGPU import hygiene, curated examples, and Space bundle staging offline."""
+    import tempfile
+    import cv2
+    from deploy_hf_space import SPACE_RUNTIME_FILES, stage_space_bundle
+
+    # 1. Verify inference.py never imports train or losses
+    inf_tree = ast.parse((PROJECT_ROOT / "inference.py").read_text(encoding="utf-8"), filename="inference.py")
+    inf_imports = set()
+    for node in ast.walk(inf_tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                inf_imports.add(a.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            inf_imports.add(node.module.split(".")[0])
+    assert "train" not in inf_imports and "losses" not in inf_imports, (
+        f"inference.py must not import train/losses, found: {inf_imports}"
+    )
+
+    # 2. Verify app.py imports `spaces` strictly before `torch`
+    app_tree = ast.parse((PROJECT_ROOT / "app.py").read_text(encoding="utf-8"), filename="app.py")
+    spaces_line = None
+    torch_line = None
+    for node in ast.walk(app_tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "spaces" and spaces_line is None:
+                    spaces_line = node.lineno
+                if a.name == "torch" and torch_line is None:
+                    torch_line = node.lineno
+    assert spaces_line is not None and torch_line is not None and spaces_line < torch_line, (
+        f"app.py must import spaces before torch (spaces={spaces_line}, torch={torch_line})"
+    )
+
+    # 3. Verify 8 curated PNG examples exist and load cleanly
+    ex_dir = PROJECT_ROOT / "assets" / "examples"
+    ex_pngs = sorted(ex_dir.glob("*.png"))
+    assert len(ex_pngs) == 8, f"Expected 8 curated PNG examples in {ex_dir}, found {len(ex_pngs)}"
+    for p in ex_pngs:
+        im = cv2.imread(str(p))
+        assert im is not None and im.size > 0, f"Unreadable example image: {p}"
+
+    # 4. Verify Space bundle staging (ZeroGPU + CPU fallback)
+    with tempfile.TemporaryDirectory() as tmp:
+        z_dir = Path(tmp) / "space_zerogpu"
+        res = stage_space_bundle(z_dir, hardware="zerogpu", hf_repo_id="user/demo-v7")
+        assert res["example_count"] == 8
+        for rel in SPACE_RUNTIME_FILES:
+            assert (z_dir / rel).is_file(), f"Missing runtime file in Space bundle: {rel}"
+        assert not (z_dir / "train.py").exists() and not (z_dir / "docs").exists()
+
+        req_txt = (z_dir / "requirements.txt").read_text(encoding="utf-8")
+        assert "opencv-python-headless" in req_txt
+        assert "torch" not in [line.split(">=")[0].split("==")[0].strip() for line in req_txt.splitlines()]
+
+        readme_txt = (z_dir / "README.md").read_text(encoding="utf-8")
+        assert readme_txt.startswith("---\n") and "sdk: gradio" in readme_txt and "hardware: zerogpu" in readme_txt
+
+        c_dir = Path(tmp) / "space_cpu"
+        stage_space_bundle(c_dir, hardware="cpu-basic", hf_repo_id="user/demo-v7")
+        cpu_req = (c_dir / "requirements.txt").read_text(encoding="utf-8")
+        assert "torch>=2.1.0" in cpu_req
+
+    print("[PASS] Hugging Face Spaces ZeroGPU import hygiene, 8 examples & bundle staging verified.")
+
+
 if __name__ == "__main__":
     test_syntax_all_files()
     try:
@@ -1122,6 +1188,7 @@ if __name__ == "__main__":
         test_comprehensive_eval_offline()
         test_showcase_exporter_offline()
         test_profile_model_offline()
+        test_hf_space_deployment_offline()
     except ImportError as exc:
         print(f"[SKIP] NumPy/OpenCV check skipped in current env ({exc}).")
 

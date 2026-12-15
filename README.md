@@ -141,20 +141,27 @@ python export_showcase.py \
 Add `--scenes-dir /path/to/custom_photos` (optionally organized into `landscapes/`, `cities/`, `people/`, `animals/`, `nature/`, `night/`, `text/`) and `--wild-dir /path/to/wild_photos` to include your own photography.
 
 ### 6. Hosting a Free Public Demo on Hugging Face Spaces (ZeroGPU)
-`app.py` natively supports **Hugging Face Spaces ZeroGPU** (`@spaces.GPU` with `import spaces` loaded before PyTorch, public-safe UI mode, and automatic checkpoint download from a Hugging Face Model Repo):
-1. Upload `model_best.pt` (and optionally `feature_corrector_best.pt`) to a Hugging Face Model Repo (e.g. `your-username/controllable-image-restoration-v7`).
-2. Create a new **Gradio** Space with **ZeroGPU** hardware (free personal accounts can host up to 2 ZeroGPU Spaces) and add this YAML header to the Space's `README.md`:
-   ```yaml
-   ---
-   title: Controllable Image Restoration (V7 SD-Turbo)
-   sdk: gradio
-   app_file: app.py
-   hardware: zero-a10g
-   ---
+`app.py` natively supports **Hugging Face Spaces ZeroGPU** (`import spaces` before PyTorch, CPU-only main-process startup with lazy on-GPU move inside `@spaces.GPU`, public-safe resolution guard, 8 curated 1-click sample photos in `assets/examples/`, and automatic checkpoint download from a Hugging Face Model Repo):
+
+1. **Export & Upload Lean FP16 Checkpoints (~136 MB vs ~868 MB full training state)** — run on Kaggle where your `.pt` checkpoints live:
+   ```bash
+   export HF_TOKEN="hf_..."   # write token from https://huggingface.co/settings/tokens
+   python export_hf_weights.py \
+     --model /kaggle/input/<your-ckpt>/model_best.pt \
+     --feature-corrector /kaggle/input/<your-fc>/feature_corrector_best.pt \
+     --output-dir ./hf_export \
+     --push-to-hub <your-username>/controllable-image-restoration-v7
    ```
-3. Push this repository (optionally placing a few sample photos in `assets/examples/` for 1-click demo buttons) and set the Space environment variable:
-   - `HF_REPO_ID=your-username/controllable-image-restoration-v7`
-   - Optional overrides: `HF_MODEL_FILENAME=model_best.pt`, `HF_CORRECTOR_FILENAME=feature_corrector_best.pt`
+2. **Stage & Deploy the Lean ZeroGPU Space** — run locally or from Kaggle (automatically uploads only runtime files, generates a ZeroGPU-safe `requirements.txt` & YAML `README.md`, and sets `HF_REPO_ID` on the Space):
+   ```bash
+   export HF_TOKEN="hf_..."
+   python deploy_hf_space.py \
+     --space-id <your-username>/controllable-image-restoration \
+     --hf-repo-id <your-username>/controllable-image-restoration-v7 \
+     --hardware zerogpu \
+     --push
+   ```
+   *(Pass `--hardware cpu-basic` for a free CPU fallback, or omit `--push` to inspect the staged folder in `./_hf_space_staging` first.)*
 
 ### 7. Profiling Speed, Peak VRAM, System RAM & Disk Storage (`profile_model.py`)
 Measures exact parameter counts (frozen vs trainable), checkpoint & HF cache disk footprint, steady-state & peak GPU VRAM / host RAM, multi-resolution latency (`256px` → `1080p` tiled), mode comparisons, and a Stage-1 internal sub-module latency breakdown (~45–60s on 1× T4):

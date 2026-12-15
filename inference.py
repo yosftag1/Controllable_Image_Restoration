@@ -22,7 +22,6 @@ from config import Config
 from data.selective_dataset import SelectiveDegradationPipeline
 from models.controllable_restorer import ControllableRestorer
 from models.generative_refiner import GenerativeDetailRefiner
-from train import cast_frozen_base_to_fp16
 from utils.image_benchmark import run_single_image_benchmark
 from utils.semantic_mask import (
     build_spatial_action_overlay,
@@ -31,6 +30,19 @@ from utils.semantic_mask import (
     parse_action_spec,
     render_mask_overlay_preview,
 )
+
+
+def _cast_frozen_base_to_fp16(raw_model: ControllableRestorer, force_unet_fp16: bool = False) -> None:
+    """Keep norm/custom Vision & VAE layers in FP32 so AMP autocast runs without Float/Half clashes."""
+    if not force_unet_fp16:
+        return
+    groups = raw_model.get_stage_parameter_groups()
+    trainable_ids = {id(p) for g in groups.values() for p in g}
+    for mod in raw_model.unet.modules():
+        if isinstance(mod, (torch.nn.Conv2d, torch.nn.Linear)):
+            for p in mod.parameters(recurse=False):
+                if id(p) not in trainable_ids and p.is_floating_point():
+                    p.data = p.data.half()
 
 
 class ControllableInferencer:
@@ -46,10 +58,15 @@ class ControllableInferencer:
         sys.last_traceback = None
         sys.last_value = None
         gc.collect()
-        if torch.cuda.is_available() and not os.environ.get("SPACES_ZERO_GPU"):
+        is_zerogpu = bool(os.environ.get("SPACES_ZERO_GPU"))
+        req_dev = str(device or "cuda").lower()
+        if req_dev == "cpu" or is_zerogpu:
+            self.device = torch.device("cpu")
+        elif torch.cuda.is_available():
             torch.cuda.empty_cache()
-
-        self.device = torch.device(device if torch.cuda.is_available() else "cpu")
+            self.device = torch.device(device)
+        else:
+            self.device = torch.device("cpu")
         self.config = config or Config()
 
         self.checkpoint_path: Optional[str] = None
@@ -79,12 +96,28 @@ class ControllableInferencer:
             gc.collect()
 
         if self.device.type == "cuda" and self.config.USE_AMP:
-            cast_frozen_base_to_fp16(self.model)
+            _cast_frozen_base_to_fp16(self.model)
 
         self.model.eval()
         self.refiner = GenerativeDetailRefiner(self.model)
         if feature_corrector_path and os.path.isfile(feature_corrector_path):
             self.load_feature_corrector(feature_corrector_path)
+
+    def ensure_device(self, target_device: str = "cuda") -> torch.device:
+        """Move model and optional feature corrector onto `target_device` (used inside ZeroGPU workers)."""
+        req = torch.device(
+            target_device
+            if (str(target_device).lower().startswith("cuda") and torch.cuda.is_available())
+            else "cpu"
+        )
+        if self.device != req:
+            self.device = req
+            self.model = self.model.to(self.device)
+            if hasattr(self, "refiner"):
+                self.refiner.restorer = self.model
+                if self.refiner.feature_corrector is not None:
+                    self.refiner.feature_corrector = self.refiner.feature_corrector.to(self.device)
+        return self.device
 
     def load_feature_corrector(self, ckpt_path: str) -> str:
         """Load a trained UNetFeatureCorrector checkpoint (up_1 + up_2 in-space corrector)."""
@@ -133,11 +166,11 @@ class ControllableInferencer:
             self._loaded_model_config = dict(new_cfg)
             del self.model
             gc.collect()
-            if torch.cuda.is_available() and not os.environ.get("SPACES_ZERO_GPU"):
+            if self.device.type == "cuda" and not os.environ.get("SPACES_ZERO_GPU") and torch.cuda.is_available():
                 torch.cuda.empty_cache()
             self.model = ControllableRestorer(self.config).to(self.device)
             if self.device.type == "cuda" and self.config.USE_AMP:
-                cast_frozen_base_to_fp16(self.model)
+                _cast_frozen_base_to_fp16(self.model)
 
         if adapter_state is not None:
             self._apply_adapter_state(adapter_state)

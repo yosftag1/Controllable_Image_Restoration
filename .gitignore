@@ -13,3 +13,5 @@ data/DIV2K/
 *.zip
 .DS_Store
 _temp/
+_hf_space_staging/
+hf_export/

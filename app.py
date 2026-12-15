@@ -166,6 +166,44 @@ SYNTH_RECIPES = {
 }
 
 
+# Curated 1-click demo examples in `assets/examples/`:
+# filename -> (display_label, [denoise, deartifact, deblur_motion, super_resolution, dehaze, exposure, warmth])
+CURATED_EXAMPLE_CONFIGS = {
+    "01_tiger_web_torture.png": (
+        "Tiger · Web Torture (All + Warm WB)",
+        [1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.45],
+    ),
+    "02_cathedral_hazy_lowres.png": (
+        "Cathedral · Hazy + Low-Res",
+        [0.0, 0.6, 0.0, 1.0, 1.0, 0.0, -0.55],
+    ),
+    "03_building_night_handheld.png": (
+        "Night Building · Dark + Noise + Shake",
+        [1.0, 0.3, 1.0, 0.0, 0.0, 0.65, 0.0],
+    ),
+    "04_hide_real_people_blur.png": (
+        "HIDE · Real Camera Motion Blur",
+        [0.2, 0.2, 1.0, 0.5, 0.0, 0.0, 0.0],
+    ),
+    "05_realblur_lowlight_storefront.png": (
+        "RealBlur · Low-Light Signage",
+        [0.3, 0.2, 1.0, 0.4, 0.0, 0.0, 0.0],
+    ),
+    "06_fox_lowres_sr.png": (
+        "Fox Fur · Blind Super-Resolution",
+        [0.0, 0.2, 0.0, 1.0, 0.0, 0.0, 0.0],
+    ),
+    "07_sky_jpeg_banding.png": (
+        "Sky · Heavy JPEG & Banding",
+        [0.0, 1.0, 0.0, 0.4, 0.0, 0.0, 0.0],
+    ),
+    "08_cathedral_1click_mask.png": (
+        "1-Click Mask Demo · Click Cathedral!",
+        [1.0, 0.8, 0.8, 1.0, 0.8, 0.0, 0.0],
+    ),
+}
+
+
 def _in_ipython_kernel() -> bool:
     try:
         from IPython import get_ipython
@@ -192,7 +230,7 @@ def _is_hf_space() -> bool:
 
 
 def _is_zerogpu() -> bool:
-    return bool(spaces is not None and (os.environ.get("SPACES_ZERO_GPU") or os.environ.get("SPACE_ID")))
+    return bool(spaces is not None and os.environ.get("SPACES_ZERO_GPU"))
 
 
 def _gpu_decorator(duration: int = 60):
@@ -352,12 +390,25 @@ def _format_ckpt_banner(inferencer: ControllableInferencer) -> str:
         dev_str = "Hugging Face ZeroGPU (On-Demand CUDA)"
     elif inferencer.device.type == "cuda" and torch.cuda.is_available():
         dev_str = f"{torch.cuda.get_device_name(inferencer.device)} ({inferencer.device})"
-    return (
+    corr_str = (
+        f"Loaded ({', '.join(inferencer.refiner.feature_corrector.target_keys)})"
+        if getattr(inferencer, "refiner", None) is not None and inferencer.refiner.feature_corrector is not None
+        else "Not loaded"
+    )
+    banner = (
         f"**Active Checkpoint:** `{ckpt_name}` &nbsp;|&nbsp; "
         f"**Stage:** `{stage}` &nbsp;|&nbsp; **{ep}** (Best Val PSNR: `{psnr}`) &nbsp;|&nbsp; "
+        f"**Feature Corrector:** `{corr_str}` &nbsp;|&nbsp; "
         f"**Device:** `{dev_str}` &nbsp;|&nbsp; "
         f"**Backbone:** `{inferencer.config.GENERATOR_BACKBONE}` + `{inferencer.config.SEMANTIC_ENCODER_TYPE}`"
     )
+    if _is_hf_space() and not inferencer.checkpoint_path:
+        banner += (
+            "\n\n> **Space Setup Notice:** No trained checkpoint is loaded yet (running untrained base weights). "
+            "Set `HF_REPO_ID=<your-username>/<model-repo>` in **Space Settings → Variables** to auto-load "
+            "`model_best.pt` and `feature_corrector_best.pt`."
+        )
+    return banner
 
 
 def build_gradio_app(
@@ -389,7 +440,9 @@ def build_gradio_app(
             "## Controllable Pretrained Image Restoration Studio (V7 SD-Turbo)\n"
             "Fix specific degradations with **5 orthogonal `[0, 1]` restoration & Super-Resolution sliders**, "
             "adjust mood & lighting with **2 directional `[-1, +1]` Exposure & Warmth sliders**, dial "
-            "**Crisp Detail (`detail_scale`)**, upscale **2× / 4×**, or **click any object** for localized restoration."
+            "**Crisp Detail (`detail_scale`)**, upscale **2× / 4×**, or **click any object** for localized restoration.\n\n"
+            "[Interactive Explainer & Benchmarks](https://yosftag1.github.io/Controllable_Image_Restoration/) &nbsp;·&nbsp; "
+            "[GitHub Repository](https://github.com/yosftag1/Controllable_Image_Restoration)"
         )
 
         status_md = gr.Markdown(_format_ckpt_banner(inferencer))
@@ -418,12 +471,7 @@ def build_gradio_app(
                             type="numpy",
                             label="Input Image (Upload photo — or click an object for 1-Click Localized Control!)",
                         )
-                        if example_imgs:
-                            gr.Examples(
-                                examples=[[p] for p in example_imgs],
-                                inputs=[input_image],
-                                label="Click a Sample Photo to Try",
-                            )
+                        examples_slot = gr.Column()
 
                         with gr.Row():
                             preset_dropdown = gr.Dropdown(
@@ -460,6 +508,35 @@ def build_gradio_app(
                                     info=info_txt,
                                 )
                                 slider_controls.append(s)
+
+                        examples_comp = None
+                        if example_imgs:
+                            ex_rows = []
+                            ex_labels = []
+                            for p in example_imgs:
+                                fname = Path(p).name
+                                lbl, vals = CURATED_EXAMPLE_CONFIGS.get(
+                                    fname,
+                                    (Path(p).stem.replace("_", " ").title(), [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]),
+                                )
+                                ex_rows.append([p, *vals])
+                                ex_labels.append(lbl)
+                            with examples_slot:
+                                try:
+                                    examples_comp = gr.Examples(
+                                        examples=ex_rows,
+                                        inputs=[input_image, *slider_controls],
+                                        example_labels=ex_labels,
+                                        cache_examples=False,
+                                        label="Click a Sample Photo (Auto-Fills Recommended Sliders)",
+                                    )
+                                except TypeError:
+                                    examples_comp = gr.Examples(
+                                        examples=ex_rows,
+                                        inputs=[input_image, *slider_controls],
+                                        cache_examples=False,
+                                        label="Click a Sample Photo (Auto-Fills Recommended Sliders)",
+                                    )
 
                         default_det = (
                             0.0
@@ -841,6 +918,14 @@ def build_gradio_app(
             inputs=[input_image],
             outputs=[click_xy_state, extracted_mask_state, clean_ref_state, mask_preview_img],
         )
+        if examples_comp is not None and hasattr(examples_comp, "dataset"):
+            def _on_example_selected():
+                return None, None, None, None, gr.update(value="Global (Whole Image)")
+
+            examples_comp.dataset.click(
+                _on_example_selected,
+                outputs=[click_xy_state, extracted_mask_state, clean_ref_state, mask_preview_img, mask_mode],
+            )
 
         def _extract_click_mask_helper(
             img_np: Optional[np.ndarray],
@@ -879,6 +964,9 @@ def build_gradio_app(
         ):
             if img_np is None or evt is None or evt.index is None:
                 return None, None, None, gr.update()
+            if _is_zerogpu():
+                with _INFER_LOCK:
+                    inferencer.ensure_device("cuda")
             xy = (float(evt.index[0]), float(evt.index[1]))
             mask_2d, preview = _extract_click_mask_helper(img_np, xy, feather_px, thresh_val)
             next_mode = (
@@ -938,6 +1026,23 @@ def build_gradio_app(
             if rgb is None:
                 raise gr.Error("Please upload an input image first!")
 
+            if _is_zerogpu():
+                with _INFER_LOCK:
+                    inferencer.ensure_device("cuda")
+
+            up_factor = max(1, int(up_val or 1))
+            space_cap_note = ""
+            if _is_hf_space():
+                max_out_side = int(os.environ.get("HF_SPACE_MAX_OUTPUT_SIDE", "2048") or 2048)
+                cur_max = max(rgb.shape[:2])
+                if max_out_side > 0 and cur_max * up_factor > max_out_side:
+                    max_in_side = max(256, max_out_side // up_factor)
+                    scale = float(max_in_side) / float(cur_max)
+                    nw = max(64, int(round(rgb.shape[1] * scale)))
+                    nh = max(64, int(round(rgb.shape[0] * scale)))
+                    rgb = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA)
+                    space_cap_note = f" *(resized input to {nw}×{nh} for Space {max_out_side}px cap)*"
+
             fg_spec = _format_sliders_to_action_spec(list(slider_vals))
             bg_clean = (bg_spec or "none").strip()
             signed_types = getattr(inferencer.config, "SIGNED_ACTION_TYPES", ["exposure", "warmth"])
@@ -973,7 +1078,6 @@ def build_gradio_app(
                 active_mask = np.clip(m_f, 0.0, 1.0)
                 mask_preview = render_mask_overlay_preview(rgb, active_mask)
 
-            up_factor = max(1, int(up_val or 1))
             gen_str = float(gen_strength_val) if (bool(gen_refine_on) or bool(bypass_trained_on)) else 0.0
             eff_lock = float(gen_lock_val) if bool(use_lock_on) else 0.0
             eff_pnp = float(gen_pnp_val) if bool(use_pnp_on) else 0.0
@@ -1018,7 +1122,7 @@ def build_gradio_app(
 
             h, w = restored_u8.shape[:2]
             if gen_str > 1e-4:
-                ref_tags = [f"{int(gen_steps_val or 2)}st"]
+                ref_tags = [f"{int(gen_steps_val or 1)}st"]
                 if inferencer.refiner.feature_corrector is not None and eff_corr > 1e-4:
                     ref_tags.append(f"corr={eff_corr:.2f}")
                 if eff_lock > 1e-4:
@@ -1034,7 +1138,7 @@ def build_gradio_app(
                 refine_summary = "`OFF`"
             summary_parts = [
                 f"**Mode:** `RAW SD-TURBO ABLATION`" if bypass_trained_on else f"**Mode:** `Trained Restorer`",
-                f"**Resolution:** `{w}×{h}`" + (f" (`{up_factor}x` SR)" if up_factor > 1 else ""),
+                f"**Resolution:** `{w}×{h}`" + (f" (`{up_factor}x` SR)" if up_factor > 1 else "") + space_cap_note,
                 f"**Latency:** `{elapsed_ms:.0f} ms`",
                 f"**Stage-1 Detail:** `{float(d_scale):.2f}`",
                 f"**Refine:** {refine_summary}",
@@ -1181,6 +1285,8 @@ def build_gradio_app(
             out_dir.mkdir(parents=True, exist_ok=True)
             t0 = time.perf_counter()
             with _INFER_LOCK:
+                if _is_zerogpu():
+                    inferencer.ensure_device("cuda")
                 res = inferencer.benchmark(
                     image_rgb_u8=rgb,
                     output_dir=str(out_dir),
@@ -1250,6 +1356,7 @@ def launch_app(
     inferencer = ControllableInferencer(
         checkpoint_path=resolved_ckpt,
         config=cfg,
+        device=("cpu" if _is_zerogpu() else "cuda"),
         feature_corrector_path=resolved_corr,
     )
     demo = build_gradio_app(inferencer, discovered)
