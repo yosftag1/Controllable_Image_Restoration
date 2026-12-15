@@ -355,11 +355,11 @@ def _save_showcase_image(
 ) -> str:
     """Save clean un-annotated WebP (and optional PNG) and return path relative to `out_root`."""
     base_path_no_ext.parent.mkdir(parents=True, exist_ok=True)
-    webp_path = base_path_no_ext.with_suffix(".webp")
+    webp_path = Path(f"{base_path_no_ext}.webp")
     pil_im = Image.fromarray(rgb_u8)
     pil_im.save(str(webp_path), format="WEBP", quality=int(webp_quality), method=4)
     if save_png:
-        png_path = base_path_no_ext.with_suffix(".png")
+        png_path = Path(f"{base_path_no_ext}.png")
         pil_im.save(str(png_path), format="PNG")
     return str(webp_path.relative_to(out_root))
 
@@ -612,6 +612,11 @@ class ShowcaseRunner:
         tile_size: int = 512,
         tile_overlap: int = 96,
         seed: int = 42,
+        s2_strength: float = 0.25,
+        s2_steps: int = 1,
+        s2_lock: float = 0.75,
+        s2_guidance: float = 0.25,
+        s2_corrector_strength: float = 0.85,
     ):
         self.inferencer = inferencer
         self.config = config or (inferencer.config if inferencer is not None else Config())
@@ -624,6 +629,14 @@ class ShowcaseRunner:
         self.tile_size = int(tile_size)
         self.tile_overlap = int(tile_overlap)
         self.seed = int(seed)
+        self.s2_kwargs: Dict[str, Any] = {
+            "gen_refine_strength": float(s2_strength),
+            "gen_steps": int(s2_steps),
+            "structure_lock": float(s2_lock),
+            "pnp_lock": 0.0,
+            "guidance_scale": float(s2_guidance),
+            "corrector_strength": float(s2_corrector_strength),
+        }
 
     def restore(
         self,
@@ -634,11 +647,11 @@ class ShowcaseRunner:
         detail_scale: float = 0.65,
         upscale: int = 1,
         gen_refine_strength: float = 0.0,
-        gen_steps: int = 2,
-        structure_lock: float = 0.55,
+        gen_steps: int = 1,
+        structure_lock: float = 0.75,
         pnp_lock: float = 0.0,
-        guidance_scale: float = 0.35,
-        corrector_strength: float = 1.0,
+        guidance_scale: float = 0.25,
+        corrector_strength: float = 0.85,
         bypass_trained: bool = False,
     ) -> Tuple[np.ndarray, float]:
         t0 = time.perf_counter()
@@ -828,12 +841,7 @@ def export_single_modality(
                     deg_u8,
                     action=reg["action"],
                     detail_scale=0.65,
-                    gen_refine_strength=0.50,
-                    gen_steps=2,
-                    structure_lock=0.55,
-                    pnp_lock=0.0,
-                    guidance_scale=0.35,
-                    corrector_strength=1.0,
+                    **runner.s2_kwargs,
                 )
                 img_paths["stage2_corr"] = _save_showcase_image(s2_c, case_dir / "stage2_corr", out_root, save_png=save_png)
                 var_metrics["stage2_corr"] = _eval_variant_metrics(metrics, s2_c, clean_u8, deg_u8, rt3)
@@ -912,11 +920,7 @@ def export_upscale_modality(
                 action=act,
                 detail_scale=0.65,
                 upscale=2,
-                gen_refine_strength=0.45,
-                gen_steps=2,
-                structure_lock=0.55,
-                pnp_lock=0.0,
-                corrector_strength=1.0,
+                **runner.s2_kwargs,
             )
             img_paths["stage2_2x"] = _save_showcase_image(s2_2x, case_dir / "stage2_2x", out_root, save_png=save_png)
             var_metrics["stage2_2x"] = _eval_variant_metrics(metrics, s2_2x, hr_gt, bicubic, rt2)
@@ -1000,11 +1004,7 @@ def export_compound_modality(
                 deg_u8,
                 action=preset["action"],
                 detail_scale=0.65,
-                gen_refine_strength=0.50,
-                gen_steps=2,
-                structure_lock=0.55,
-                pnp_lock=0.0,
-                corrector_strength=1.0,
+                **runner.s2_kwargs,
             )
             img_paths["stage2_corr"] = _save_showcase_image(s2_c, case_dir / "stage2_corr", out_root, save_png=save_png)
             var_metrics["stage2_corr"] = _eval_variant_metrics(metrics, s2_c, clean_u8, deg_u8, rt3)
@@ -1387,16 +1387,17 @@ def export_ablation_modality(
         }
         panels = [("Input", deg_u8, *_fmt_panel_footer(var_metrics["input"]))]
 
+        s2_van_kw = {**runner.s2_kwargs, "corrector_strength": 0.0}
         variants: List[Tuple[str, str, Dict[str, Any]]] = [
             ("raw_sdturbo_bypass", "Raw SD-Turbo", dict(detail_scale=0.0, gen_refine_strength=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.0, corrector_strength=0.0, bypass_trained=True)),
             ("stage1_d000", "Stage-1 (d=0.0)", dict(detail_scale=0.0)),
             ("stage1_d065", "Stage-1 (d=0.65)", dict(detail_scale=0.65)),
             ("stage1_d100", "Stage-1 (d=1.0)", dict(detail_scale=1.0)),
-            ("stage2_vanilla", "S2 Vanilla", dict(detail_scale=0.65, gen_refine_strength=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.0, corrector_strength=0.0)),
+            ("stage2_vanilla", "S2 Vanilla", dict(detail_scale=0.65, **s2_van_kw)),
         ]
         if runner.has_feature_corrector:
             variants.append(
-                ("stage2_corr", "S2 +Corrector", dict(detail_scale=0.65, gen_refine_strength=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.0, corrector_strength=1.0))
+                ("stage2_corr", "S2 +Corrector", dict(detail_scale=0.65, **runner.s2_kwargs))
             )
 
         for v_key, v_lbl, v_kw in variants:
@@ -1506,11 +1507,7 @@ def export_paired_modality(
                     deg_u8,
                     action=pair_act,
                     detail_scale=0.65,
-                    gen_refine_strength=0.45,
-                    gen_steps=2,
-                    structure_lock=0.55,
-                    pnp_lock=0.0,
-                    corrector_strength=1.0,
+                    **runner.s2_kwargs,
                 )
                 img_paths["stage2_corr"] = _save_showcase_image(s2_c, case_dir / "stage2_corr", out_root, save_png=save_png)
                 var_metrics["stage2_corr"] = _eval_variant_metrics(metrics, s2_c, gt_u8, deg_u8, rt3)
@@ -1587,11 +1584,7 @@ def export_wild_modality(
                 rgb_u8,
                 action="all",
                 detail_scale=0.65,
-                gen_refine_strength=0.45,
-                gen_steps=2,
-                structure_lock=0.55,
-                pnp_lock=0.0,
-                corrector_strength=1.0,
+                **runner.s2_kwargs,
             )
             img_paths["stage2_corr"] = _save_showcase_image(s2_c, case_dir / "stage2_corr", out_root, save_png=save_png)
             var_metrics["stage2_corr"] = _eval_variant_metrics(metrics, s2_c, None, rgb_u8, rt3, compute_nr=True)
@@ -1726,6 +1719,11 @@ def run_showcase(
             tile_size=args.tile_size,
             tile_overlap=args.tile_overlap,
             seed=args.seed,
+            s2_strength=args.s2_strength,
+            s2_steps=args.s2_steps,
+            s2_lock=args.s2_lock,
+            s2_guidance=args.s2_guidance,
+            s2_corrector_strength=args.s2_corrector_strength,
         )
     else:
         runner = ShowcaseRunner(
@@ -1736,6 +1734,11 @@ def run_showcase(
             tile_size=args.tile_size,
             tile_overlap=args.tile_overlap,
             seed=args.seed,
+            s2_strength=args.s2_strength,
+            s2_steps=args.s2_steps,
+            s2_lock=args.s2_lock,
+            s2_guidance=args.s2_guidance,
+            s2_corrector_strength=args.s2_corrector_strength,
         )
 
     eval_size = 128 if args.debug else int(args.eval_size)
@@ -1869,6 +1872,7 @@ def run_showcase(
             "feature_corrector_path": args.feature_corrector,
             "backbone": cfg.GENERATOR_BACKBONE,
             "eval_size": eval_size,
+            "stage2_settings": runner.s2_kwargs,
             "active_modalities": active_modalities,
             "categories_summary": cat_counts,
             "modalities_summary": mod_counts,
@@ -1934,6 +1938,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-size", type=int, default=640, help="Aspect-preserving max image side in px (default: 640)")
     parser.add_argument("--tile-size", type=int, default=512, help="Inference tile size (default: 512)")
     parser.add_argument("--tile-overlap", type=int, default=96, help="Inference tile overlap (default: 96)")
+    parser.add_argument("--s2-strength", type=float, default=0.25, help="Stage-2 refine strength (default: 0.25, grounded)")
+    parser.add_argument("--s2-steps", type=int, default=1, help="Stage-2 denoising steps (default: 1)")
+    parser.add_argument("--s2-lock", type=float, default=0.75, help="Stage-2 low-freq structure lock (default: 0.75)")
+    parser.add_argument("--s2-guidance", type=float, default=0.25, help="Stage-2 fidelity score guidance (default: 0.25)")
+    parser.add_argument("--s2-corrector-strength", type=float, default=0.85, help="Stage-2 FeatureCorrector strength (default: 0.85)")
     parser.add_argument("--click-points", type=str, default=None, help="Optional 'stem=x,y;...' overrides for 1-click masks")
 
     parser.add_argument("--save-png", action="store_true", help="Also save lossless PNG alongside WebP")

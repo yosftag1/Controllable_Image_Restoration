@@ -1,5 +1,7 @@
 # Controllable Pretrained Image Restoration (V7 — SD-Turbo Crisp 7-Control)
 
+> **Interactive Paper-Style Explainer (GitHub Pages):** [yosftag1.github.io/Controllable_Image_Restoration](https://yosftag1.github.io/Controllable_Image_Restoration/) (source in [`docs/index.html`](docs/index.html)) — before/after drag sliders, continuous intensity scrubbers, 1-click DINOv2 mask demos, benchmarks, and Tesla T4 profiling.
+
 An **orthogonal, spatially controllable image restoration & super-resolution framework** built on **Frozen DINOv2-with-Registers** (`facebook/dinov2-with-registers-base`) and **1-Step ADD-Distilled SD-Turbo** (`stabilityai/sd-turbo`, `t = 499`), with **Routed Specialist LoRA-MoE** and **Stage-2 Detail-Gated VAE Decoder LoRA**.
 
 All control resides in a **7-Channel Spatial Control Overlay** $\mathbf{A}(y, x)$, a **Crisp Detail** dial (`detail_scale` $\in [0, 1]$), an optional **2× / 4× Super-Resolution Upscale** (`--upscale 2|4`), and optional full-frame lens distortion correction (`--lens-k1`):

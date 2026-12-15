@@ -186,14 +186,14 @@ class ControllableInferencer:
         upscale: int = 1,
         gen_refine_strength: float = 0.0,
         gen_prompt: str = "",
-        gen_structure_lock: float = 0.55,
-        gen_refine_steps: int = 2,
+        gen_structure_lock: float = 0.75,
+        gen_refine_steps: int = 1,
         gen_seed: int = 42,
         bypass_trained: bool = False,
-        gen_guidance_scale: float = 0.35,
+        gen_guidance_scale: float = 0.25,
         gen_adaptive_strength: bool = True,
         gen_pnp_lock: float = 0.0,
-        gen_corrector_strength: float = 1.0,
+        gen_corrector_strength: float = 0.85,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
         if abs(float(lens_distortion_k1)) > 1e-4:
@@ -463,14 +463,14 @@ def main():
     parser.add_argument(
         "--structure-lock",
         type=float,
-        default=0.55,
-        help="Low-frequency color & layout lock for --gen-refine in [0.0, 1.0] (default: 0.55)",
+        default=0.75,
+        help="Low-frequency color & layout lock for --gen-refine in [0.0, 1.0] (default: 0.75)",
     )
     parser.add_argument(
         "--gen-steps",
         type=int,
-        default=2,
-        help="Number of SD-Turbo refine denoising steps (1-4, default: 2)",
+        default=1,
+        help="Number of SD-Turbo refine denoising steps (1-4, default: 1)",
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed for --gen-refine noise")
     parser.add_argument(
@@ -481,8 +481,8 @@ def main():
     parser.add_argument(
         "--gen-guidance",
         type=float,
-        default=0.35,
-        help="Fidelity score steering weight w in [0.0, 1.0] for --gen-refine (default: 0.35)",
+        default=0.25,
+        help="Fidelity score steering weight w in [0.0, 1.0] for --gen-refine (default: 0.25)",
     )
     parser.add_argument(
         "--no-adaptive-refine",
@@ -504,8 +504,8 @@ def main():
     parser.add_argument(
         "--corrector-strength",
         type=float,
-        default=1.0,
-        help="Scale multiplier for UNetFeatureCorrector residual injection (default: 1.0)",
+        default=0.85,
+        help="Scale multiplier for UNetFeatureCorrector residual injection (default: 0.85)",
     )
     parser.add_argument("--fidelity-scale", type=float, default=None, help="Internal base adapter scale (default: 1.0)")
     parser.add_argument("--steps", type=int, default=1, help="Number of passes (default: 1)")

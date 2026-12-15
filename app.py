@@ -495,15 +495,15 @@ def build_gradio_app(
                                 gen_strength_slider = gr.Slider(
                                     minimum=0.0,
                                     maximum=1.0,
-                                    value=0.45,
+                                    value=0.25,
                                     step=0.05,
                                     label="Refine Strength",
-                                    info="0.15-0.30 = subtle grounded texture | 0.40-0.65 = rich detail | 0.75-1.0 = strong redraw",
+                                    info="0.15-0.30 = subtle grounded texture (recommended) | 0.35-0.55 = strong detail | 0.65+ = heavy redraw",
                                     scale=3,
                                 )
                                 gen_steps_radio = gr.Radio(
                                     choices=[1, 2, 4],
-                                    value=int(getattr(inferencer.config, "DEFAULT_GEN_REFINE_STEPS", 2)),
+                                    value=int(getattr(inferencer.config, "DEFAULT_GEN_REFINE_STEPS", 1)),
                                     label="Steps",
                                     scale=1,
                                 )
@@ -529,7 +529,7 @@ def build_gradio_app(
                                 corr_strength_slider = gr.Slider(
                                     minimum=0.0,
                                     maximum=1.5,
-                                    value=float(getattr(inferencer.config, "DEFAULT_CORRECTOR_STRENGTH", 1.0)),
+                                    value=float(getattr(inferencer.config, "DEFAULT_CORRECTOR_STRENGTH", 0.85)),
                                     step=0.05,
                                     label="Corrector Strength",
                                     info="0.5-1.0 recommended when loaded",
@@ -568,7 +568,7 @@ def build_gradio_app(
                                     gen_lock_slider = gr.Slider(
                                         minimum=0.0,
                                         maximum=1.0,
-                                        value=float(getattr(inferencer.config, "DEFAULT_GEN_STRUCTURE_LOCK", 0.55)),
+                                        value=float(getattr(inferencer.config, "DEFAULT_GEN_STRUCTURE_LOCK", 0.75)),
                                         step=0.05,
                                         label="Lock Strength",
                                         scale=3,
@@ -598,7 +598,7 @@ def build_gradio_app(
                                     gen_guidance_slider = gr.Slider(
                                         minimum=0.0,
                                         maximum=1.0,
-                                        value=float(getattr(inferencer.config, "DEFAULT_GEN_GUIDANCE_SCALE", 0.35)),
+                                        value=float(getattr(inferencer.config, "DEFAULT_GEN_GUIDANCE_SCALE", 0.25)),
                                         step=0.05,
                                         label="Guidance (w)",
                                         info="Keep <= 0.6 on SD-Turbo",
@@ -995,7 +995,7 @@ def build_gradio_app(
                     gen_refine_strength=gen_str,
                     gen_prompt=str(gen_prompt_txt or ""),
                     gen_structure_lock=eff_lock,
-                    gen_refine_steps=int(gen_steps_val or 2),
+                    gen_refine_steps=int(gen_steps_val or 1),
                     gen_seed=int(gen_seed_val or 42),
                     bypass_trained=bool(bypass_trained_on),
                     gen_guidance_scale=eff_guidance,

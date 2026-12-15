@@ -470,17 +470,17 @@ class GenerativeDetailRefiner:
         restored_01: torch.Tensor,
         strength: float = 0.0,
         prompt: str = "",
-        structure_lock: float = 0.55,
-        steps: int = 2,
+        structure_lock: float = 0.75,
+        steps: int = 1,
         seed: int = 42,
         tile_size: int = 512,
         tile_overlap: int = 96,
         mask_2d: Optional[torch.Tensor] = None,
-        guidance_scale: float = 0.35,
+        guidance_scale: float = 0.25,
         src_01: Optional[torch.Tensor] = None,
         adaptive_strength: bool = True,
         pnp_lock: float = 0.0,
-        corrector_strength: float = 1.0,
+        corrector_strength: float = 0.85,
     ) -> torch.Tensor:
         """Apply tiled SD-Turbo generative refinement with score steering, in-loop anchoring & adaptive masking."""
         s = min(1.0, max(0.0, float(strength)))
