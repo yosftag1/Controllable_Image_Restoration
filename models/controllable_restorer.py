@@ -1100,6 +1100,8 @@ class ControllableRestorer(nn.Module):
         fidelity_scale: float,
         detail_scale: float,
         return_trajectory: bool = False,
+        step_mode: str = "legacy",
+        skip_preserve: float = 0.0,
     ):
         _, _, h, w = src_01.shape
         action_map = self.action_overlay.ensure_spatial_map(action_input, h, w)
@@ -1115,12 +1117,111 @@ class ControllableRestorer(nn.Module):
         pad_h = (8 - h % 8) % 8
         pad_w = (8 - w % 8) % 8
         steps = max(1, int(steps))
+        mode = str(step_mode or "legacy").strip().lower()
+        skip_keep = float(skip_preserve or 0.0)
         trajectory: List[torch.Tensor] = [src_01.clone()] if return_trajectory else []
+
+        # Branch A: Single-VAE Latent Multi-Step (`latent_fractional` or `latent_damped`)
+        if steps > 1 and mode in ("latent_fractional", "latent_damped"):
+            if pad_h > 0 or pad_w > 0:
+                cur_padded = F.pad(src_01, (0, pad_w, 0, pad_h), mode="reflect")
+                act_padded = F.pad(action_map, (0, pad_w, 0, pad_h), mode="replicate")
+            else:
+                cur_padded = src_01
+                act_padded = action_map
+
+            sem_out = self.semantic_encoder(cur_padded)
+            step_act = (act_padded / float(steps)) if mode == "latent_fractional" else act_padded
+            cross_tokens = self.action_overlay(step_act, sem_out["tokens"], sem_out["global"])
+            del sem_out
+
+            z_cur, enc_skips = self.skip_vae.encode_with_skips(cur_padded)
+            eta = 1.0 / float(steps)
+
+            for s_idx in range(steps):
+                step_detail = eff_detail if s_idx == steps - 1 else 0.0
+                with generator_lora_context(
+                    lambda_pix=fidelity_scale,
+                    lambda_sem=step_detail,
+                    device=cur_padded.device,
+                    spatial_action_map=step_act,
+                ):
+                    z_pred = z_cur
+                    for k_step, t_val in enumerate(t_list):
+                        d_s = step_detail if k_step == len(t_list) - 1 else 0.0
+                        z_pred = self._predict_clean_latent(
+                            z_t=z_pred,
+                            cross_tokens=cross_tokens,
+                            action_map=step_act,
+                            fidelity_scale=fidelity_scale,
+                            detail_scale=d_s,
+                            timestep_val=t_val,
+                        )
+                if mode == "latent_damped":
+                    z_cur = z_cur + eta * (z_pred - z_cur)
+                else:
+                    z_cur = z_pred
+
+                if return_trajectory and s_idx < steps - 1:
+                    with generator_lora_context(
+                        lambda_pix=fidelity_scale,
+                        lambda_sem=step_detail,
+                        device=cur_padded.device,
+                        spatial_action_map=act_padded,
+                    ):
+                        mid_vae = self.skip_vae.decode_with_skips(
+                            z_cur,
+                            enc_skips,
+                            act_padded,
+                            detail_scale=step_detail,
+                            release_skips=False,
+                            skip_preserve=skip_keep,
+                        )[:, :, :h, :w]
+                    mid_toned = self.pixel_refiner(
+                        src_01=src_01,
+                        vae_rgb_01=mid_vae,
+                        action_map=action_map,
+                        fidelity_scale=fidelity_scale,
+                    )
+                    trajectory.append(self._apply_zero_action_lock(src_01, mid_toned, action_map))
+
+            with generator_lora_context(
+                lambda_pix=fidelity_scale,
+                lambda_sem=eff_detail,
+                device=cur_padded.device,
+                spatial_action_map=act_padded,
+            ):
+                vae_rgb = self.skip_vae.decode_with_skips(
+                    z_cur,
+                    enc_skips,
+                    act_padded,
+                    detail_scale=eff_detail,
+                    release_skips=True,
+                    skip_preserve=skip_keep,
+                )[:, :, :h, :w]
+
+            del z_cur, enc_skips, cross_tokens
+            toned_rgb = self.pixel_refiner(
+                src_01=src_01,
+                vae_rgb_01=vae_rgb,
+                action_map=action_map,
+                fidelity_scale=fidelity_scale,
+            )
+            cur_rgb = self._apply_zero_action_lock(src_01, toned_rgb, action_map)
+            if return_trajectory:
+                trajectory.append(cur_rgb)
+                return cur_rgb, trajectory
+            return cur_rgb
+
+        # Branch B (`rgb_fractional`) & Branch C (`legacy` / 1-step)
         cur_rgb = src_01
 
         for i in range(steps):
-            rem_scale = 1.0 if i == 0 else max(0.25, 1.0 - float(i) / float(steps))
-            act_step = action_map * rem_scale if rem_scale < 1.0 else action_map
+            if mode == "rgb_fractional" and steps > 1:
+                act_step = action_map / float(steps)
+            else:
+                rem_scale = 1.0 if i == 0 else max(0.25, 1.0 - float(i) / float(steps))
+                act_step = action_map * rem_scale if rem_scale < 1.0 else action_map
 
             if pad_h > 0 or pad_w > 0:
                 cur_padded = F.pad(cur_rgb, (0, pad_w, 0, pad_h), mode="reflect")
@@ -1133,15 +1234,16 @@ class ControllableRestorer(nn.Module):
             cross_tokens = self.action_overlay(act_padded, sem_out["tokens"], sem_out["global"])
             del sem_out
 
+            step_detail = eff_detail if (mode != "rgb_fractional" or i == steps - 1) else 0.0
             with generator_lora_context(
                 lambda_pix=fidelity_scale,
-                lambda_sem=eff_detail,
+                lambda_sem=step_detail,
                 device=cur_padded.device,
                 spatial_action_map=act_padded,
             ):
                 z_cur, enc_skips = self.skip_vae.encode_with_skips(cur_padded)
                 for k_step, t_val in enumerate(t_list):
-                    d_s = eff_detail if k_step == len(t_list) - 1 else 0.0
+                    d_s = step_detail if k_step == len(t_list) - 1 else 0.0
                     z_cur = self._predict_clean_latent(
                         z_t=z_cur,
                         cross_tokens=cross_tokens,
@@ -1151,7 +1253,12 @@ class ControllableRestorer(nn.Module):
                         timestep_val=t_val,
                     )
                 vae_rgb = self.skip_vae.decode_with_skips(
-                    z_cur, enc_skips, act_padded, detail_scale=eff_detail, release_skips=True
+                    z_cur,
+                    enc_skips,
+                    act_padded,
+                    detail_scale=step_detail,
+                    release_skips=True,
+                    skip_preserve=skip_keep,
                 )[:, :, :h, :w]
 
             del z_cur, enc_skips, cross_tokens
@@ -1163,7 +1270,7 @@ class ControllableRestorer(nn.Module):
             )
             step_rgb = self._apply_zero_action_lock(src_01, toned_rgb, action_map)
 
-            if steps == 1:
+            if steps == 1 or mode == "rgb_fractional":
                 cur_rgb = step_rgb
             else:
                 blend = 1.0 if i == steps - 1 else min(1.0, (1.0 / float(steps - i)) + 0.35)
@@ -1189,6 +1296,8 @@ class ControllableRestorer(nn.Module):
         return_trajectory: bool = False,
         tile_size: Optional[int] = None,
         tile_overlap: Optional[int] = None,
+        step_mode: str = "legacy",
+        skip_preserve: float = 0.0,
     ):
         steps = int(steps or getattr(self.config, "DEFAULT_INFERENCE_STEPS", 1))
         fidelity_scale = (
@@ -1220,6 +1329,8 @@ class ControllableRestorer(nn.Module):
                 fidelity_scale=fidelity_scale,
                 detail_scale=detail_scale,
                 return_trajectory=return_trajectory,
+                step_mode=step_mode,
+                skip_preserve=skip_preserve,
             )
 
         tile_h = min(h, tile_size)
@@ -1258,6 +1369,8 @@ class ControllableRestorer(nn.Module):
                         fidelity_scale=fidelity_scale,
                         detail_scale=detail_scale,
                         return_trajectory=True,
+                        step_mode=step_mode,
+                        skip_preserve=skip_preserve,
                     )
                     acc_rgb[:, :, y0:y1, x0:x1].add_(tile_out.float() * win)
                     for s_idx, frame_t in enumerate(tile_traj):
@@ -1270,6 +1383,8 @@ class ControllableRestorer(nn.Module):
                         fidelity_scale=fidelity_scale,
                         detail_scale=detail_scale,
                         return_trajectory=False,
+                        step_mode=step_mode,
+                        skip_preserve=skip_preserve,
                     )
                     acc_rgb[:, :, y0:y1, x0:x1].add_(tile_out.float() * win)
 

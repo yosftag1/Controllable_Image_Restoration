@@ -331,6 +331,7 @@ class SkipConnectedVAE(nn.Module):
         skip_scale: float = 1.0,
         detail_scale: float = 0.0,
         release_skips: bool = False,
+        skip_preserve: float = 0.0,
     ) -> torch.Tensor:
         """Decode latents to [0, 1] RGB, suppressing blurry/veiled skips on destructive tasks."""
         dec = self.vae.decoder
@@ -358,6 +359,7 @@ class SkipConnectedVAE(nn.Module):
         h = grad_checkpoint(dec.mid_block, h, use_reentrant=False) if use_ckpt else dec.mid_block(h)
 
         detail_env = min(1.0, max(0.0, float(detail_scale)))
+        preserve_env = min(1.0, max(0.0, float(skip_preserve)))
         # Keep `denoise`/`deartifact`/tone encoder skips intact while shutting down blurry/low-res/hazy
         # input skips across ALL 3 scales in BOTH Stage 1 (90/95/98% off) and Stage 2 (95/98/98% off).
         destr_base_fade = (0.90, 0.95, 0.98)
@@ -370,7 +372,7 @@ class SkipConnectedVAE(nn.Module):
                 if release_skips and not use_ckpt:
                     enc_skips[s_idx] = None
                 if enc_skip is not None:
-                    level_fade = destr_base_fade[idx] + destr_detail_fade[idx] * detail_env
+                    level_fade = (destr_base_fade[idx] + destr_detail_fade[idx] * detail_env) * (1.0 - preserve_env)
                     if level_fade > 1e-4 and self.destructive_action_indices.numel() > 0:
                         thw = h.shape[-2:]
                         a_loc = (

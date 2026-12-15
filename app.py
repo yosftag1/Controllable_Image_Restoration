@@ -122,6 +122,7 @@ RESTORE_PRESETS = {
     "Night Action Shot (Denoise + Brighten +0.65, KEEP Motion Blur)": [1.0, 0.4, 0.0, 0.0, 0.0, 0.65, 0.0],
     "Old Compressed Web Photo (DeJPEG + Super-Resolution)": [0.4, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0],
     "Washed-Out Hazy Fix (Dehaze + Darken -0.55 + Super-Res)": [0.2, 0.6, 0.0, 1.0, 1.0, -0.55, 0.0],
+    "Text / Signage Safe (Gentle Denoise + Deartifact + Light SR)": [0.4, 0.5, 0.0, 0.4, 0.0, 0.0, 0.0],
     "Artistic Golden-Hour Grade Only (Zero Structural Change)": [0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.50],
 }
 
@@ -560,6 +561,54 @@ def build_gradio_app(
                                 info="2x/4x runs bicubic pre-upscale + tiled Super-Resolution",
                                 scale=2,
                             )
+
+                        with gr.Accordion(
+                            "Text-Safe & Experimental Multi-Step Controls",
+                            open=(not is_hf_space),
+                        ):
+                            with gr.Row():
+                                stage1_steps_slider = gr.Slider(
+                                    minimum=1,
+                                    maximum=8,
+                                    value=1,
+                                    step=1,
+                                    label="Stage-1 Steps (N)",
+                                    info="1 = native 1-step | 2-8 = multi-step experiment",
+                                    scale=2,
+                                )
+                                step_mode_dd = gr.Dropdown(
+                                    choices=[
+                                        ("Latent Fractional (N × action/N, 1 VAE)", "latent_fractional"),
+                                        ("Latent Damped Euler (z += (ẑ₀-z)/N, 1 VAE)", "latent_damped"),
+                                        ("RGB Fractional (N full passes × action/N)", "rgb_fractional"),
+                                        ("Legacy Decay (Original)", "legacy"),
+                                    ],
+                                    value="latent_fractional",
+                                    label="Multi-Step Mode (when Steps > 1)",
+                                    scale=3,
+                                )
+                            with gr.Row():
+                                supersample_2x_chk = gr.Checkbox(
+                                    value=False,
+                                    label="2× Internal Supersampling (2× → 1×)",
+                                    info="Gives small text 4× more VAE latent pixels (~4× slower)",
+                                )
+                                skip_preserve_slider = gr.Slider(
+                                    minimum=0.0,
+                                    maximum=1.0,
+                                    value=0.0,
+                                    step=0.05,
+                                    label="Skip Preservation (Text Stroke Anchor)",
+                                    info="0.0 = default shutdown | 0.4-0.7 = preserve crisp strokes",
+                                )
+                                unsharp_slider = gr.Slider(
+                                    minimum=0.0,
+                                    maximum=1.0,
+                                    value=0.0,
+                                    step=0.05,
+                                    label="Pixel Unsharp Polish",
+                                    info="Halo-clamped non-generative sharpening (pair with detail_scale=0)",
+                                )
 
                         gr.Markdown("#### B. Stage-2 Generative Refine Pass (Optional — SD-Turbo + Feature Corrector)")
                         gen_refine_chk = gr.Checkbox(
@@ -1003,6 +1052,11 @@ def build_gradio_app(
             clean_gt_np: Optional[np.ndarray],
             d_scale: float,
             up_val: int,
+            stage1_steps_val: int,
+            step_mode_val: str,
+            supersample_2x_on: bool,
+            skip_preserve_val: float,
+            unsharp_val: float,
             gen_refine_on: bool,
             gen_strength_val: float,
             bypass_trained_on: bool,
@@ -1031,12 +1085,14 @@ def build_gradio_app(
                     inferencer.ensure_device("cuda")
 
             up_factor = max(1, int(up_val or 1))
+            use_ss2x = bool(supersample_2x_on)
+            eff_scale = up_factor * (2 if use_ss2x else 1)
             space_cap_note = ""
             if _is_hf_space():
                 max_out_side = int(os.environ.get("HF_SPACE_MAX_OUTPUT_SIDE", "2048") or 2048)
                 cur_max = max(rgb.shape[:2])
-                if max_out_side > 0 and cur_max * up_factor > max_out_side:
-                    max_in_side = max(256, max_out_side // up_factor)
+                if max_out_side > 0 and cur_max * eff_scale > max_out_side:
+                    max_in_side = max(256, max_out_side // eff_scale)
                     scale = float(max_in_side) / float(cur_max)
                     nw = max(64, int(round(rgb.shape[1] * scale)))
                     nh = max(64, int(round(rgb.shape[0] * scale)))
@@ -1083,6 +1139,10 @@ def build_gradio_app(
             eff_pnp = float(gen_pnp_val) if bool(use_pnp_on) else 0.0
             eff_guidance = float(gen_guidance_val) if bool(use_guidance_on) else 0.0
             eff_corr = float(corr_strength_val) if bool(use_corr_on) else 0.0
+            s1_steps = max(1, int(stage1_steps_val or 1))
+            s1_mode = str(step_mode_val or "legacy")
+            s1_skip_keep = float(skip_preserve_val or 0.0)
+            s1_unsharp = float(unsharp_val or 0.0)
             t0 = time.perf_counter()
             with _INFER_LOCK:
                 restored_u8, _, _ = inferencer.restore(
@@ -1090,7 +1150,7 @@ def build_gradio_app(
                     action=fg_spec,
                     bg_action=bg_clean,
                     mask_2d=active_mask,
-                    steps=1,
+                    steps=s1_steps,
                     fidelity_scale=1.0,
                     detail_scale=float(d_scale),
                     tile_size=int(tile_val),
@@ -1106,6 +1166,10 @@ def build_gradio_app(
                     gen_adaptive_strength=bool(gen_adaptive_on),
                     gen_pnp_lock=eff_pnp,
                     gen_corrector_strength=eff_corr,
+                    step_mode=s1_mode,
+                    skip_preserve=s1_skip_keep,
+                    supersample_2x=use_ss2x,
+                    unsharp_amount=s1_unsharp,
                 )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -1136,11 +1200,21 @@ def build_gradio_app(
                 refine_summary = f"`{gen_str:.2f}` (`{', '.join(ref_tags)}`)"
             else:
                 refine_summary = "`OFF`"
+            exp_tags = []
+            if s1_steps > 1:
+                exp_tags.append(f"{s1_steps}st/{s1_mode}")
+            if use_ss2x:
+                exp_tags.append("2xSS")
+            if s1_skip_keep > 1e-4:
+                exp_tags.append(f"skipKeep={s1_skip_keep:.2f}")
+            if s1_unsharp > 1e-4:
+                exp_tags.append(f"unsharp={s1_unsharp:.2f}")
             summary_parts = [
                 f"**Mode:** `RAW SD-TURBO ABLATION`" if bypass_trained_on else f"**Mode:** `Trained Restorer`",
                 f"**Resolution:** `{w}×{h}`" + (f" (`{up_factor}x` SR)" if up_factor > 1 else "") + space_cap_note,
                 f"**Latency:** `{elapsed_ms:.0f} ms`",
                 f"**Stage-1 Detail:** `{float(d_scale):.2f}`",
+                *(["**Text/Steps:** `" + ", ".join(exp_tags) + "`"] if exp_tags else []),
                 f"**Refine:** {refine_summary}",
                 f"**Pixel Δ:** mean `{mean_px_diff:.2f}` / max `{max_px_diff:.1f}` (out of 255)",
             ]
@@ -1179,6 +1253,11 @@ def build_gradio_app(
                 clean_ref_state,
                 detail_slider,
                 upscale_radio,
+                stage1_steps_slider,
+                step_mode_dd,
+                supersample_2x_chk,
+                skip_preserve_slider,
+                unsharp_slider,
                 gen_refine_chk,
                 gen_strength_slider,
                 bypass_trained_chk,

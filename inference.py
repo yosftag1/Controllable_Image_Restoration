@@ -45,6 +45,27 @@ def _cast_frozen_base_to_fp16(raw_model: ControllableRestorer, force_unet_fp16: 
                     p.data = p.data.half()
 
 
+def _apply_clamped_unsharp(
+    rgb_u8: np.ndarray,
+    amount: float,
+    mask_2d: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Subtle halo-clamped pixel-space unsharp polish (non-generative edge tightening)."""
+    amt = float(amount or 0.0)
+    if amt <= 1e-4:
+        return rgb_u8
+    f = rgb_u8.astype(np.float32)
+    blur = cv2.GaussianBlur(f, (0, 0), sigmaX=1.0, sigmaY=1.0)
+    detail = np.clip(f - blur, -35.0, 35.0)
+    sharp = np.clip(f + amt * detail, 0.0, 255.0)
+    if mask_2d is not None:
+        m = np.clip(mask_2d.astype(np.float32), 0.0, 1.0)
+        if m.shape[:2] != rgb_u8.shape[:2]:
+            m = cv2.resize(m, (rgb_u8.shape[1], rgb_u8.shape[0]), interpolation=cv2.INTER_LINEAR)
+        sharp = f * (1.0 - m[:, :, None]) + sharp * m[:, :, None]
+    return np.clip(np.round(sharp), 0.0, 255.0).astype(np.uint8)
+
+
 class ControllableInferencer:
     """High-level wrapper for V4 controllable global, directional & localized image restoration."""
 
@@ -227,6 +248,10 @@ class ControllableInferencer:
         gen_adaptive_strength: bool = True,
         gen_pnp_lock: float = 0.0,
         gen_corrector_strength: float = 0.85,
+        step_mode: str = "legacy",
+        skip_preserve: float = 0.0,
+        supersample_2x: bool = False,
+        unsharp_amount: float = 0.0,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
         if abs(float(lens_distortion_k1)) > 1e-4:
@@ -244,6 +269,17 @@ class ControllableInferencer:
                 px, py = float(point_mask[0]), float(point_mask[1])
                 if not (0.0 <= px <= 1.0 and 0.0 <= py <= 1.0 and (px < 1.0 or py < 1.0)):
                     point_mask = (px * up_factor, py * up_factor)
+
+        target_h, target_w = image_rgb_u8.shape[:2]
+        use_ss2x = bool(supersample_2x)
+        if use_ss2x:
+            image_rgb_u8 = cv2.resize(
+                image_rgb_u8, (target_w * 2, target_h * 2), interpolation=cv2.INTER_CUBIC
+            )
+            if point_mask is not None:
+                px, py = float(point_mask[0]), float(point_mask[1])
+                if not (0.0 <= px <= 1.0 and 0.0 <= py <= 1.0 and (px < 1.0 or py < 1.0)):
+                    point_mask = (px * 2.0, py * 2.0)
 
         h, w = image_rgb_u8.shape[:2]
         src_t = (
@@ -328,6 +364,8 @@ class ControllableInferencer:
                     return_trajectory=return_trajectory,
                     tile_size=eff_tile,
                     tile_overlap=eff_overlap,
+                    step_mode=step_mode,
+                    skip_preserve=float(skip_preserve),
                 )
 
             if return_trajectory:
@@ -380,6 +418,22 @@ class ControllableInferencer:
         pred_u8 = np.clip(
             np.round(pred_t[0].permute(1, 2, 0).cpu().numpy() * 255.0), 0.0, 255.0
         ).astype(np.uint8)
+
+        if use_ss2x and pred_u8.shape[:2] != (target_h, target_w):
+            pred_u8 = cv2.resize(pred_u8, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+            if resolved_mask is not None:
+                resolved_mask = cv2.resize(
+                    resolved_mask.astype(np.float32), (target_w, target_h), interpolation=cv2.INTER_AREA
+                )
+            if traj_u8 is not None:
+                traj_u8 = [
+                    cv2.resize(f, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4) for f in traj_u8
+                ]
+
+        is_identity_act = (action or "").strip().lower() in ("none", "preserve", "zero", "identity")
+        if float(unsharp_amount) > 1e-4 and (not is_identity_act) and float(np.abs(fg_vec).max()) > 1e-5:
+            pred_u8 = _apply_clamped_unsharp(pred_u8, float(unsharp_amount), mask_2d=resolved_mask)
+
         return pred_u8, resolved_mask, traj_u8
 
     def benchmark(
@@ -541,7 +595,31 @@ def main():
         help="Scale multiplier for UNetFeatureCorrector residual injection (default: 0.85)",
     )
     parser.add_argument("--fidelity-scale", type=float, default=None, help="Internal base adapter scale (default: 1.0)")
-    parser.add_argument("--steps", type=int, default=1, help="Number of passes (default: 1)")
+    parser.add_argument("--steps", type=int, default=1, help="Number of Stage-1 passes/substeps (default: 1)")
+    parser.add_argument(
+        "--step-mode",
+        type=str,
+        choices=["legacy", "latent_fractional", "latent_damped", "rgb_fractional"],
+        default="legacy",
+        help="Multi-step integration mode when --steps > 1 (default: legacy)",
+    )
+    parser.add_argument(
+        "--skip-preserve",
+        type=float,
+        default=0.0,
+        help="Preserve SkipVAE encoder strokes on destructive tasks in [0.0, 1.0] (0=default shutdown, 0.5=text-safe)",
+    )
+    parser.add_argument(
+        "--supersample-2x",
+        action="store_true",
+        help="Internal 2x supersampling (restore at 2x then Lanczos-downscale to 1x) for small text fidelity",
+    )
+    parser.add_argument(
+        "--unsharp",
+        type=float,
+        default=0.0,
+        help="Optional halo-clamped pixel unsharp polish in [0.0, 1.5] (best paired with --detail-scale 0.0)",
+    )
     parser.add_argument("--tile-size", type=int, default=None, help="Seamless tile size for 2K/4K photos (default: 512)")
     parser.add_argument("--tile-overlap", type=int, default=None, help="Overlap margin between tiles (default: 96)")
     parser.add_argument(
@@ -628,6 +706,10 @@ def main():
         gen_adaptive_strength=(not args.no_adaptive_refine),
         gen_pnp_lock=args.pnp_lock,
         gen_corrector_strength=args.corrector_strength,
+        step_mode=args.step_mode,
+        skip_preserve=args.skip_preserve,
+        supersample_2x=args.supersample_2x,
+        unsharp_amount=args.unsharp,
     )
 
     out_dir = Path(args.output_dir)

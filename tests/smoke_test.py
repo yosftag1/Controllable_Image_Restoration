@@ -536,6 +536,18 @@ def test_model_and_stages_mock():
     assert tiled_out.shape == (1, 3, 100, 110) and len(tiled_traj) == 3
     assert torch.allclose(tiled_out[:, :, :, 50:], big_src[:, :, :, 50:], atol=1e-6)
 
+    for m_name in ("latent_fractional", "latent_damped", "rgb_fractional"):
+        ms_out = model.sample(
+            src[:1],
+            neg_act,
+            steps=2,
+            fidelity_scale=1.0,
+            detail_scale=0.5,
+            step_mode=m_name,
+            skip_preserve=0.5,
+        )
+        assert ms_out.shape == src[:1].shape and torch.isfinite(ms_out).all(), f"Multi-step mode '{m_name}' failed"
+
     mask_2d = extract_one_click_semantic_mask(model.semantic_encoder, src[:1], point_xy=(0.5, 0.5))
     assert mask_2d.shape == (64, 64) and 0.0 <= float(mask_2d.min()) and float(mask_2d.max()) <= 1.0
     print("[PASS] 1-Step SD-Turbo, Routed LoRA-MoE, VAE-Dec LoRA, DINOv2-Disc & DDP gradients verified.")
@@ -1168,11 +1180,32 @@ def test_hf_space_deployment_offline():
 
         readme_txt = (z_dir / "README.md").read_text(encoding="utf-8")
         assert readme_txt.startswith("---\n") and "sdk: gradio" in readme_txt and "hardware: zerogpu" in readme_txt
+        sd_lines = [ln for ln in readme_txt.splitlines() if ln.startswith("short_description:")]
+        assert len(sd_lines) == 1 and len(sd_lines[0].split(":", 1)[1].strip()) <= 60, (
+            f"HF Spaces requires short_description <= 60 chars, got: {sd_lines}"
+        )
 
         c_dir = Path(tmp) / "space_cpu"
         stage_space_bundle(c_dir, hardware="cpu-basic", hf_repo_id="user/demo-v7")
         cpu_req = (c_dir / "requirements.txt").read_text(encoding="utf-8")
         assert "torch>=2.1.0" in cpu_req
+
+    # 5. Verify Text-Safe & Multi-Step API parameters exist via AST
+    def _fn_arg_names(file_rel: str, fn_name: str) -> set:
+        tree = ast.parse((PROJECT_ROOT / file_rel).read_text(encoding="utf-8"), filename=file_rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == fn_name:
+                return {a.arg for a in node.args.args} | {a.arg for a in node.args.kwonlyargs}
+        raise AssertionError(f"Function '{fn_name}' not found in {file_rel}")
+
+    assert "skip_preserve" in _fn_arg_names("models/skip_vae.py", "decode_with_skips")
+    assert {"step_mode", "skip_preserve"}.issubset(_fn_arg_names("models/controllable_restorer.py", "sample"))
+    assert {"step_mode", "skip_preserve", "supersample_2x", "unsharp_amount"}.issubset(
+        _fn_arg_names("inference.py", "restore")
+    )
+    assert {"stage1_steps_val", "step_mode_val", "supersample_2x_on", "skip_preserve_val", "unsharp_val"}.issubset(
+        _fn_arg_names("app.py", "_run_restore")
+    )
 
     print("[PASS] Hugging Face Spaces ZeroGPU import hygiene, 8 examples & bundle staging verified.")
 
