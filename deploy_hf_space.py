@@ -88,7 +88,7 @@ sdk: gradio
 sdk_version: {sdk_version}
 python_version: 3.10
 app_file: app.py
-{hw_line}short_description: 1-step 7-control orthogonal restoration, 2x/4x SR & 1-click DINOv2 masks
+{hw_line}short_description: 1-step 7-control image restoration, SR & 1-click masks
 pinned: false
 ---
 
