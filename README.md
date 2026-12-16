@@ -104,11 +104,19 @@ python inference.py \
     --image night_panning.jpg \
     --action "denoise=1.0,exposure=0.65,motion=0.0" \
     --detail-scale 0.0
+
+# Physical Old Photo: Repair creases/tears with Big-LaMa (auto-scratch or --damage-mask), then restore!
+python inference.py \
+    --model checkpoints/model_best.pt \
+    --image creased_photo.jpg \
+    --damage-mask crease_mask.png \
+    --action "denoise=0.8,super_resolution=0.8"
 ```
 ```python
 !pip install -q gradio
 %run app.py --model ./checkpoints/model_best.pt
 ```
+*(Tab 2 of `app.py` includes an interactive brush + auto-scratch **Crease & Tear Repair (Big-LaMa)** workflow that downloads `big-lama.pt` lazily on first use with zero extra pip dependencies.)*
 
 ### 4. Comprehensive Multi-Dataset Evaluation & Sweet-Spot Discovery
 Runs all 6 evaluation suites (`synthetic`, `controllability`, `paired`, `wild`, `sweeps_1d`, `sweeps_2d`) across Stage-1 and Stage-2 presets, outputting `REPORT.md`, `sweet_spot_recommendations.json`, incremental CSVs (`--resume`-safe), Pareto/2D-heatmap plots, and 2.5× zoomed visual contact sheets:
