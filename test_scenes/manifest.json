@@ -1,0 +1,512 @@
+[
+  {
+    "category": "text",
+    "clean_path": "clean/text/text_seattle_bookshop_sign.jpg",
+    "degraded_path": "degraded/text/text_seattle_bookshop_sign__sr_jpeg_blur.png",
+    "recipe": "sr_jpeg_blur",
+    "injected_state": {
+      "super_resolution": 0.7,
+      "deartifact": 0.55
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Seattle Mystery Bookshop sign.jpg",
+    "artist": "Pamjunipero",
+    "license": "CC BY-SA 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Seattle_Mystery_Bookshop_sign.jpg"
+  },
+  {
+    "category": "text",
+    "clean_path": "clean/text/text_librairie_storefront.jpg",
+    "degraded_path": "degraded/text/text_librairie_storefront__motion_blur.png",
+    "recipe": "motion_blur",
+    "injected_state": {
+      "deblur_motion": 0.65,
+      "denoise": 0.3
+    },
+    "recommended_action": "denoise=1.00,deblur_motion=1.00",
+    "commons_title": "File:Publico bookstore storefront.jpg",
+    "artist": "Laurent Conduch\u00e9",
+    "license": "CC BY-SA 3.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Publico_bookstore_storefront.jpg"
+  },
+  {
+    "category": "text",
+    "clean_path": "clean/text/text_bmv_books_sign.jpg",
+    "degraded_path": "degraded/text/text_bmv_books_sign__sr_soft.png",
+    "recipe": "sr_soft",
+    "injected_state": {
+      "super_resolution": 0.78
+    },
+    "recommended_action": "super_resolution=1.00",
+    "commons_title": "File:BMV Books.jpg",
+    "artist": "Indiebooks",
+    "license": "CC BY-SA 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:BMV_Books.jpg"
+  },
+  {
+    "category": "text",
+    "clean_path": "clean/text/text_beguiling_bookstore.jpg",
+    "degraded_path": "degraded/text/text_beguiling_bookstore__jpeg_noise.png",
+    "recipe": "jpeg_noise",
+    "injected_state": {
+      "deartifact": 0.75,
+      "denoise": 0.45
+    },
+    "recommended_action": "denoise=1.00,deartifact=1.00",
+    "commons_title": "File:The Beguiling Bookstore.jpg",
+    "artist": "jinglebellaz",
+    "license": "Public domain",
+    "source_url": "https://commons.wikimedia.org/wiki/File:The_Beguiling_Bookstore.jpg"
+  },
+  {
+    "category": "text",
+    "clean_path": "clean/text/text_porvenir_storefront.jpg",
+    "degraded_path": "degraded/text/text_porvenir_storefront__sr_jpeg_blur.png",
+    "recipe": "sr_jpeg_blur",
+    "injected_state": {
+      "super_resolution": 0.72,
+      "deartifact": 0.5
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Former Porvenir Bookstore Ofuna Kamakura (2026-09-15).jpg",
+    "artist": "Twkz0731",
+    "license": "CC BY 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Former_Porvenir_Bookstore_Ofuna_Kamakura_(2026-09-15).jpg"
+  },
+  {
+    "category": "text",
+    "clean_path": "clean/text/text_boulevard_hotel_neon.jpg",
+    "degraded_path": "degraded/text/text_boulevard_hotel_neon__night_noise_shake.png",
+    "recipe": "night_noise_shake",
+    "injected_state": {
+      "denoise": 0.65,
+      "deblur_motion": 0.55
+    },
+    "recommended_action": "denoise=1.00,deblur_motion=1.00",
+    "commons_title": "File:Boulevard Hotel (Neon sign), Miami Beach.jpg",
+    "artist": "Photograph: Radomianin",
+    "license": "Public domain",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Boulevard_Hotel_(Neon_sign),_Miami_Beach.jpg"
+  },
+  {
+    "category": "text",
+    "clean_path": "clean/text/text_tokyo_kabukicho_signs.jpg",
+    "degraded_path": "degraded/text/text_tokyo_kabukicho_signs__night_handheld.png",
+    "recipe": "night_handheld",
+    "injected_state": {
+      "denoise": 0.7,
+      "deblur_motion": 0.6,
+      "exposure": -0.45
+    },
+    "recommended_action": "denoise=1.00,deblur_motion=1.00,exposure=0.45",
+    "commons_title": "File:Colorful neon street signs in Kabukich\u014d, Shinjuku, Tokyo.jpg",
+    "artist": "Basile Morin",
+    "license": "CC BY-SA 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Colorful_neon_street_signs_in_Kabukich%C5%8D,_Shinjuku,_Tokyo.jpg"
+  },
+  {
+    "category": "text",
+    "clean_path": "clean/text/text_carlyle_artdeco_sign.jpg",
+    "degraded_path": "degraded/text/text_carlyle_artdeco_sign__sr_jpeg_blur.png",
+    "recipe": "sr_jpeg_blur",
+    "injected_state": {
+      "super_resolution": 0.75,
+      "deartifact": 0.6
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:The Carlyle (neon sign), Miami Beach, east view up, 2018-08-21.jpg",
+    "artist": "Photograph: Radomianin",
+    "license": "Public domain",
+    "source_url": "https://commons.wikimedia.org/wiki/File:The_Carlyle_(neon_sign),_Miami_Beach,_east_view_up,_2018-08-21.jpg"
+  },
+  {
+    "category": "animals",
+    "clean_path": "clean/animals/snow_monkey_meditation_closeup.jpg",
+    "degraded_path": "degraded/animals/snow_monkey_meditation_closeup__sr_blind.png",
+    "recipe": "sr_blind",
+    "injected_state": {
+      "super_resolution": 0.8
+    },
+    "recommended_action": "super_resolution=1.00",
+    "commons_title": "File:Macaca fuscata meditation.jpg",
+    "artist": "Daisuke tashiro from Japan",
+    "license": "CC BY-SA 2.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Macaca_fuscata_meditation.jpg"
+  },
+  {
+    "category": "animals",
+    "clean_path": "clean/animals/snow_monkey_pair_frost.jpg",
+    "degraded_path": "degraded/animals/snow_monkey_pair_frost__web_torture.png",
+    "recipe": "web_torture",
+    "injected_state": {
+      "denoise": 0.45,
+      "deartifact": 0.75,
+      "super_resolution": 0.72,
+      "warmth": -0.4
+    },
+    "recommended_action": "denoise=1.00,deartifact=1.00,super_resolution=1.00,warmth=0.40",
+    "commons_title": "File:Two snow monkeys at Jigokudani Monkey Park.jpg",
+    "artist": "Ashley98lee",
+    "license": "CC BY 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Two_snow_monkeys_at_Jigokudani_Monkey_Park.jpg"
+  },
+  {
+    "category": "animals",
+    "clean_path": "clean/animals/snow_monkey_onsen_snow_pd.jpg",
+    "degraded_path": "degraded/animals/snow_monkey_onsen_snow_pd__haze_soft.png",
+    "recipe": "haze_soft",
+    "injected_state": {
+      "dehaze": 0.62,
+      "super_resolution": 0.65
+    },
+    "recommended_action": "super_resolution=1.00,dehaze=1.00",
+    "commons_title": "File:JapaneseMacaqueM2216.jpg",
+    "artist": "No machine-readable author provided. Fg2 assumed (based on copyright claims).",
+    "license": "Public domain",
+    "source_url": "https://commons.wikimedia.org/wiki/File:JapaneseMacaqueM2216.jpg"
+  },
+  {
+    "category": "animals",
+    "clean_path": "clean/animals/snow_monkey_bathing_onsen_pd.jpg",
+    "degraded_path": "degraded/animals/snow_monkey_bathing_onsen_pd__heavy_noise.png",
+    "recipe": "heavy_noise",
+    "injected_state": {
+      "denoise": 0.8
+    },
+    "recommended_action": "denoise=1.00",
+    "commons_title": "File:JapaneseMacaqueM2180.jpg",
+    "artist": "No machine-readable author provided. Fg2 assumed (based on copyright claims).",
+    "license": "Public domain",
+    "source_url": "https://commons.wikimedia.org/wiki/File:JapaneseMacaqueM2180.jpg"
+  },
+  {
+    "category": "animals",
+    "clean_path": "clean/animals/snow_monkey_poolside_reflection.jpg",
+    "degraded_path": "degraded/animals/snow_monkey_poolside_reflection__motion_denoise.png",
+    "recipe": "motion_denoise",
+    "injected_state": {
+      "deblur_motion": 0.68,
+      "denoise": 0.5
+    },
+    "recommended_action": "denoise=1.00,deblur_motion=1.00",
+    "commons_title": "File:Snow Monkey at Jigokudani Monkey Park.jpg",
+    "artist": "Ashley98lee",
+    "license": "CC BY 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Snow_Monkey_at_Jigokudani_Monkey_Park.jpg"
+  },
+  {
+    "category": "animals",
+    "clean_path": "clean/animals/snow_monkey_baby_in_snow.jpg",
+    "degraded_path": "degraded/animals/snow_monkey_baby_in_snow__jpeg_sr.png",
+    "recipe": "jpeg_sr",
+    "injected_state": {
+      "deartifact": 0.75,
+      "super_resolution": 0.7
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Baby monkey eating corn.jpg",
+    "artist": "Muf.noor",
+    "license": "CC BY-SA 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Baby_monkey_eating_corn.jpg"
+  },
+  {
+    "category": "nature",
+    "clean_path": "clean/nature/nature_sunlit_forest_waterfall.jpg",
+    "degraded_path": "degraded/nature/nature_sunlit_forest_waterfall__haze_warm.png",
+    "recipe": "haze_warm",
+    "injected_state": {
+      "dehaze": 0.65,
+      "warmth": 0.5,
+      "super_resolution": 0.55
+    },
+    "recommended_action": "super_resolution=1.00,dehaze=1.00,warmth=-0.50",
+    "commons_title": "File:Small waterfall in a sunny forest (Unsplash).jpg",
+    "artist": "Kristy Kravchenko kristyua",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Small_waterfall_in_a_sunny_forest_(Unsplash).jpg"
+  },
+  {
+    "category": "nature",
+    "clean_path": "clean/nature/nature_ferns_stream_waterfall.jpg",
+    "degraded_path": "degraded/nature/nature_ferns_stream_waterfall__sr_blind.png",
+    "recipe": "sr_blind",
+    "injected_state": {
+      "super_resolution": 0.8
+    },
+    "recommended_action": "super_resolution=1.00",
+    "commons_title": "File:Blue stream with a waterfall (Unsplash).jpg",
+    "artist": "Steve Bittinger sbittinger",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Blue_stream_with_a_waterfall_(Unsplash).jpg"
+  },
+  {
+    "category": "nature",
+    "clean_path": "clean/nature/nature_autumn_foliage_waterfall.jpg",
+    "degraded_path": "degraded/nature/nature_autumn_foliage_waterfall__jpeg_banding.png",
+    "recipe": "jpeg_banding",
+    "injected_state": {
+      "deartifact": 0.8
+    },
+    "recommended_action": "deartifact=1.00",
+    "commons_title": "File:Waterfall in autumn (Unsplash).jpg",
+    "artist": "Scott Webb scottwebb",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Waterfall_in_autumn_(Unsplash).jpg"
+  },
+  {
+    "category": "nature",
+    "clean_path": "clean/nature/nature_mossy_cliff_waterfall.jpg",
+    "degraded_path": "degraded/nature/nature_mossy_cliff_waterfall__web_torture.png",
+    "recipe": "web_torture",
+    "injected_state": {
+      "denoise": 0.45,
+      "deartifact": 0.75,
+      "super_resolution": 0.7
+    },
+    "recommended_action": "denoise=1.00,deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Charming forest waterfall (Unsplash).jpg",
+    "artist": "Nathan Anderson nathananderson",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Charming_forest_waterfall_(Unsplash).jpg"
+  },
+  {
+    "category": "landscapes",
+    "clean_path": "clean/landscapes/landscape_alpine_lake_reflection.jpg",
+    "degraded_path": "degraded/landscapes/landscape_alpine_lake_reflection__hazy_lowres.png",
+    "recipe": "hazy_lowres",
+    "injected_state": {
+      "dehaze": 0.68,
+      "super_resolution": 0.65,
+      "deartifact": 0.55,
+      "warmth": 0.45
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00,dehaze=1.00,warmth=-0.45",
+    "commons_title": "File:Mountain lake (Unsplash).jpg",
+    "artist": "Aleksandra Boguslawska aleksandraboguslawska",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Mountain_lake_(Unsplash).jpg"
+  },
+  {
+    "category": "landscapes",
+    "clean_path": "clean/landscapes/landscape_mountain_peaks_lake.jpg",
+    "degraded_path": "degraded/landscapes/landscape_mountain_peaks_lake__jpeg_banding.png",
+    "recipe": "jpeg_banding",
+    "injected_state": {
+      "deartifact": 0.8
+    },
+    "recommended_action": "deartifact=1.00",
+    "commons_title": "File:Peaceful mountain lake (Unsplash).jpg",
+    "artist": "H\u00e9ctor J. Rivas hjrc33",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Peaceful_mountain_lake_(Unsplash).jpg"
+  },
+  {
+    "category": "landscapes",
+    "clean_path": "clean/landscapes/landscape_sunset_mountain_lake.jpg",
+    "degraded_path": "degraded/landscapes/landscape_sunset_mountain_lake__exposure_dark.png",
+    "recipe": "exposure_dark",
+    "injected_state": {
+      "exposure": -0.7,
+      "denoise": 0.55
+    },
+    "recommended_action": "denoise=1.00,exposure=0.70",
+    "commons_title": "File:Ripples on a mountain lake (Unsplash).jpg",
+    "artist": "Braxton Stuntz braxton",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Ripples_on_a_mountain_lake_(Unsplash).jpg"
+  },
+  {
+    "category": "landscapes",
+    "clean_path": "clean/landscapes/landscape_misty_pine_valley.jpg",
+    "degraded_path": "degraded/landscapes/landscape_misty_pine_valley__sr_keep_haze_test.png",
+    "recipe": "sr_keep_haze_test",
+    "injected_state": {
+      "super_resolution": 0.78,
+      "dehaze": 0.55
+    },
+    "recommended_action": "super_resolution=1.00,dehaze=1.00",
+    "commons_title": "File:Half-frozen mountain lake (Unsplash).jpg",
+    "artist": "Erik Ringsmuth erikringsmuth",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Half-frozen_mountain_lake_(Unsplash).jpg"
+  },
+  {
+    "category": "cities",
+    "clean_path": "clean/cities/city_paris_rooftops_aerial.jpg",
+    "degraded_path": "degraded/cities/city_paris_rooftops_aerial__sr_blind.png",
+    "recipe": "sr_blind",
+    "injected_state": {
+      "super_resolution": 0.8
+    },
+    "recommended_action": "super_resolution=1.00",
+    "commons_title": "File:Cityscape (Unsplash).jpg",
+    "artist": "Anurag Arora anuragarora",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Cityscape_(Unsplash).jpg"
+  },
+  {
+    "category": "cities",
+    "clean_path": "clean/cities/city_foggy_skyline_haze.jpg",
+    "degraded_path": "degraded/cities/city_foggy_skyline_haze__haze_soft.png",
+    "recipe": "haze_soft",
+    "injected_state": {
+      "dehaze": 0.7,
+      "super_resolution": 0.6
+    },
+    "recommended_action": "super_resolution=1.00,dehaze=1.00",
+    "commons_title": "File:Foggy Cityscape (Unsplash).jpg",
+    "artist": "Lauren Livingston laurenlivingston",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Foggy_Cityscape_(Unsplash).jpg"
+  },
+  {
+    "category": "cities",
+    "clean_path": "clean/cities/city_paris_architecture_view.jpg",
+    "degraded_path": "degraded/cities/city_paris_architecture_view__motion_blur.png",
+    "recipe": "motion_blur",
+    "injected_state": {
+      "deblur_motion": 0.72
+    },
+    "recommended_action": "deblur_motion=1.00",
+    "commons_title": "File:Paris residence and cityscape (Unsplash).jpg",
+    "artist": "J Ahrndt joah",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Paris_residence_and_cityscape_(Unsplash).jpg"
+  },
+  {
+    "category": "cities",
+    "clean_path": "clean/cities/city_moore_hotel_brick_signs.jpg",
+    "degraded_path": "degraded/cities/city_moore_hotel_brick_signs__sr_jpeg_text.png",
+    "recipe": "sr_jpeg_text",
+    "injected_state": {
+      "super_resolution": 0.75,
+      "deartifact": 0.65
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Urban Cityscape (Unsplash).jpg",
+    "artist": "sergee bee sergeebee",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Urban_Cityscape_(Unsplash).jpg"
+  },
+  {
+    "category": "night",
+    "clean_path": "clean/night/night_skyline_water_reflection.jpg",
+    "degraded_path": "degraded/night/night_skyline_water_reflection__night_handheld.png",
+    "recipe": "night_handheld",
+    "injected_state": {
+      "denoise": 0.75,
+      "deblur_motion": 0.65,
+      "exposure": -0.55
+    },
+    "recommended_action": "denoise=1.00,deblur_motion=1.00,exposure=0.55",
+    "commons_title": "File:Bright skyline over water (Unsplash).jpg",
+    "artist": "Osman Rana osmanrana",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Bright_skyline_over_water_(Unsplash).jpg"
+  },
+  {
+    "category": "night",
+    "clean_path": "clean/night/night_bridge_skyline_trails.jpg",
+    "degraded_path": "degraded/night/night_bridge_skyline_trails__heavy_noise.png",
+    "recipe": "heavy_noise",
+    "injected_state": {
+      "denoise": 0.82
+    },
+    "recommended_action": "denoise=1.00",
+    "commons_title": "File:Guangzhou at night - 2017.jpg",
+    "artist": "Dairui Chen tallnut",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Guangzhou_at_night_-_2017.jpg"
+  },
+  {
+    "category": "night",
+    "clean_path": "clean/night/night_boston_harbor_bluehour.jpg",
+    "degraded_path": "degraded/night/night_boston_harbor_bluehour__night_warm_cast.png",
+    "recipe": "night_warm_cast",
+    "injected_state": {
+      "denoise": 0.65,
+      "warmth": 0.65,
+      "exposure": -0.45
+    },
+    "recommended_action": "denoise=1.00,exposure=0.45,warmth=-0.65",
+    "commons_title": "File:City from docks at night (Unsplash).jpg",
+    "artist": "Zoltan Kovacs kovacsz1",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:City_from_docks_at_night_(Unsplash).jpg"
+  },
+  {
+    "category": "people",
+    "clean_path": "clean/people/person_studio_glasses_cc0.jpg",
+    "degraded_path": "degraded/people/person_studio_glasses_cc0__sr_mild_jpeg.png",
+    "recipe": "sr_mild_jpeg",
+    "injected_state": {
+      "super_resolution": 0.72,
+      "deartifact": 0.55
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Gray-haired man portrait (Unsplash).jpg",
+    "artist": "Foto Sushi fotosushi",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Gray-haired_man_portrait_(Unsplash).jpg"
+  },
+  {
+    "category": "people",
+    "clean_path": "clean/people/person_outdoor_glasses_cc0.jpg",
+    "degraded_path": "degraded/people/person_outdoor_glasses_cc0__motion_blur.png",
+    "recipe": "motion_blur",
+    "injected_state": {
+      "deblur_motion": 0.68
+    },
+    "recommended_action": "deblur_motion=1.00",
+    "commons_title": "File:Man vanguard glasses outdoors (Unsplash).jpg",
+    "artist": "Seth Doyle sethdoylee",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Man_vanguard_glasses_outdoors_(Unsplash).jpg"
+  },
+  {
+    "category": "people",
+    "clean_path": "clean/people/person_smiling_street_cc0.jpg",
+    "degraded_path": "degraded/people/person_smiling_street_cc0__lowlight_noise.png",
+    "recipe": "lowlight_noise",
+    "injected_state": {
+      "denoise": 0.75,
+      "exposure": -0.5
+    },
+    "recommended_action": "denoise=1.00,exposure=0.50",
+    "commons_title": "File:Stockholm man with headphones (Unsplash).jpg",
+    "artist": "Yingchou Han hyingchou",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Stockholm_man_with_headphones_(Unsplash).jpg"
+  },
+  {
+    "category": "people",
+    "clean_path": "clean/people/person_elder_hat_texture_cc0.jpg",
+    "degraded_path": "degraded/people/person_elder_hat_texture_cc0__web_torture.png",
+    "recipe": "web_torture",
+    "injected_state": {
+      "denoise": 0.45,
+      "deartifact": 0.75,
+      "super_resolution": 0.72
+    },
+    "recommended_action": "denoise=1.00,deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Man with wrinkles and cap (Unsplash).jpg",
+    "artist": "Kahar Saidyhalam kahar",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Man_with_wrinkles_and_cap_(Unsplash).jpg"
+  },
+  {
+    "category": "people",
+    "clean_path": "clean/people/person_brick_wall_fullbody_cc0.jpg",
+    "degraded_path": "degraded/people/person_brick_wall_fullbody_cc0__motion_denoise.png",
+    "recipe": "motion_denoise",
+    "injected_state": {
+      "deblur_motion": 0.65,
+      "denoise": 0.6
+    },
+    "recommended_action": "denoise=1.00,deblur_motion=1.00",
+    "commons_title": "File:Man in front of brick wall (Unsplash).jpg",
+    "artist": "Brooke Cagle brookecagle",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File:Man_in_front_of_brick_wall_(Unsplash).jpg"
+  }
+]

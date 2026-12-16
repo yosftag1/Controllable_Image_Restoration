@@ -44,11 +44,6 @@ import torch
 from config import Config
 from data.selective_dataset import SelectiveDegradationPipeline
 from inference import ControllableInferencer
-from models.lama_inpainter import (
-    detect_scratches_and_creases,
-    dilate_damage_mask,
-    render_damage_mask_overlay,
-)
 from utils.image_benchmark import compute_psnr_u8, compute_ssim_u8
 from utils.semantic_mask import (
     extract_one_click_semantic_mask,
@@ -355,40 +350,6 @@ def _ensure_rgb_u8(img: Optional[np.ndarray]) -> Optional[np.ndarray]:
     if arr.dtype != np.uint8:
         arr = np.clip(arr, 0, 255).astype(np.uint8)
     return arr
-
-
-def _extract_editor_image_and_mask(editor_val) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-    """Extract `(rgb_u8, binary_brush_mask_u8)` from Gradio 4/5 `gr.ImageEditor` or plain ndarray."""
-    if editor_val is None:
-        return None, None
-    if isinstance(editor_val, dict):
-        bg_raw = editor_val.get("background")
-        if bg_raw is None:
-            bg_raw = editor_val.get("composite")
-        rgb = _ensure_rgb_u8(bg_raw)
-        if rgb is None:
-            return None, None
-        h, w = rgb.shape[:2]
-        comb = np.zeros((h, w), dtype=np.uint8)
-        for layer in editor_val.get("layers") or []:
-            if layer is None:
-                continue
-            ly = np.asarray(layer)
-            if ly.ndim == 3 and ly.shape[2] == 4:
-                m = (ly[:, :, 3] > 0).astype(np.uint8) * 255
-            elif ly.ndim == 3:
-                m = (np.any(ly > 0, axis=-1)).astype(np.uint8) * 255
-            elif ly.ndim == 2:
-                m = (ly > 0).astype(np.uint8) * 255
-            else:
-                continue
-            if m.shape[:2] != (h, w):
-                m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
-            comb = np.maximum(comb, m)
-        return rgb, (comb if int(comb.max()) > 0 else None)
-
-    rgb = _ensure_rgb_u8(editor_val)
-    return rgb, None
 
 
 def _make_side_by_side(before_u8: np.ndarray, after_u8: np.ndarray) -> np.ndarray:
@@ -873,144 +834,9 @@ def build_gradio_app(
                         download_png = gr.File(label="Download Lossless Full-Resolution PNG")
 
             # =========================================================================
-            # TAB 2: Physical Crease, Tear & Scratch Repair (Big-LaMa + Stage-1)
+            # TAB 2: Synthetic Degradation Test Lab (Quantitative PSNR / SSIM Check)
             # =========================================================================
-            with gr.TabItem("2. Crease & Tear Repair (LaMa)", id="tab_repair"):
-                gr.Markdown(
-                    "Repair physical photo damage (**creases, fold lines, tears, scratches, dust**) using "
-                    "training-free **Big-LaMa (FFC)** — then optionally run your **Stage-1 7-Control Restorer** "
-                    "or send the repaired photo straight to **Tab 1**."
-                )
-                with gr.Row():
-                    with gr.Column(scale=5):
-                        if hasattr(gr, "ImageEditor"):
-                            try:
-                                repair_editor = gr.ImageEditor(
-                                    type="numpy",
-                                    label="Upload Damaged Photo & Paint Over Creases, Scratches, or Tears",
-                                    brush=gr.Brush(
-                                        default_size=14,
-                                        colors=["#ff2d55", "#00e5ff", "#ffffff"],
-                                        default_color="#ff2d55",
-                                    ),
-                                )
-                            except TypeError:
-                                repair_editor = gr.ImageEditor(
-                                    type="numpy",
-                                    label="Upload Damaged Photo & Paint Over Creases, Scratches, or Tears",
-                                )
-                        else:
-                            repair_editor = gr.Image(
-                                type="numpy",
-                                label="Upload Damaged Photo (use Auto-Detect or Upload Mask below)",
-                            )
-
-                        repair_mask_mode = gr.Radio(
-                            choices=[
-                                "Brush Mask Only",
-                                "Auto-Detect Scratches & Creases",
-                                "Brush + Auto-Detect Combined",
-                            ],
-                            value="Brush Mask Only",
-                            label="Damage Mask Source",
-                        )
-                        with gr.Row():
-                            repair_scratch_tone = gr.Radio(
-                                choices=[
-                                    ("Bright Creases/Tears", "bright"),
-                                    ("Dark Cracks", "dark"),
-                                    ("Both", "both"),
-                                ],
-                                value="bright",
-                                label="Auto-Detect Tone",
-                                scale=2,
-                            )
-                            repair_auto_sens = gr.Slider(
-                                minimum=0.1,
-                                maximum=1.0,
-                                value=0.50,
-                                step=0.05,
-                                label="Auto-Detect Sensitivity",
-                                scale=2,
-                            )
-                            repair_dilate_slider = gr.Slider(
-                                minimum=0,
-                                maximum=16,
-                                value=4,
-                                step=1,
-                                label="Mask Dilation (px)",
-                                info="Expands mask to cover crease halos",
-                                scale=2,
-                            )
-
-                        with gr.Row():
-                            preview_dmg_btn = gr.Button("Preview Damage Mask", variant="secondary")
-                            run_repair_btn = gr.Button("Repair Creases & Tears (LaMa)", variant="primary")
-
-                        chain_stage1_chk = gr.Checkbox(
-                            value=False,
-                            label="Also Run Stage-1 Restoration After LaMa Repair",
-                            info="Unifies noise, blur, haze & tone across the repaired photo in one click",
-                        )
-                        with gr.Row():
-                            repair_preset_dd = gr.Dropdown(
-                                choices=list(RESTORE_PRESETS.keys()),
-                                value="Restore All Artifacts (Keep Original Tone & WB)",
-                                label="Stage-1 Preset (when chained)",
-                                scale=3,
-                            )
-                            repair_detail_slider = gr.Slider(
-                                minimum=0.0,
-                                maximum=1.0,
-                                value=float(inferencer.config.DEFAULT_DETAIL_SCALE),
-                                step=0.05,
-                                label="Stage-1 Detail Scale",
-                                scale=2,
-                            )
-
-                    with gr.Column(scale=6):
-                        if has_image_slider:
-                            repair_compare_view = gr.ImageSlider(
-                                type="numpy",
-                                label="Before / After Physical Damage Repair",
-                            )
-                        else:
-                            repair_compare_view = gr.Image(
-                                type="numpy",
-                                label="Before | After Physical Damage Repair",
-                                interactive=False,
-                            )
-
-                        repair_metrics_md = gr.Markdown(
-                            "*Upload a damaged photo, brush over creases/tears (or pick Auto-Detect), "
-                            "and click **Repair Creases & Tears (LaMa)**.*"
-                        )
-
-                        with gr.Tabs():
-                            with gr.TabItem("Repaired Full Image"):
-                                repair_out_img = gr.Image(
-                                    type="numpy",
-                                    label="Repaired Output",
-                                    interactive=False,
-                                )
-                            with gr.TabItem("Active Damage Mask Overlay"):
-                                repair_mask_preview = gr.Image(
-                                    type="numpy",
-                                    label="Crimson = Regions Repaired by LaMa",
-                                    interactive=False,
-                                )
-
-                        with gr.Row():
-                            repair_download_png = gr.File(label="Download Repaired Lossless PNG")
-                            send_repaired_to_tab1_btn = gr.Button(
-                                "Send Repaired Photo to Tab 1 (Full 7-Slider Studio)",
-                                variant="secondary",
-                            )
-
-            # =========================================================================
-            # TAB 3: Synthetic Degradation Test Lab (Quantitative PSNR / SSIM Check)
-            # =========================================================================
-            with gr.TabItem("3. Synthetic Degradation Test Lab (PSNR / SSIM)", id="tab_synth"):
+            with gr.TabItem("2. Synthetic Degradation Test Lab (PSNR / SSIM)", id="tab_synth"):
                 gr.Markdown(
                     "Upload any **clean sharp photo**, inject controlled camera/compression/tone degradations, "
                     "and send it directly to **Tab 1** with **exact inverse recovery sliders pre-filled** "
@@ -1055,9 +881,9 @@ def build_gradio_app(
                         synth_info_md = gr.Markdown("*Upload a clean photo and click **Synthesize Degraded Image**.*")
 
             # =========================================================================
-            # TAB 4: 1-Click Automated Multi-Scenario Benchmark Suite
+            # TAB 3: 1-Click Automated Multi-Scenario Benchmark Suite
             # =========================================================================
-            with gr.TabItem("4. Full Benchmark Contact Sheets", id="tab_bench"):
+            with gr.TabItem("3. Full Benchmark Contact Sheets", id="tab_bench"):
                 gr.Markdown(
                     "Runs `ControllableInferencer.benchmark()` on any uploaded photo to generate the complete "
                     "**Raw As-Is Slider Sweep** + **4-Scenario Directional & Selective Stress-Test Sheet** with per-tile PSNR/SSIM."
@@ -1461,181 +1287,7 @@ def build_gradio_app(
             ],
         )
 
-        # ── Tab 2 Callbacks: Physical Crease, Tear & Scratch Repair (Big-LaMa) ──
-        def _build_damage_mask(
-            rgb: np.ndarray,
-            brush_mask: Optional[np.ndarray],
-            mode_str: str,
-            scratch_tone: str,
-            auto_sens: float,
-            dilate_px: int,
-        ) -> np.ndarray:
-            h, w = rgb.shape[:2]
-            comb = np.zeros((h, w), dtype=np.uint8)
-            if mode_str in ("Brush Mask Only", "Brush + Auto-Detect Combined") and brush_mask is not None:
-                m_b = dilate_damage_mask(brush_mask, dilate_px=0)
-                if m_b.shape[:2] != (h, w):
-                    m_b = cv2.resize(m_b, (w, h), interpolation=cv2.INTER_NEAREST)
-                comb = np.maximum(comb, m_b)
-            if mode_str in ("Auto-Detect Scratches & Creases", "Brush + Auto-Detect Combined"):
-                m_auto = detect_scratches_and_creases(
-                    rgb,
-                    sensitivity=float(auto_sens),
-                    mode=str(scratch_tone or "bright"),
-                    dilate_px=0,
-                )
-                comb = np.maximum(comb, m_auto)
-            return dilate_damage_mask(comb, dilate_px=int(dilate_px))
-
-        def _preview_damage_mask(editor_val, mode_str: str, scratch_tone: str, auto_sens: float, dilate_px: int):
-            rgb, brush_m = _extract_editor_image_and_mask(editor_val)
-            if rgb is None:
-                raise gr.Error("Upload a damaged photo first!")
-            dmg_m = _build_damage_mask(rgb, brush_m, mode_str, scratch_tone, auto_sens, dilate_px)
-            pct = float((dmg_m > 127).mean() * 100.0)
-            overlay = render_damage_mask_overlay(rgb, dmg_m)
-            info = (
-                f"**Damage Mask Preview:** `{pct:.2f}%` of image marked (`{mode_str}`, dilation `{int(dilate_px)}px`)."
-                if pct > 0.0
-                else "**Damage Mask Preview:** `0.00%` marked — paint over creases/tears with the brush or pick Auto-Detect."
-            )
-            return overlay, info
-
-        preview_dmg_btn.click(
-            _preview_damage_mask,
-            inputs=[
-                repair_editor,
-                repair_mask_mode,
-                repair_scratch_tone,
-                repair_auto_sens,
-                repair_dilate_slider,
-            ],
-            outputs=[repair_mask_preview, repair_metrics_md],
-        )
-
-        @_gpu_decorator(duration=60)
-        def _run_damage_repair(
-            editor_val,
-            mode_str: str,
-            scratch_tone: str,
-            auto_sens: float,
-            dilate_px: int,
-            chain_stage1: bool,
-            preset_name: str,
-            s1_detail: float,
-        ):
-            rgb, brush_m = _extract_editor_image_and_mask(editor_val)
-            if rgb is None:
-                raise gr.Error("Upload a damaged photo first!")
-
-            if _is_zerogpu():
-                with _INFER_LOCK:
-                    inferencer.ensure_device("cuda")
-
-            cap_note = ""
-            if _is_hf_space():
-                max_side = int(os.environ.get("HF_SPACE_MAX_OUTPUT_SIDE", "2048") or 2048)
-                cur_max = max(rgb.shape[:2])
-                if max_side > 0 and cur_max > max_side:
-                    sc = float(max_side) / float(cur_max)
-                    nw = max(64, int(round(rgb.shape[1] * sc)))
-                    nh = max(64, int(round(rgb.shape[0] * sc)))
-                    rgb = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA)
-                    if brush_m is not None:
-                        brush_m = cv2.resize(brush_m, (nw, nh), interpolation=cv2.INTER_NEAREST)
-                    cap_note = f" *(resized to {nw}×{nh} for Space cap)*"
-
-            dmg_m = _build_damage_mask(rgb, brush_m, mode_str, scratch_tone, auto_sens, dilate_px)
-            pct = float((dmg_m > 127).mean() * 100.0)
-            if pct <= 0.0:
-                raise gr.Error(
-                    "Damage mask is empty! Paint over creases/tears on the photo with the brush, "
-                    "or switch Damage Mask Source to 'Auto-Detect Scratches & Creases'."
-                )
-
-            overlay = render_damage_mask_overlay(rgb, dmg_m)
-            t0 = time.perf_counter()
-            with _INFER_LOCK:
-                repaired_u8, backend_lbl = inferencer.repair_damage(
-                    image_rgb_u8=rgb,
-                    damage_mask_u8=dmg_m,
-                    dilate_px=0,  # already dilated in `_build_damage_mask`
-                    feather_px=2.0,
-                )
-                stage_note = "LaMa Only"
-                if bool(chain_stage1):
-                    vals = RESTORE_PRESETS.get(preset_name, [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0])
-                    act_spec = _format_sliders_to_action_spec(list(vals))
-                    repaired_u8, _, _ = inferencer.restore(
-                        image_rgb_u8=repaired_u8,
-                        action=act_spec,
-                        steps=1,
-                        fidelity_scale=1.0,
-                        detail_scale=float(s1_detail),
-                    )
-                    stage_note = f"LaMa + Stage-1 (d={float(s1_detail):.2f})"
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-
-            png_path = _save_temp_png(repaired_u8, prefix="repaired")
-            h, w = repaired_u8.shape[:2]
-            comp_payload = (rgb, repaired_u8) if has_image_slider else _make_side_by_side(rgb, repaired_u8)
-            info = (
-                f"**Backend:** `{backend_lbl}` &nbsp;|&nbsp; **Pipeline:** `{stage_note}` &nbsp;|&nbsp; "
-                f"**Resolution:** `{w}×{h}`{cap_note} &nbsp;|&nbsp; "
-                f"**Repaired Area:** `{pct:.2f}%` &nbsp;|&nbsp; **Latency:** `{dt_ms:.0f} ms`"
-            )
-            return comp_payload, repaired_u8, overlay, png_path, info
-
-        run_repair_btn.click(
-            _run_damage_repair,
-            inputs=[
-                repair_editor,
-                repair_mask_mode,
-                repair_scratch_tone,
-                repair_auto_sens,
-                repair_dilate_slider,
-                chain_stage1_chk,
-                repair_preset_dd,
-                repair_detail_slider,
-            ],
-            outputs=[
-                repair_compare_view,
-                repair_out_img,
-                repair_mask_preview,
-                repair_download_png,
-                repair_metrics_md,
-            ],
-        )
-
-        def _send_repaired_to_tab1(rep_np: Optional[np.ndarray]):
-            rep_rgb = _ensure_rgb_u8(rep_np)
-            if rep_rgb is None:
-                raise gr.Error("Run 'Repair Creases & Tears (LaMa)' first!")
-            return (
-                rep_rgb,
-                None,
-                None,
-                None,
-                None,
-                gr.update(value="Global (Whole Image)"),
-                gr.update(selected="tab_restore"),
-            )
-
-        send_repaired_to_tab1_btn.click(
-            _send_repaired_to_tab1,
-            inputs=[repair_out_img],
-            outputs=[
-                input_image,
-                click_xy_state,
-                extracted_mask_state,
-                clean_ref_state,
-                mask_preview_img,
-                mask_mode,
-                main_tabs,
-            ],
-        )
-
-        # ── Tab 3 Callbacks: Synthetic Degradation Test Lab ──
+        # ── Tab 2 Callbacks: Synthetic Degradation Test Lab ──
         def _on_synth_recipe(recipe_name: str):
             rec = SYNTH_RECIPES.get(recipe_name)
             if rec is None:

@@ -22,7 +22,6 @@ from config import Config
 from data.selective_dataset import SelectiveDegradationPipeline
 from models.controllable_restorer import ControllableRestorer
 from models.generative_refiner import GenerativeDetailRefiner
-from models.lama_inpainter import LaMaInpainter, detect_scratches_and_creases, dilate_damage_mask
 from utils.image_benchmark import run_single_image_benchmark
 from utils.semantic_mask import (
     build_spatial_action_overlay,
@@ -122,7 +121,6 @@ class ControllableInferencer:
 
         self.model.eval()
         self.refiner = GenerativeDetailRefiner(self.model)
-        self._lama_inpainter: Optional[LaMaInpainter] = None
         if feature_corrector_path and os.path.isfile(feature_corrector_path):
             self.load_feature_corrector(feature_corrector_path)
 
@@ -140,29 +138,7 @@ class ControllableInferencer:
                 self.refiner.restorer = self.model
                 if self.refiner.feature_corrector is not None:
                     self.refiner.feature_corrector = self.refiner.feature_corrector.to(self.device)
-            if self._lama_inpainter is not None:
-                self._lama_inpainter.ensure_device(self.device)
         return self.device
-
-    def repair_damage(
-        self,
-        image_rgb_u8: np.ndarray,
-        damage_mask_u8: np.ndarray,
-        dilate_px: int = 4,
-        feather_px: float = 2.0,
-        lama_model_path: Optional[str] = None,
-    ) -> Tuple[np.ndarray, str]:
-        """Repair physical creases, tears, and scratches with lazy-loaded Big-LaMa."""
-        req_path = (lama_model_path or "").strip() or None
-        if self._lama_inpainter is None or (req_path and req_path != self._lama_inpainter.model_path):
-            self._lama_inpainter = LaMaInpainter(model_path=req_path)
-        return self._lama_inpainter.inpaint(
-            rgb_u8=image_rgb_u8,
-            mask_u8=damage_mask_u8,
-            dilate_px=int(dilate_px),
-            feather_px=float(feather_px),
-            device=self.device,
-        )
 
     def load_feature_corrector(self, ckpt_path: str) -> str:
         """Load a trained UNetFeatureCorrector checkpoint (up_1 + up_2 in-space corrector)."""
@@ -276,41 +252,12 @@ class ControllableInferencer:
         skip_preserve: float = 0.0,
         supersample_2x: bool = False,
         unsharp_amount: float = 0.0,
-        damage_mask: Optional[np.ndarray] = None,
-        auto_scratch_sensitivity: float = 0.0,
-        auto_scratch_mode: str = "bright",
-        damage_dilate_px: int = 4,
-        lama_model_path: Optional[str] = None,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
         if abs(float(lens_distortion_k1)) > 1e-4:
             image_rgb_u8 = SelectiveDegradationPipeline.render_lens_distortion(
                 image_rgb_u8, k1=float(lens_distortion_k1)
             )
-
-        if damage_mask is not None or float(auto_scratch_sensitivity or 0.0) > 1e-4:
-            h_d, w_d = image_rgb_u8.shape[:2]
-            comb_dmg = np.zeros((h_d, w_d), dtype=np.uint8)
-            if damage_mask is not None:
-                m_in = dilate_damage_mask(damage_mask, dilate_px=0)
-                if m_in.shape[:2] != (h_d, w_d):
-                    m_in = cv2.resize(m_in, (w_d, h_d), interpolation=cv2.INTER_NEAREST)
-                comb_dmg = np.maximum(comb_dmg, m_in)
-            if float(auto_scratch_sensitivity or 0.0) > 1e-4:
-                auto_m = detect_scratches_and_creases(
-                    image_rgb_u8,
-                    sensitivity=float(auto_scratch_sensitivity),
-                    mode=str(auto_scratch_mode or "bright"),
-                    dilate_px=0,
-                )
-                comb_dmg = np.maximum(comb_dmg, auto_m)
-            if int(comb_dmg.max()) > 0:
-                image_rgb_u8, _ = self.repair_damage(
-                    image_rgb_u8=image_rgb_u8,
-                    damage_mask_u8=comb_dmg,
-                    dilate_px=int(damage_dilate_px),
-                    lama_model_path=lama_model_path,
-                )
 
         up_factor = max(1, int(upscale or 1))
         if up_factor > 1:
@@ -673,37 +620,6 @@ def main():
         default=0.0,
         help="Optional halo-clamped pixel unsharp polish in [0.0, 1.5] (best paired with --detail-scale 0.0)",
     )
-    parser.add_argument(
-        "--damage-mask",
-        type=str,
-        default=None,
-        help="Optional grayscale PNG mask of physical creases/tears/scratches to repair with Big-LaMa before Stage-1",
-    )
-    parser.add_argument(
-        "--auto-scratch",
-        type=float,
-        default=0.0,
-        help="Optional auto-detect thin scratches/creases sensitivity in [0.0, 1.0] (0=off, 0.5=balanced)",
-    )
-    parser.add_argument(
-        "--auto-scratch-mode",
-        type=str,
-        choices=["bright", "dark", "both"],
-        default="bright",
-        help="Scratch/crease tone for --auto-scratch (default: bright)",
-    )
-    parser.add_argument(
-        "--damage-dilate",
-        type=int,
-        default=4,
-        help="Dilation radius (px) around damage mask before Big-LaMa inpainting (default: 4)",
-    )
-    parser.add_argument(
-        "--lama-model",
-        type=str,
-        default=None,
-        help="Optional local path to big-lama.pt TorchScript checkpoint (auto-downloads from HF Hub if omitted)",
-    )
     parser.add_argument("--tile-size", type=int, default=None, help="Seamless tile size for 2K/4K photos (default: 512)")
     parser.add_argument("--tile-overlap", type=int, default=None, help="Overlap margin between tiles (default: 96)")
     parser.add_argument(
@@ -764,12 +680,6 @@ def main():
         )
         return
 
-    dmg_mask_u8 = None
-    if args.damage_mask:
-        dmg_mask_u8 = cv2.imread(args.damage_mask, cv2.IMREAD_GRAYSCALE)
-        if dmg_mask_u8 is None:
-            raise FileNotFoundError(f"Could not load damage mask: {args.damage_mask}")
-
     restored_u8, mask_2d, traj_u8 = inferencer.restore(
         image_rgb_u8=rgb_u8,
         action=args.action,
@@ -800,11 +710,6 @@ def main():
         skip_preserve=args.skip_preserve,
         supersample_2x=args.supersample_2x,
         unsharp_amount=args.unsharp,
-        damage_mask=dmg_mask_u8,
-        auto_scratch_sensitivity=args.auto_scratch,
-        auto_scratch_mode=args.auto_scratch_mode,
-        damage_dilate_px=args.damage_dilate,
-        lama_model_path=args.lama_model,
     )
 
     out_dir = Path(args.output_dir)

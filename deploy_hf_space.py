@@ -36,7 +36,6 @@ SPACE_RUNTIME_FILES: List[str] = [
     "models/controllable_restorer.py",
     "models/feature_corrector.py",
     "models/generative_refiner.py",
-    "models/lama_inpainter.py",
     "models/lora_layers.py",
     "models/semantic_encoder.py",
     "models/skip_vae.py",

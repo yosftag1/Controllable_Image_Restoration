@@ -1210,58 +1210,6 @@ def test_hf_space_deployment_offline():
     print("[PASS] Hugging Face Spaces ZeroGPU import hygiene, 8 examples & bundle staging verified.")
 
 
-def test_lama_damage_repair_offline():
-    """Verify auto-scratch detector, mask overlay, and offline LaMa fallback behavior."""
-    import importlib.util
-    import cv2
-    import numpy as np
-
-    lama_path = PROJECT_ROOT / "models" / "lama_inpainter.py"
-    spec = importlib.util.spec_from_file_location("_lama_offline_mod", str(lama_path))
-    lama_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(lama_mod)
-    LaMaInpainter = lama_mod.LaMaInpainter
-    detect_scratches_and_creases = lama_mod.detect_scratches_and_creases
-    dilate_damage_mask = lama_mod.dilate_damage_mask
-    render_damage_mask_overlay = lama_mod.render_damage_mask_overlay
-
-    # 1. Uniform blank image produces zero false-positive scratches
-    blank = np.full((128, 128, 3), 120, dtype=np.uint8)
-    m_blank = detect_scratches_and_creases(blank, sensitivity=0.6, mode="both")
-    assert m_blank.shape == (128, 128) and int(m_blank.max()) == 0, "Uniform image should have no scratches"
-
-    # 2. Synthetic bright white crease + dark crack are cleanly detected
-    img = blank.copy()
-    cv2.line(img, (16, 20), (110, 108), (245, 245, 245), 2)
-    m_bright = detect_scratches_and_creases(img, sensitivity=0.6, mode="bright", dilate_px=2)
-    assert int(m_bright.max()) == 255 and int((m_bright > 127).sum()) > 50
-
-    img_dark = blank.copy()
-    cv2.line(img_dark, (20, 100), (108, 22), (18, 18, 18), 2)
-    m_dark = detect_scratches_and_creases(img_dark, sensitivity=0.6, mode="dark", dilate_px=2)
-    assert int(m_dark.max()) == 255 and int((m_dark > 127).sum()) > 50
-
-    # 3. Mask overlay & dilation
-    m_dil = dilate_damage_mask(m_bright, dilate_px=3)
-    assert int((m_dil > 127).sum()) >= int((m_bright > 127).sum())
-    overlay = render_damage_mask_overlay(img, m_bright)
-    assert overlay.shape == img.shape and overlay.dtype == np.uint8
-
-    # 4. LaMaInpainter offline (allow_download=False): empty mask -> exact identity; crease mask -> repaired & untouched outside
-    inp = LaMaInpainter(allow_download=False)
-    ident, lbl0 = inp.inpaint(img, np.zeros((128, 128), dtype=np.uint8))
-    assert np.array_equal(ident, img) and "Identity" in lbl0
-
-    repaired, lbl1 = inp.inpaint(img, m_bright, dilate_px=0, feather_px=1.5)
-    assert "Fallback" in lbl1 and repaired.shape == img.shape
-    outside = m_bright == 0
-    assert np.array_equal(repaired[outside], img[outside]), "Pixels outside damage mask must remain untouched"
-    # Bright white crease (245) should move much closer to background (120)
-    assert float(np.abs(repaired[m_bright > 127].astype(np.float32) - 120.0).mean()) < 25.0
-
-    print("[PASS] Big-LaMa physical crease/tear detector, overlay & offline fallback verified.")
-
-
 if __name__ == "__main__":
     test_syntax_all_files()
     try:
@@ -1274,7 +1222,6 @@ if __name__ == "__main__":
         test_showcase_exporter_offline()
         test_profile_model_offline()
         test_hf_space_deployment_offline()
-        test_lama_damage_repair_offline()
     except ImportError as exc:
         print(f"[SKIP] NumPy/OpenCV check skipped in current env ({exc}).")
 
