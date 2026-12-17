@@ -31,6 +31,7 @@ import re
 import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import zipfile
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
@@ -48,6 +49,7 @@ from PIL import Image
 from config import Config
 from data.selective_dataset import SelectiveDegradationPipeline, render_text_overlay
 from evaluate_comprehensive import discover_all_paired_benchmarks
+from utils.calibration_profiles import resolve_simple_controls
 from utils.eval_metrics import (
     MetricSuite,
     compute_mae_u8,
@@ -85,14 +87,68 @@ ALL_MODALITIES: Tuple[str, ...] = (
 )
 
 _CATEGORY_KEYWORDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
-    ("people", ("people", "person", "portrait", "face", "human", "pedestrian", "crowd", "woman", "man", "child", "hide")),
-    ("animals", ("animal", "wildlife", "bird", "macaw", "dog", "cat", "fox", "deer", "horse", "lion", "tiger", "fish", "pet", "insect", "monkey", "macaque")),
-    ("night", ("night", "dark", "neon", "lowlight", "low_light", "realblur", "dusk", "twilight", "midnight")),
-    ("text", ("text", "sign", "ocr", "book", "doc", "storefront", "billboard", "poster", "street_sign")),
-    ("cities", ("city", "cities", "urban", "building", "street", "arch", "architecture", "bridge", "tower", "downtown", "village", "gopro")),
-    ("landscapes", ("landscape", "mountain", "sunset", "sunrise", "valley", "lake", "ocean", "sea", "beach", "coast", "sky", "water", "desert", "canyon")),
-    ("nature", ("nature", "plant", "grass", "forest", "flower", "leaf", "leaves", "tree", "botanical", "macro", "garden", "moss", "wood")),
+    ("people", ("people", "person", "portrait", "face", "human", "pedestrian", "crowd", "woman", "man", "child", "hide", "freckles")),
+    ("animals", ("animal", "wildlife", "bird", "macaw", "dog", "cat", "fox", "deer", "horse", "lion", "tiger", "fish", "pet", "insect", "monkey", "macaque", "owl", "panda", "wolf", "kingfisher", "parrot", "peacock")),
+    ("night", ("night", "dark", "neon", "lowlight", "low_light", "realblur", "dusk", "twilight", "midnight", "aurora", "milky", "shibuya")),
+    ("text", ("text", "sign", "ocr", "book", "doc", "storefront", "billboard", "poster", "street_sign", "marquee", "cinema", "theater", "diner", "cafe")),
+    ("cities", ("city", "cities", "urban", "building", "street", "arch", "architecture", "bridge", "tower", "downtown", "village", "gopro", "venice", "library", "havana", "vintage_car")),
+    ("landscapes", ("landscape", "mountain", "sunset", "sunrise", "valley", "lake", "ocean", "sea", "beach", "coast", "sky", "water", "desert", "canyon", "dune", "lofoten", "fjord")),
+    ("nature", ("nature", "plant", "grass", "forest", "flower", "leaf", "leaves", "tree", "botanical", "macro", "garden", "moss", "wood", "sakura", "cherry", "bamboo")),
 )
+
+_SHOWCASE_CAT_TO_PROFILE: Dict[str, str] = {
+    "text": "text_signage",
+    "people": "portraits",
+    "animals": "wildlife_fur",
+    "nature": "nature_landscape",
+    "landscapes": "nature_landscape",
+    "cities": "cities_architecture",
+    "night": "night_lowlight",
+    "general": "general",
+}
+
+
+def _calibrated_restore_kwargs(
+    cat: str,
+    severity: str,
+    action_spec: str,
+    upscale: int,
+    has_corrector: bool,
+    is_tone_only: bool = False,
+) -> Dict[str, Any]:
+    """Resolve human-calibrated 1.5x/2.0x SS, pre-denoise, detail_scale & Stage-2 settings."""
+    case_k = _SHOWCASE_CAT_TO_PROFILE.get(str(cat or "general").lower(), "general")
+    prob_k = "tone_only" if is_tone_only else ("upscale_2x" if int(upscale) > 1 else "auto_clean")
+    cfg = resolve_simple_controls(
+        case_key=case_k,
+        problem_key=prob_k,
+        severity=severity,
+        detail_pct=None,
+        strength_pct=100.0,
+        fast_mode=False,
+        has_feature_corrector=has_corrector,
+    )
+    has_denoise = "denoise" in str(action_spec or "").lower() or str(action_spec or "").strip().lower() == "all"
+    kw: Dict[str, Any] = {
+        "detail_scale": float(cfg["detail_scale"]),
+        "steps": int(cfg["steps"]),
+        "step_mode": str(cfg["step_mode"]),
+        "skip_preserve": float(cfg["skip_preserve"]),
+        "unsharp_amount": float(cfg["unsharp_amount"]),
+        "supersample_scale": 1.0 if int(upscale) > 1 else float(cfg["supersample_scale"]),
+        "supersample_2x": bool(int(upscale) == 1 and float(cfg["supersample_scale"]) >= 1.99),
+        "pre_denoise_1x": bool(cfg["pre_denoise_1x"] and has_denoise),
+    }
+    if float(cfg["gen_refine_strength"]) > 1e-4 and has_corrector:
+        kw.update(
+            {
+                "gen_refine_strength": float(cfg["gen_refine_strength"]),
+                "structure_lock": float(cfg["gen_structure_lock"]),
+                "gen_steps": int(cfg["gen_refine_steps"]),
+                "corrector_strength": float(cfg["gen_corrector_strength"]),
+            }
+        )
+    return kw
 
 # -----------------------------------------------------------------------------
 # Modality Definitions
@@ -211,7 +267,7 @@ COMPOUND_SHOWCASE_PRESETS: List[Dict[str, Any]] = [
         "name": "mild_everyday",
         "title": "Everyday Snapshot Polish (Mild Noise + Mild JPEG + Softness)",
         "state": {"denoise": 0.35, "deartifact": 0.40, "super_resolution": 0.40},
-        "action": "all",
+        "action": "denoise=1.0,deartifact=1.0,super_resolution=1.0",
         "preferred_cats": ("people", "animals", "nature", "cities"),
     },
 ]
@@ -618,10 +674,12 @@ class ShowcaseRunner:
         s2_lock: float = 0.75,
         s2_guidance: float = 0.25,
         s2_corrector_strength: float = 0.85,
+        use_calibrated: bool = False,
     ):
         self.inferencer = inferencer
         self.config = config or (inferencer.config if inferencer is not None else Config())
         self.custom_fn = custom_fn
+        self.use_calibrated = bool(use_calibrated)
         self.has_feature_corrector = (
             bool(inferencer.refiner.feature_corrector is not None)
             if inferencer is not None
@@ -660,6 +718,7 @@ class ShowcaseRunner:
         supersample_2x: bool = False,
         unsharp_amount: float = 0.0,
         supersample_scale: float = 1.0,
+        pre_denoise_1x: bool = False,
     ) -> Tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         if self.custom_fn is not None:
@@ -683,6 +742,7 @@ class ShowcaseRunner:
                 "supersample_2x": bool(supersample_2x),
                 "unsharp_amount": float(unsharp_amount),
                 "supersample_scale": float(supersample_scale),
+                "pre_denoise_1x": bool(pre_denoise_1x),
             }
             sig = inspect.signature(self.custom_fn)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -719,6 +779,7 @@ class ShowcaseRunner:
             supersample_2x=bool(supersample_2x),
             unsharp_amount=float(unsharp_amount),
             supersample_scale=float(supersample_scale),
+            pre_denoise_1x=bool(pre_denoise_1x),
         )
         return out, (time.perf_counter() - t0) * 1000.0
 
@@ -825,79 +886,101 @@ def export_single_modality(
     save_previews: bool,
     seed: int,
     debug: bool,
+    scenes_per_regime: int = 1,
 ) -> List[Dict[str, Any]]:
     cases: List[Dict[str, Any]] = []
     cursor: Dict[str, int] = {}
     regimes = SINGLE_SHOWCASE_REGIMES[:3] if debug else SINGLE_SHOWCASE_REGIMES
+    n_per = 1 if debug else max(1, int(scenes_per_regime or 1))
 
     for r_idx, reg in enumerate(regimes):
-        picked = _pick_scene_for_prefs(scenes_by_cat, reg["preferred_cats"], cursor)
-        if picked is None:
-            continue
-        cat, stem, clean_base = picked
-        rng = np.random.default_rng(seed + 100 + r_idx * 17)
-        clean_u8 = render_text_overlay(clean_base, rng=rng) if reg.get("render_text") else clean_base
-        deg_u8, _, _ = _apply_degradation_state(pipeline, clean_u8, reg["state"], rng, overrides=reg)
-
-        case_id = _sanitize_id(f"{cat}__{stem}__{reg['name']}")
-        case_dir = out_root / "images" / "single" / case_id
-        img_paths: Dict[str, str] = {
-            "input": _save_showcase_image(deg_u8, case_dir / "input", out_root, save_png=save_png),
-            "gt": _save_showcase_image(clean_u8, case_dir / "gt", out_root, save_png=save_png),
-        }
-        var_metrics: Dict[str, Dict[str, Any]] = {
-            "input": _eval_variant_metrics(metrics, deg_u8, clean_u8, deg_u8, 0.0, compute_nr=True),
-        }
-        panels = [("Input", deg_u8, *_fmt_panel_footer(var_metrics["input"]))]
-
-        s1_bal, rt1 = runner.restore(deg_u8, action=reg["action"], detail_scale=0.65)
-        img_paths["stage1_d065"] = _save_showcase_image(s1_bal, case_dir / "stage1_d065", out_root, save_png=save_png)
-        var_metrics["stage1_d065"] = _eval_variant_metrics(metrics, s1_bal, clean_u8, deg_u8, rt1)
-        panels.append(("Stage-1 (d=0.65)", s1_bal, *_fmt_panel_footer(var_metrics["stage1_d065"])))
-
-        if reg.get("is_detail"):
-            s1_det, rt2 = runner.restore(deg_u8, action=reg["action"], detail_scale=1.0)
-            img_paths["stage1_d100"] = _save_showcase_image(s1_det, case_dir / "stage1_d100", out_root, save_png=save_png)
-            var_metrics["stage1_d100"] = _eval_variant_metrics(metrics, s1_det, clean_u8, deg_u8, rt2)
-            panels.append(("Stage-1 (d=1.0)", s1_det, *_fmt_panel_footer(var_metrics["stage1_d100"])))
-
-            if runner.has_feature_corrector:
-                s2_c, rt3 = runner.restore(
-                    deg_u8,
-                    action=reg["action"],
-                    detail_scale=0.65,
-                    **runner.s2_kwargs,
-                )
-                img_paths["stage2_corr"] = _save_showcase_image(s2_c, case_dir / "stage2_corr", out_root, save_png=save_png)
-                var_metrics["stage2_corr"] = _eval_variant_metrics(metrics, s2_c, clean_u8, deg_u8, rt3)
-                panels.append(("Stage-2 +Corrector", s2_c, *_fmt_panel_footer(var_metrics["stage2_corr"])))
-
-        panels.append(("Ground Truth", clean_u8, "Reference", ""))
-        preview_rel = None
-        if save_previews:
-            sheet = render_comparison_grid(
-                title=f"[Single | {cat}] {reg['title']} ({stem})",
-                panels=panels,
-                include_zoom=True,
-                zoom_ref_u8=clean_u8,
+        is_tone = reg["name"].startswith("exposure_") or reg["name"].startswith("warmth_")
+        for rep_idx in range(n_per):
+            picked = _pick_scene_for_prefs(scenes_by_cat, reg["preferred_cats"], cursor)
+            if picked is None:
+                continue
+            cat, stem, clean_base = picked
+            rng = np.random.default_rng(seed + 100 + r_idx * 17 + rep_idx * 101)
+            clean_u8 = (
+                render_text_overlay(clean_base, rng=rng)
+                if (reg.get("render_text") and cat != "text")
+                else clean_base
             )
-            preview_rel = _save_preview_png(sheet, out_root / "previews" / "single" / f"{case_id}_sheet.png", out_root)
+            deg_u8, _, _ = _apply_degradation_state(pipeline, clean_u8, reg["state"], rng, overrides=reg)
 
-        cases.append(
-            {
-                "case_id": case_id,
-                "modality": "single",
-                "category": cat,
-                "sub_regime": reg["name"],
-                "title": reg["title"],
-                "action": reg["action"],
-                "width": int(clean_u8.shape[1]),
-                "height": int(clean_u8.shape[0]),
-                "images": img_paths,
-                "preview_sheet": preview_rel,
-                "metrics": var_metrics,
+            case_id = _sanitize_id(f"{cat}__{stem}__{reg['name']}")
+            case_dir = out_root / "images" / "single" / case_id
+            img_paths: Dict[str, str] = {
+                "input": _save_showcase_image(deg_u8, case_dir / "input", out_root, save_png=save_png),
+                "gt": _save_showcase_image(clean_u8, case_dir / "gt", out_root, save_png=save_png),
             }
-        )
+            var_metrics: Dict[str, Dict[str, Any]] = {
+                "input": _eval_variant_metrics(metrics, deg_u8, clean_u8, deg_u8, 0.0, compute_nr=True),
+            }
+            panels = [("Input", deg_u8, *_fmt_panel_footer(var_metrics["input"]))]
+
+            s1_bal, rt1 = runner.restore(deg_u8, action=reg["action"], detail_scale=0.65)
+            img_paths["stage1_d065"] = _save_showcase_image(s1_bal, case_dir / "stage1_d065", out_root, save_png=save_png)
+            var_metrics["stage1_d065"] = _eval_variant_metrics(metrics, s1_bal, clean_u8, deg_u8, rt1)
+            panels.append(("Stage-1 (1x d=0.65)", s1_bal, *_fmt_panel_footer(var_metrics["stage1_d065"])))
+
+            if runner.use_calibrated:
+                cal_kw = _calibrated_restore_kwargs(
+                    cat=cat,
+                    severity="medium",
+                    action_spec=reg["action"],
+                    upscale=1,
+                    has_corrector=runner.has_feature_corrector,
+                    is_tone_only=is_tone,
+                )
+                s1_cal, rt_cal = runner.restore(deg_u8, action=reg["action"], **cal_kw)
+                img_paths["calibrated"] = _save_showcase_image(s1_cal, case_dir / "calibrated", out_root, save_png=save_png)
+                var_metrics["calibrated"] = _eval_variant_metrics(metrics, s1_cal, clean_u8, deg_u8, rt_cal)
+                panels.append(("Calibrated (SS)", s1_cal, *_fmt_panel_footer(var_metrics["calibrated"])))
+
+            if reg.get("is_detail"):
+                s1_det, rt2 = runner.restore(deg_u8, action=reg["action"], detail_scale=1.0)
+                img_paths["stage1_d100"] = _save_showcase_image(s1_det, case_dir / "stage1_d100", out_root, save_png=save_png)
+                var_metrics["stage1_d100"] = _eval_variant_metrics(metrics, s1_det, clean_u8, deg_u8, rt2)
+                panels.append(("Stage-1 (1x d=1.0)", s1_det, *_fmt_panel_footer(var_metrics["stage1_d100"])))
+
+                if runner.has_feature_corrector:
+                    s2_c, rt3 = runner.restore(
+                        deg_u8,
+                        action=reg["action"],
+                        detail_scale=0.65,
+                        **runner.s2_kwargs,
+                    )
+                    img_paths["stage2_corr"] = _save_showcase_image(s2_c, case_dir / "stage2_corr", out_root, save_png=save_png)
+                    var_metrics["stage2_corr"] = _eval_variant_metrics(metrics, s2_c, clean_u8, deg_u8, rt3)
+                    panels.append(("Stage-2 +Corrector", s2_c, *_fmt_panel_footer(var_metrics["stage2_corr"])))
+
+            panels.append(("Ground Truth", clean_u8, "Reference", ""))
+            preview_rel = None
+            if save_previews:
+                sheet = render_comparison_grid(
+                    title=f"[Single | {cat}] {reg['title']} ({stem})",
+                    panels=panels,
+                    include_zoom=True,
+                    zoom_ref_u8=clean_u8,
+                )
+                preview_rel = _save_preview_png(sheet, out_root / "previews" / "single" / f"{case_id}_sheet.png", out_root)
+
+            cases.append(
+                {
+                    "case_id": case_id,
+                    "modality": "single",
+                    "category": cat,
+                    "sub_regime": reg["name"],
+                    "title": reg["title"],
+                    "action": reg["action"],
+                    "width": int(clean_u8.shape[1]),
+                    "height": int(clean_u8.shape[0]),
+                    "images": img_paths,
+                    "preview_sheet": preview_rel,
+                    "metrics": var_metrics,
+                }
+            )
     return cases
 
 
@@ -938,6 +1021,19 @@ def export_upscale_modality(
         img_paths["stage1_2x"] = _save_showcase_image(s1_2x, case_dir / "stage1_2x", out_root, save_png=save_png)
         var_metrics["stage1_2x"] = _eval_variant_metrics(metrics, s1_2x, hr_gt, bicubic, rt1)
         panels.append(("Stage-1 2x SR", s1_2x, *_fmt_panel_footer(var_metrics["stage1_2x"])))
+
+        if runner.use_calibrated:
+            cal_kw = _calibrated_restore_kwargs(
+                cat=cat,
+                severity="sr2x",
+                action_spec=act,
+                upscale=2,
+                has_corrector=runner.has_feature_corrector,
+            )
+            cal_2x, rt_c = runner.restore(lr_in, action=act, upscale=2, **cal_kw)
+            img_paths["calibrated_2x"] = _save_showcase_image(cal_2x, case_dir / "calibrated_2x", out_root, save_png=save_png)
+            var_metrics["calibrated_2x"] = _eval_variant_metrics(metrics, cal_2x, hr_gt, bicubic, rt_c)
+            panels.append(("Calibrated 2x SR", cal_2x, *_fmt_panel_footer(var_metrics["calibrated_2x"])))
 
         if runner.has_feature_corrector:
             s2_2x, rt2 = runner.restore(
@@ -990,77 +1086,94 @@ def export_compound_modality(
     save_previews: bool,
     seed: int,
     debug: bool,
+    scenes_per_regime: int = 1,
 ) -> List[Dict[str, Any]]:
     cases: List[Dict[str, Any]] = []
     cursor: Dict[str, int] = {}
     presets = COMPOUND_SHOWCASE_PRESETS[:2] if debug else COMPOUND_SHOWCASE_PRESETS
+    n_per = 1 if debug else max(1, int(scenes_per_regime or 1))
 
     for p_idx, preset in enumerate(presets):
-        picked = _pick_scene_for_prefs(scenes_by_cat, preset["preferred_cats"], cursor)
-        if picked is None:
-            continue
-        cat, stem, clean_u8 = picked
-        rng = np.random.default_rng(seed + 300 + p_idx * 23)
-        deg_u8, _, _ = _apply_degradation_state(pipeline, clean_u8, preset["state"], rng)
+        sev_label = "mild" if preset["name"] == "mild_everyday" else "heavy"
+        for rep_idx in range(n_per):
+            picked = _pick_scene_for_prefs(scenes_by_cat, preset["preferred_cats"], cursor)
+            if picked is None:
+                continue
+            cat, stem, clean_u8 = picked
+            rng = np.random.default_rng(seed + 300 + p_idx * 23 + rep_idx * 107)
+            deg_u8, _, _ = _apply_degradation_state(pipeline, clean_u8, preset["state"], rng)
 
-        case_id = _sanitize_id(f"{cat}__{stem}__{preset['name']}")
-        case_dir = out_root / "images" / "compound" / case_id
-        img_paths = {
-            "input": _save_showcase_image(deg_u8, case_dir / "input", out_root, save_png=save_png),
-            "gt": _save_showcase_image(clean_u8, case_dir / "gt", out_root, save_png=save_png),
-        }
-        var_metrics = {
-            "input": _eval_variant_metrics(metrics, deg_u8, clean_u8, deg_u8, 0.0),
-        }
-        panels = [("Compound Input", deg_u8, *_fmt_panel_footer(var_metrics["input"]))]
-
-        s1_bal, rt1 = runner.restore(deg_u8, action=preset["action"], detail_scale=0.65)
-        img_paths["stage1_d065"] = _save_showcase_image(s1_bal, case_dir / "stage1_d065", out_root, save_png=save_png)
-        var_metrics["stage1_d065"] = _eval_variant_metrics(metrics, s1_bal, clean_u8, deg_u8, rt1)
-        panels.append(("Stage-1 (d=0.65)", s1_bal, *_fmt_panel_footer(var_metrics["stage1_d065"])))
-
-        s1_det, rt2 = runner.restore(deg_u8, action=preset["action"], detail_scale=1.0)
-        img_paths["stage1_d100"] = _save_showcase_image(s1_det, case_dir / "stage1_d100", out_root, save_png=save_png)
-        var_metrics["stage1_d100"] = _eval_variant_metrics(metrics, s1_det, clean_u8, deg_u8, rt2)
-        panels.append(("Stage-1 (d=1.0)", s1_det, *_fmt_panel_footer(var_metrics["stage1_d100"])))
-
-        if runner.has_feature_corrector:
-            s2_c, rt3 = runner.restore(
-                deg_u8,
-                action=preset["action"],
-                detail_scale=0.65,
-                **runner.s2_kwargs,
-            )
-            img_paths["stage2_corr"] = _save_showcase_image(s2_c, case_dir / "stage2_corr", out_root, save_png=save_png)
-            var_metrics["stage2_corr"] = _eval_variant_metrics(metrics, s2_c, clean_u8, deg_u8, rt3)
-            panels.append(("Stage-2 +Corrector", s2_c, *_fmt_panel_footer(var_metrics["stage2_corr"])))
-
-        panels.append(("Ground Truth", clean_u8, "Reference", ""))
-        preview_rel = None
-        if save_previews:
-            sheet = render_comparison_grid(
-                title=f"[Compound | {cat}] {preset['title']} ({stem})",
-                panels=panels,
-                include_zoom=True,
-                zoom_ref_u8=clean_u8,
-            )
-            preview_rel = _save_preview_png(sheet, out_root / "previews" / "compound" / f"{case_id}_sheet.png", out_root)
-
-        cases.append(
-            {
-                "case_id": case_id,
-                "modality": "compound",
-                "category": cat,
-                "sub_regime": preset["name"],
-                "title": preset["title"],
-                "action": preset["action"],
-                "width": int(clean_u8.shape[1]),
-                "height": int(clean_u8.shape[0]),
-                "images": img_paths,
-                "preview_sheet": preview_rel,
-                "metrics": var_metrics,
+            case_id = _sanitize_id(f"{cat}__{stem}__{preset['name']}")
+            case_dir = out_root / "images" / "compound" / case_id
+            img_paths = {
+                "input": _save_showcase_image(deg_u8, case_dir / "input", out_root, save_png=save_png),
+                "gt": _save_showcase_image(clean_u8, case_dir / "gt", out_root, save_png=save_png),
             }
-        )
+            var_metrics = {
+                "input": _eval_variant_metrics(metrics, deg_u8, clean_u8, deg_u8, 0.0),
+            }
+            panels = [("Compound Input", deg_u8, *_fmt_panel_footer(var_metrics["input"]))]
+
+            s1_bal, rt1 = runner.restore(deg_u8, action=preset["action"], detail_scale=0.65)
+            img_paths["stage1_d065"] = _save_showcase_image(s1_bal, case_dir / "stage1_d065", out_root, save_png=save_png)
+            var_metrics["stage1_d065"] = _eval_variant_metrics(metrics, s1_bal, clean_u8, deg_u8, rt1)
+            panels.append(("Stage-1 (1x d=0.65)", s1_bal, *_fmt_panel_footer(var_metrics["stage1_d065"])))
+
+            if runner.use_calibrated:
+                cal_kw = _calibrated_restore_kwargs(
+                    cat=cat,
+                    severity=sev_label,
+                    action_spec=preset["action"],
+                    upscale=1,
+                    has_corrector=runner.has_feature_corrector,
+                )
+                s1_cal, rt_cal = runner.restore(deg_u8, action=preset["action"], **cal_kw)
+                img_paths["calibrated"] = _save_showcase_image(s1_cal, case_dir / "calibrated", out_root, save_png=save_png)
+                var_metrics["calibrated"] = _eval_variant_metrics(metrics, s1_cal, clean_u8, deg_u8, rt_cal)
+                panels.append(("Calibrated (SS)", s1_cal, *_fmt_panel_footer(var_metrics["calibrated"])))
+
+            s1_det, rt2 = runner.restore(deg_u8, action=preset["action"], detail_scale=1.0)
+            img_paths["stage1_d100"] = _save_showcase_image(s1_det, case_dir / "stage1_d100", out_root, save_png=save_png)
+            var_metrics["stage1_d100"] = _eval_variant_metrics(metrics, s1_det, clean_u8, deg_u8, rt2)
+            panels.append(("Stage-1 (1x d=1.0)", s1_det, *_fmt_panel_footer(var_metrics["stage1_d100"])))
+
+            if runner.has_feature_corrector:
+                s2_c, rt3 = runner.restore(
+                    deg_u8,
+                    action=preset["action"],
+                    detail_scale=0.65,
+                    **runner.s2_kwargs,
+                )
+                img_paths["stage2_corr"] = _save_showcase_image(s2_c, case_dir / "stage2_corr", out_root, save_png=save_png)
+                var_metrics["stage2_corr"] = _eval_variant_metrics(metrics, s2_c, clean_u8, deg_u8, rt3)
+                panels.append(("Stage-2 +Corrector", s2_c, *_fmt_panel_footer(var_metrics["stage2_corr"])))
+
+            panels.append(("Ground Truth", clean_u8, "Reference", ""))
+            preview_rel = None
+            if save_previews:
+                sheet = render_comparison_grid(
+                    title=f"[Compound | {cat}] {preset['title']} ({stem})",
+                    panels=panels,
+                    include_zoom=True,
+                    zoom_ref_u8=clean_u8,
+                )
+                preview_rel = _save_preview_png(sheet, out_root / "previews" / "compound" / f"{case_id}_sheet.png", out_root)
+
+            cases.append(
+                {
+                    "case_id": case_id,
+                    "modality": "compound",
+                    "category": cat,
+                    "sub_regime": preset["name"],
+                    "title": preset["title"],
+                    "action": preset["action"],
+                    "width": int(clean_u8.shape[1]),
+                    "height": int(clean_u8.shape[0]),
+                    "images": img_paths,
+                    "preview_sheet": preview_rel,
+                    "metrics": var_metrics,
+                }
+            )
     return cases
 
 
@@ -1327,8 +1440,23 @@ def export_spatial_modality(
             mask_2d[:, : w // 2] = 1.0
             overlay_u8 = render_mask_overlay_preview(deg_u8, mask_2d, point_xy=None)
 
+        spa_kw: Dict[str, Any] = {"detail_scale": 0.65}
+        if runner.use_calibrated:
+            cal_kw = _calibrated_restore_kwargs(
+                cat=cat,
+                severity="medium",
+                action_spec=fg_act,
+                upscale=1,
+                has_corrector=False,
+            )
+            spa_kw = {
+                "detail_scale": cal_kw["detail_scale"],
+                "supersample_scale": min(1.5, float(cal_kw["supersample_scale"])),
+                "pre_denoise_1x": bool(cal_kw["pre_denoise_1x"]),
+                "skip_preserve": float(cal_kw["skip_preserve"]),
+            }
         restored_u8, rt_ms = runner.restore(
-            deg_u8, action=fg_act, bg_action=bg_act, mask_2d=mask_2d, detail_scale=0.65
+            deg_u8, action=fg_act, bg_action=bg_act, mask_2d=mask_2d, **spa_kw
         )
         diff_u8 = render_diff_heatmap(restored_u8, deg_u8, amplify=4.0)
         mm = compute_masked_metrics(restored_u8, clean_u8, deg_u8, mask_2d)
@@ -1416,10 +1544,19 @@ def export_ablation_modality(
         variants: List[Tuple[str, str, Dict[str, Any]]] = [
             ("raw_sdturbo_bypass", "Raw SD-Turbo", dict(detail_scale=0.0, gen_refine_strength=0.50, gen_steps=2, structure_lock=0.55, pnp_lock=0.0, corrector_strength=0.0, bypass_trained=True)),
             ("stage1_d000", "Stage-1 (d=0.0)", dict(detail_scale=0.0)),
-            ("stage1_d065", "Stage-1 (d=0.65)", dict(detail_scale=0.65)),
-            ("stage1_d100", "Stage-1 (d=1.0)", dict(detail_scale=1.0)),
+            ("stage1_d065", "Stage-1 (1x d=0.65)", dict(detail_scale=0.65)),
+            ("stage1_d100", "Stage-1 (1x d=1.0)", dict(detail_scale=1.0)),
             ("stage2_vanilla", "S2 Vanilla", dict(detail_scale=0.65, **s2_van_kw)),
         ]
+        if runner.use_calibrated:
+            cal_kw = _calibrated_restore_kwargs(
+                cat=cat,
+                severity="medium",
+                action_spec=act,
+                upscale=1,
+                has_corrector=runner.has_feature_corrector,
+            )
+            variants.append(("calibrated", "Calibrated (SS)", cal_kw))
         if runner.has_feature_corrector:
             variants.append(
                 ("stage2_corr", "S2 +Corrector", dict(detail_scale=0.65, **runner.s2_kwargs))
@@ -1525,7 +1662,20 @@ def export_paired_modality(
             s1_det, rt2 = runner.restore(deg_u8, action=pair_act, detail_scale=1.0)
             img_paths["stage1_d100"] = _save_showcase_image(s1_det, case_dir / "stage1_d100", out_root, save_png=save_png)
             var_metrics["stage1_d100"] = _eval_variant_metrics(metrics, s1_det, gt_u8, deg_u8, rt2)
-            panels.append(("Stage-1 (d=1.0)", s1_det, *_fmt_panel_footer(var_metrics["stage1_d100"])))
+            panels.append(("Stage-1 (1x d=1.0)", s1_det, *_fmt_panel_footer(var_metrics["stage1_d100"])))
+
+            if runner.use_calibrated:
+                cal_kw = _calibrated_restore_kwargs(
+                    cat=cat,
+                    severity="medium",
+                    action_spec=pair_act,
+                    upscale=1,
+                    has_corrector=runner.has_feature_corrector,
+                )
+                s1_cal, rt_cal = runner.restore(deg_u8, action=pair_act, **cal_kw)
+                img_paths["calibrated"] = _save_showcase_image(s1_cal, case_dir / "calibrated", out_root, save_png=save_png)
+                var_metrics["calibrated"] = _eval_variant_metrics(metrics, s1_cal, gt_u8, deg_u8, rt_cal)
+                panels.append(("Calibrated (SS)", s1_cal, *_fmt_panel_footer(var_metrics["calibrated"])))
 
             if runner.has_feature_corrector:
                 s2_c, rt3 = runner.restore(
@@ -1597,7 +1747,20 @@ def export_wild_modality(
         s1_all, rt1 = runner.restore(rgb_u8, action="all", detail_scale=0.65)
         img_paths["stage1_all"] = _save_showcase_image(s1_all, case_dir / "stage1_all", out_root, save_png=save_png)
         var_metrics["stage1_all"] = _eval_variant_metrics(metrics, s1_all, None, rgb_u8, rt1, compute_nr=True)
-        panels.append(("Stage-1 All (d=0.65)", s1_all, *_fmt_panel_footer(var_metrics["stage1_all"])))
+        panels.append(("Stage-1 All (1x d=0.65)", s1_all, *_fmt_panel_footer(var_metrics["stage1_all"])))
+
+        if runner.use_calibrated:
+            cal_kw = _calibrated_restore_kwargs(
+                cat=cat,
+                severity="medium",
+                action_spec="denoise=1.0,deartifact=1.0,super_resolution=1.0",
+                upscale=1,
+                has_corrector=runner.has_feature_corrector,
+            )
+            s1_cal, rt_cal = runner.restore(rgb_u8, action="denoise=1.0,deartifact=1.0,super_resolution=1.0", **cal_kw)
+            img_paths["calibrated"] = _save_showcase_image(s1_cal, case_dir / "calibrated", out_root, save_png=save_png)
+            var_metrics["calibrated"] = _eval_variant_metrics(metrics, s1_cal, None, rgb_u8, rt_cal, compute_nr=True)
+            panels.append(("Calibrated (SS)", s1_cal, *_fmt_panel_footer(var_metrics["calibrated"])))
 
         sr_in = _resize_for_showcase(rgb_u8, max_side=max(128, eval_size // 2), mult=8)
         s1_2x, rt2 = runner.restore(sr_in, action="super_resolution=1.0,deartifact=0.4", detail_scale=0.65, upscale=2)
@@ -1694,6 +1857,225 @@ def write_gallery_markdown(gallery_path: Path, manifest: Dict[str, Any]) -> Path
     return gallery_path
 
 
+_BROWSE_HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Showcase Gallery Picker — Controllable Image Restoration</title>
+  <style>
+    :root { --bg:#fff; --band:#f6f7f9; --bdr:#dfe3e8; --txt:#1c1f23; --mut:#5c6570; --acc:#1d5fa7; --ok:#15803d; --okbg:#dcfce7; --rm:#b91c1c; --rmbg:#fee2e2; --hero:#6d28d9; --herobg:#ede9fe; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; color:var(--txt); background:var(--bg); font-size:14px; }
+    header { position:sticky; top:0; z-index:20; background:#fff; border-bottom:1px solid var(--bdr); padding:10px 18px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }
+    .pill { font-size:12px; font-weight:600; background:var(--band); border:1px solid var(--bdr); border-radius:999px; padding:3px 10px; color:var(--mut); }
+    .btn { padding:6px 12px; border:1px solid var(--bdr); border-radius:5px; background:#fff; font-weight:600; font-size:12.5px; cursor:pointer; }
+    .btn:hover { background:var(--band); }
+    .btn-primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+    .bar { background:var(--band); border-bottom:1px solid var(--bdr); padding:8px 18px; display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+    .chip { padding:4px 10px; border-radius:999px; border:1px solid var(--bdr); background:#fff; font-size:12px; cursor:pointer; }
+    .chip.active { background:var(--txt); border-color:var(--txt); color:#fff; }
+    main { max-width:1280px; margin:0 auto; padding:14px 18px 40px; }
+    .head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; }
+    .controls { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:8px 12px; background:var(--band); border:1px solid var(--bdr); border-radius:6px; margin-bottom:10px; }
+    .ba { position:relative; max-width:820px; margin:0 auto; overflow:hidden; border-radius:6px; border:1px solid var(--bdr); background:#111; user-select:none; touch-action:none; cursor:ew-resize; }
+    .ba img { display:block; width:100%; max-height:540px; object-fit:contain; pointer-events:none; }
+    .ba .after { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+    .ba-line { position:absolute; top:0; bottom:0; width:2px; background:#fff; box-shadow:0 0 4px rgba(0,0,0,.6); pointer-events:none; }
+    .ba-hdl { position:absolute; top:50%; transform:translate(-50%,-50%); width:30px; height:30px; border-radius:50%; background:#fff; border:1px solid #888; display:flex; align-items:center; justify-content:center; font-weight:700; pointer-events:none; }
+    .ba-lbl { position:absolute; top:10px; padding:3px 8px; border-radius:4px; font-size:11.5px; font-weight:600; background:rgba(15,20,26,.78); color:#fff; pointer-events:none; }
+    .ba-lbl.l { left:10px; } .ba-lbl.r { right:10px; }
+    .votes { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:12px auto; max-width:820px; }
+    .vbtn { padding:7px 14px; border-radius:6px; border:1.5px solid var(--bdr); background:#fff; font-weight:700; cursor:pointer; }
+    .vbtn.keep.active { background:var(--okbg); border-color:var(--ok); color:var(--ok); }
+    .vbtn.hero.active { background:var(--herobg); border-color:var(--hero); color:var(--hero); }
+    .vbtn.drop.active { background:var(--rmbg); border-color:var(--rm); color:var(--rm); }
+    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(175px,1fr)); gap:8px; margin-top:14px; }
+    .card { border:2px solid var(--bdr); border-radius:6px; overflow:hidden; cursor:pointer; position:relative; background:#fff; }
+    .card.sel { border-color:var(--acc); }
+    .card img { display:block; width:100%; height:118px; object-fit:cover; background:#111; }
+    .card-b { padding:6px 8px; font-size:11.5px; }
+    .card-t { font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .card-s { color:var(--mut); font-size:11px; }
+    .tag { position:absolute; top:5px; right:5px; padding:2px 6px; border-radius:4px; font-size:10px; font-weight:700; }
+    .tag-keep { background:var(--okbg); color:var(--ok); }
+    .tag-hero { background:var(--hero); color:#fff; }
+    .tag-drop { background:var(--rmbg); color:var(--rm); }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex;align-items:center;gap:10px;font-weight:700;">
+      <span>Showcase Gallery Picker</span>
+      <span class="pill" id="stat-pill">0 cases</span>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button class="btn btn-primary" id="btn-export">Export showcase_selection.json</button>
+    </div>
+  </header>
+  <div class="bar" id="mod-bar"></div>
+  <div class="bar" id="cat-bar" style="background:#fff;"></div>
+  <main>
+    <div class="head">
+      <div>
+        <div style="font-size:17px;font-weight:700;" id="c-title">Loading...</div>
+        <div style="font-size:12px;color:var(--mut);font-family:monospace;" id="c-meta"></div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button class="btn" id="btn-prev">← Prev</button>
+        <span class="pill" id="c-idx">1 / 1</span>
+        <button class="btn" id="btn-next">Next →</button>
+      </div>
+    </div>
+    <div class="controls">
+      <label>Left: <select id="sel-l"></select></label>
+      <label>Right: <select id="sel-r"></select></label>
+      <span style="margin-left:auto;font-size:12px;color:var(--mut);">Keys: <code>K</code> Keep · <code>H</code> ★ Hero · <code>X</code> Remove · <code>←/→</code> Prev/Next</span>
+    </div>
+    <div class="ba" id="ba">
+      <img id="im-l" src="" alt="Left" />
+      <img class="after" id="im-r" src="" alt="Right" />
+      <div class="ba-line"></div>
+      <div class="ba-hdl">⇄</div>
+      <span class="ba-lbl l" id="lbl-l">Input</span>
+      <span class="ba-lbl r" id="lbl-r">Output</span>
+    </div>
+    <div class="votes">
+      <button class="vbtn keep" id="v-keep">[K] ✓ Keep</button>
+      <button class="vbtn hero" id="v-hero">[H] ★ Hero (Teaser/Top)</button>
+      <button class="vbtn drop" id="v-drop">[X] ✕ Remove</button>
+      <input id="c-note" type="text" placeholder="Optional note..." style="flex:1 1 220px;padding:7px 10px;border:1px solid var(--bdr);border-radius:5px;" />
+    </div>
+    <div class="grid" id="grid"></div>
+  </main>
+  <script>
+    const MANIFEST = __SHOWCASE_MANIFEST_JSON__;
+    const STORE_KEY = "cir_showcase_pick_" + (MANIFEST.metadata && MANIFEST.metadata.total_cases || 0);
+    let st = { mod: "all", cat: "all", idx: 0, pct: 50, picks: {} };
+    try { const s = JSON.parse(localStorage.getItem(STORE_KEY) || "null"); if (s && s.picks) st.picks = s.picks; } catch (e) {}
+    function save() { try { localStorage.setItem(STORE_KEY, JSON.stringify({ picks: st.picks })); } catch (e) {} }
+    function filtered() {
+      return (MANIFEST.cases || []).filter((c) => (st.mod === "all" || c.modality === st.mod) && (st.cat === "all" || c.category === st.cat));
+    }
+    function setWipe(p) {
+      st.pct = Math.max(1, Math.min(99, p));
+      document.getElementById("im-r").style.clipPath = "inset(0 0 0 " + st.pct + "%)";
+      document.querySelector(".ba-line").style.left = st.pct + "%";
+      document.querySelector(".ba-hdl").style.left = st.pct + "%";
+    }
+    const ba = document.getElementById("ba");
+    let drag = false;
+    ba.addEventListener("pointerdown", (e) => { drag = true; ba.setPointerCapture(e.pointerId); const r = ba.getBoundingClientRect(); if (r.width) setWipe(((e.clientX - r.left) / r.width) * 100); });
+    ba.addEventListener("pointermove", (e) => { if (!drag) return; const r = ba.getBoundingClientRect(); if (r.width) setWipe(((e.clientX - r.left) / r.width) * 100); });
+    ba.addEventListener("pointerup", () => { drag = false; });
+    ba.addEventListener("pointercancel", () => { drag = false; });
+
+    function bestDefaultRight(keys) {
+      for (const pref of ["calibrated", "calibrated_2x", "restored", "selective_pred", "stage1_2x", "stage1_d100", "stage1_d065", "stage1_all"]) {
+        if (keys.includes(pref)) return pref;
+      }
+      return keys[Math.min(1, keys.length - 1)] || keys[0];
+    }
+    function bestDefaultLeft(keys) {
+      for (const pref of ["input_bicubic", "input"]) {
+        if (keys.includes(pref)) return pref;
+      }
+      return keys[0];
+    }
+    function renderFilters() {
+      const mods = ["all", ...Array.from(new Set((MANIFEST.cases || []).map((c) => c.modality)))];
+      const cats = ["all", ...Array.from(new Set((MANIFEST.cases || []).map((c) => c.category)))];
+      const mb = document.getElementById("mod-bar"); mb.innerHTML = "<strong style='font-size:11.5px;color:var(--mut);'>MODALITY:</strong>";
+      mods.forEach((m) => { const b = document.createElement("button"); b.className = "chip" + (st.mod === m ? " active" : ""); b.textContent = m; b.onclick = () => { st.mod = m; st.idx = 0; renderFilters(); render(); }; mb.appendChild(b); });
+      const cb = document.getElementById("cat-bar"); cb.innerHTML = "<strong style='font-size:11.5px;color:var(--mut);'>CATEGORY:</strong>";
+      cats.forEach((c) => { const b = document.createElement("button"); b.className = "chip" + (st.cat === c ? " active" : ""); b.textContent = c; b.onclick = () => { st.cat = c; st.idx = 0; renderFilters(); render(); }; cb.appendChild(b); });
+    }
+    function updateImages(c) {
+      const lk = document.getElementById("sel-l").value;
+      const rk = document.getElementById("sel-r").value;
+      document.getElementById("im-l").src = c.images[lk] || "";
+      document.getElementById("im-r").src = c.images[rk] || "";
+      const lm = (c.metrics || {})[lk]; const rm = (c.metrics || {})[rk];
+      document.getElementById("lbl-l").textContent = lk + (lm && lm.psnr_y != null ? " (" + lm.psnr_y.toFixed(2) + "dB)" : "");
+      document.getElementById("lbl-r").textContent = rk + (rm && rm.psnr_y != null ? " (" + rm.psnr_y.toFixed(2) + "dB)" : "");
+      setWipe(st.pct);
+    }
+    function render() {
+      const list = filtered();
+      const kept = Object.values(st.picks).filter((x) => x.status === "keep" || x.status === "hero").length;
+      const dropped = Object.values(st.picks).filter((x) => x.status === "drop").length;
+      document.getElementById("stat-pill").textContent = (MANIFEST.cases || []).length + " cases · " + kept + " kept · " + dropped + " removed";
+      document.getElementById("c-idx").textContent = list.length ? (st.idx + 1) + " / " + list.length : "0 / 0";
+      const grid = document.getElementById("grid"); grid.innerHTML = "";
+      if (!list.length) { document.getElementById("c-title").textContent = "No cases match filter."; return; }
+      if (st.idx >= list.length) st.idx = list.length - 1;
+      const c = list[st.idx];
+      document.getElementById("c-title").textContent = c.title || c.case_id;
+      document.getElementById("c-meta").textContent = c.case_id + " | " + c.modality + "/" + c.category + " | " + c.width + "×" + c.height;
+      const keys = Object.keys(c.images || {});
+      const sl = document.getElementById("sel-l"); const sr = document.getElementById("sel-r");
+      sl.innerHTML = ""; sr.innerHTML = "";
+      keys.forEach((k) => { sl.add(new Option(k, k)); sr.add(new Option(k, k)); });
+      sl.value = bestDefaultLeft(keys); sr.value = bestDefaultRight(keys);
+      updateImages(c);
+      const pk = st.picks[c.case_id] || { status: null, note: "" };
+      document.getElementById("v-keep").classList.toggle("active", pk.status === "keep");
+      document.getElementById("v-hero").classList.toggle("active", pk.status === "hero");
+      document.getElementById("v-drop").classList.toggle("active", pk.status === "drop");
+      document.getElementById("c-note").value = pk.note || "";
+      list.forEach((item, i) => {
+        const card = document.createElement("div"); card.className = "card" + (i === st.idx ? " sel" : "");
+        const p = st.picks[item.case_id];
+        const tag = p && p.status === "hero" ? '<span class="tag tag-hero">★ HERO</span>' : p && p.status === "keep" ? '<span class="tag tag-keep">KEEP</span>' : p && p.status === "drop" ? '<span class="tag tag-drop">REMOVE</span>' : "";
+        const ik = bestDefaultRight(Object.keys(item.images || {}));
+        card.innerHTML = tag + '<img src="' + (item.images[ik] || "") + '" loading="lazy" /><div class="card-b"><div class="card-t">' + item.case_id + '</div><div class="card-s">' + item.modality + " · " + item.category + '</div></div>';
+        card.onclick = () => { st.idx = i; render(); };
+        grid.appendChild(card);
+      });
+    }
+    function setPick(status) {
+      const list = filtered(); if (!list.length) return;
+      const c = list[st.idx];
+      if (!st.picks[c.case_id]) st.picks[c.case_id] = { status: null, note: "" };
+      st.picks[c.case_id].status = st.picks[c.case_id].status === status ? null : status;
+      save(); render();
+    }
+    document.getElementById("sel-l").onchange = () => { const l = filtered(); if (l.length) updateImages(l[st.idx]); };
+    document.getElementById("sel-r").onchange = () => { const l = filtered(); if (l.length) updateImages(l[st.idx]); };
+    document.getElementById("v-keep").onclick = () => setPick("keep");
+    document.getElementById("v-hero").onclick = () => setPick("hero");
+    document.getElementById("v-drop").onclick = () => setPick("drop");
+    document.getElementById("c-note").oninput = (e) => { const l = filtered(); if (!l.length) return; const id = l[st.idx].case_id; if (!st.picks[id]) st.picks[id] = { status: null, note: "" }; st.picks[id].note = e.target.value; save(); };
+    document.getElementById("btn-prev").onclick = () => { const l = filtered(); if (!l.length) return; st.idx = (st.idx - 1 + l.length) % l.length; render(); };
+    document.getElementById("btn-next").onclick = () => { const l = filtered(); if (!l.length) return; st.idx = (st.idx + 1) % l.length; render(); };
+    document.getElementById("btn-export").onclick = () => {
+      const payload = { exported_at: new Date().toISOString(), picks: st.picks };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const u = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = u; a.download = "showcase_selection.json"; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(u);
+    };
+    document.addEventListener("keydown", (e) => {
+      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) return;
+      if (e.key === "k" || e.key === "K") setPick("keep");
+      else if (e.key === "h" || e.key === "H") setPick("hero");
+      else if (e.key === "x" || e.key === "X") setPick("drop");
+      else if (e.key === "ArrowLeft") document.getElementById("btn-prev").click();
+      else if (e.key === "ArrowRight") document.getElementById("btn-next").click();
+    });
+    renderFilters(); render();
+  </script>
+</body>
+</html>
+"""
+
+
+def write_browse_html(out_root: Path, manifest: Dict[str, Any]) -> Path:
+    safe_json = json.dumps(manifest, indent=2).replace("</", "<\\/")
+    html_txt = _BROWSE_HTML_TEMPLATE.replace("__SHOWCASE_MANIFEST_JSON__", safe_json)
+    browse_path = out_root / "browse.html"
+    browse_path.write_text(html_txt, encoding="utf-8")
+    return browse_path
+
+
 # -----------------------------------------------------------------------------
 # Main Orchestrator & CLI
 # -----------------------------------------------------------------------------
@@ -1728,6 +2110,9 @@ def run_showcase(
         cfg.GENERATOR_BACKBONE = "mock_tiny"
         cfg.SEMANTIC_ENCODER_TYPE = "mock_tiny"
 
+    use_calibrated = (not bool(args.debug)) if getattr(args, "calibrated", None) is None else bool(args.calibrated)
+    scenes_per_regime = max(1, int(getattr(args, "scenes_per_regime", 1) or 1))
+
     inferencer = None
     if custom_fn is None:
         from inference import ControllableInferencer
@@ -1749,6 +2134,7 @@ def run_showcase(
             s2_lock=args.s2_lock,
             s2_guidance=args.s2_guidance,
             s2_corrector_strength=args.s2_corrector_strength,
+            use_calibrated=use_calibrated,
         )
     else:
         runner = ShowcaseRunner(
@@ -1764,6 +2150,7 @@ def run_showcase(
             s2_lock=args.s2_lock,
             s2_guidance=args.s2_guidance,
             s2_corrector_strength=args.s2_corrector_strength,
+            use_calibrated=use_calibrated,
         )
 
     eval_size = 128 if args.debug else int(args.eval_size)
@@ -1812,7 +2199,7 @@ def run_showcase(
         print("[Showcase] 1/10 Exporting single degradations...", flush=True)
         all_cases.extend(
             export_single_modality(
-                scenes_by_cat, pipeline, runner, metrics, out_root, args.save_png, save_previews, args.seed, args.debug
+                scenes_by_cat, pipeline, runner, metrics, out_root, args.save_png, save_previews, args.seed, args.debug, scenes_per_regime=scenes_per_regime
             )
         )
     if "upscale" in active_modalities and scenes_by_cat:
@@ -1826,7 +2213,7 @@ def run_showcase(
         print("[Showcase] 3/10 Exporting compound restorations...", flush=True)
         all_cases.extend(
             export_compound_modality(
-                scenes_by_cat, pipeline, runner, metrics, out_root, args.save_png, save_previews, args.seed, args.debug
+                scenes_by_cat, pipeline, runner, metrics, out_root, args.save_png, save_previews, args.seed, args.debug, scenes_per_regime=scenes_per_regime
             )
         )
     if "selective" in active_modalities and scenes_by_cat:
@@ -1910,12 +2297,21 @@ def run_showcase(
     manifest_path = out_root / "showcase_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     gallery_path = write_gallery_markdown(out_root / "GALLERY.md", manifest)
+    browse_path = write_browse_html(out_root, manifest)
 
     print(f"\n{'=' * 72}", flush=True)
-    print(f"✓ Showcase Export Complete in {elapsed:.1f}s ({len(all_cases)} cases)", flush=True)
+    print(f"✓ Showcase Export Complete in {elapsed:.1f}s ({len(all_cases)} cases, calibrated={use_calibrated})", flush=True)
     print(f"  - Manifest : {manifest_path}", flush=True)
     print(f"  - Gallery  : {gallery_path}", flush=True)
+    print(f"  - Browser  : {browse_path}", flush=True)
     print(f"  - WebP Dir : {out_root / 'images'}", flush=True)
+    if getattr(args, "zip", False):
+        zip_path = out_root.resolve().with_suffix(".zip")
+        with zipfile.ZipFile(str(zip_path), "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in sorted(out_root.rglob("*")):
+                if p.is_file():
+                    zf.write(str(p), arcname=str(p.relative_to(out_root.parent)))
+        print(f"  - Archive  : {zip_path} ({zip_path.stat().st_size / (1024 * 1024):.2f} MB)", flush=True)
     print(f"{'=' * 72}", flush=True)
     return manifest
 
@@ -1960,7 +2356,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-cases-per-modality", type=int, default=6, help="Max cases for round-robin modalities (default: 6)")
     parser.add_argument("--max-paired-per-dataset", type=int, default=3, help="Max real paired scenes per dataset (default: 3)")
     parser.add_argument("--max-wild", type=int, default=6, help="Max unpaired wild photos (default: 6)")
-    parser.add_argument("--eval-size", type=int, default=640, help="Aspect-preserving max image side in px (default: 640)")
+    parser.add_argument("--eval-size", type=int, default=768, help="Aspect-preserving max image side in px (default: 768)")
+    parser.add_argument("--scenes-per-regime", type=int, default=1, help="Number of scenes exported per single/compound regime (default: 1)")
+    parser.add_argument("--calibrated", dest="calibrated", action="store_true", default=None, help="Export human-calibrated 1.5x/2.0x SS + 1x pre-denoise outputs (default ON except --debug)")
+    parser.add_argument("--no-calibrated", dest="calibrated", action="store_false", help="Disable calibrated SS outputs (legacy 1x only)")
+    parser.add_argument("--zip", action="store_true", help="Zip output directory to <output-dir>.zip for 1-click Kaggle download")
     parser.add_argument("--tile-size", type=int, default=512, help="Inference tile size (default: 512)")
     parser.add_argument("--tile-overlap", type=int, default=96, help="Inference tile overlap (default: 96)")
     parser.add_argument("--s2-strength", type=float, default=0.25, help="Stage-2 refine strength (default: 0.25, grounded)")

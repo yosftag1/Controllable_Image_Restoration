@@ -42,6 +42,7 @@ SPACE_RUNTIME_FILES: List[str] = [
     "data/__init__.py",
     "data/selective_dataset.py",
     "utils/__init__.py",
+    "utils/calibration_profiles.py",
     "utils/image_benchmark.py",
     "utils/semantic_mask.py",
 ]

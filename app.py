@@ -44,6 +44,13 @@ import torch
 from config import Config
 from data.selective_dataset import SelectiveDegradationPipeline
 from inference import ControllableInferencer
+from utils.calibration_profiles import (
+    SEVERITY_CHOICES,
+    get_case_choices,
+    get_default_detail_pct,
+    get_problem_choices,
+    resolve_simple_controls,
+)
 from utils.image_benchmark import compute_psnr_u8, compute_ssim_u8
 from utils.semantic_mask import (
     extract_one_click_semantic_mask,
@@ -202,6 +209,19 @@ CURATED_EXAMPLE_CONFIGS = {
         "1-Click Mask Demo · Click Cathedral!",
         [1.0, 0.8, 0.8, 1.0, 0.8, 0.0, 0.0],
     ),
+}
+
+# Curated 1-click examples for Guided Mode:
+# filename -> (label, case_key, problem_key, severity, exposure, warmth)
+SIMPLE_EXAMPLE_CONFIGS = {
+    "01_tiger_web_torture.png": ("Tiger · Web Torture", "wildlife_fur", "auto_clean", "heavy", 0.0, 0.45),
+    "02_cathedral_hazy_lowres.png": ("Cathedral · Hazy + Low-Res", "nature_landscape", "dehaze_clear", "medium", 0.0, -0.55),
+    "03_building_night_handheld.png": ("Night Building · Dark + Shake", "night_lowlight", "motion_deblur", "heavy", 0.65, 0.0),
+    "04_hide_real_people_blur.png": ("HIDE · Real Motion Blur", "portraits", "motion_deblur", "medium", 0.0, 0.0),
+    "05_realblur_lowlight_storefront.png": ("RealBlur · Low-Light Signage", "text_signage", "motion_deblur", "medium", 0.0, 0.0),
+    "06_fox_lowres_sr.png": ("Fox Fur · Super-Resolution", "wildlife_fur", "auto_clean", "medium", 0.0, 0.0),
+    "07_sky_jpeg_banding.png": ("Sky · Heavy JPEG & Banding", "nature_landscape", "auto_clean", "medium", 0.0, 0.0),
+    "08_cathedral_1click_mask.png": ("1-Click Mask · Click Cathedral!", "cities_architecture", "auto_clean", "medium", 0.0, 0.0),
 }
 
 
@@ -460,12 +480,190 @@ def build_gradio_app(
         click_xy_state = gr.State(value=None)
         extracted_mask_state = gr.State(value=None)
         clean_ref_state = gr.State(value=None)
+        simple_click_xy_state = gr.State(value=None)
+        simple_mask_state = gr.State(value=None)
 
         with gr.Tabs() as main_tabs:
             # =========================================================================
-            # TAB 1: Interactive Controllable Restoration
+            # TAB 1: Simplified Guided Restore (Calibrated Case x Severity Caps)
             # =========================================================================
-            with gr.TabItem("1. Interactive Restore", id="tab_restore"):
+            with gr.TabItem("1. Quick Restore (Guided)", id="tab_simple"):
+                with gr.Row():
+                    with gr.Column(scale=5):
+                        simple_input = gr.Image(
+                            type="numpy",
+                            label="Input Photo (Upload — or click an object for 1-Click Mask!)",
+                        )
+                        simple_examples_slot = gr.Column()
+
+                        with gr.Row():
+                            simple_case_dd = gr.Dropdown(
+                                choices=get_case_choices(),
+                                value="general",
+                                label="Scene / Case Type",
+                                info="Sets calibrated supersampling, pre-denoise & safe detail caps",
+                                scale=3,
+                            )
+                            simple_problem_dd = gr.Dropdown(
+                                choices=get_problem_choices(),
+                                value="auto_clean",
+                                label="What to Fix",
+                                scale=3,
+                            )
+
+                        simple_severity_radio = gr.Radio(
+                            choices=SEVERITY_CHOICES,
+                            value="medium",
+                            label="Degradation Severity",
+                        )
+
+                        with gr.Row():
+                            simple_detail_slider = gr.Slider(
+                                minimum=0,
+                                maximum=100,
+                                value=get_default_detail_pct("general", "auto_clean", "medium"),
+                                step=5,
+                                label="Natural Crispness / Detail (% of safe cap)",
+                                info="Automatically capped per Case × Severity to prevent fake textures or warped text",
+                                scale=3,
+                            )
+                            simple_strength_slider = gr.Slider(
+                                minimum=0,
+                                maximum=100,
+                                value=100,
+                                step=5,
+                                label="Restoration Strength (%)",
+                                info="100% = full cleanup (recommended); lower for partial artistic blending",
+                                scale=2,
+                            )
+
+                        with gr.Accordion("Optional: Lighting, Warmth, Speed & 1-Click Mask", open=False):
+                            with gr.Row():
+                                simple_exp_slider = gr.Slider(
+                                    minimum=-1.0,
+                                    maximum=1.0,
+                                    value=0.0,
+                                    step=0.05,
+                                    label="Exposure (Darken ↔ Brighten)",
+                                )
+                                simple_warm_slider = gr.Slider(
+                                    minimum=-1.0,
+                                    maximum=1.0,
+                                    value=0.0,
+                                    step=0.05,
+                                    label="Warmth (Cool ↔ Warm)",
+                                )
+                            simple_fast_chk = gr.Checkbox(
+                                value=False,
+                                label="Fast Preview Mode (1× native, skip supersampling & Stage-2)",
+                                info="Runs in ~0.7s; turn off for calibrated 1.5×/2.0× high-res quality",
+                            )
+                            with gr.Row():
+                                simple_mask_mode = gr.Radio(
+                                    choices=["Global (Whole Image)", "1-Click Object Mask (Click Input)"],
+                                    value="Global (Whole Image)",
+                                    label="Region",
+                                    scale=3,
+                                )
+                                simple_clear_mask_btn = gr.Button("Clear Mask", scale=1)
+                            simple_mask_preview = gr.Image(
+                                type="numpy",
+                                label="Active 1-Click Mask Preview",
+                                interactive=False,
+                            )
+
+                        init_simple_cfg = resolve_simple_controls(
+                            "general",
+                            "auto_clean",
+                            "medium",
+                            detail_pct=get_default_detail_pct("general", "auto_clean", "medium"),
+                            strength_pct=100.0,
+                            exposure=0.0,
+                            warmth=0.0,
+                            fast_mode=False,
+                            has_feature_corrector=(inferencer.refiner.feature_corrector is not None),
+                        )
+                        simple_profile_md = gr.Markdown(init_simple_cfg["summary_md"])
+
+                        with gr.Row():
+                            simple_restore_btn = gr.Button("Restore Image", variant="primary", scale=3)
+                            send_to_expert_btn = gr.Button("Open in Expert Studio →", variant="secondary", scale=2)
+
+                        simple_examples_comp = None
+                        if example_imgs:
+                            s_rows = []
+                            s_labels = []
+                            for p in example_imgs:
+                                fname = Path(p).name
+                                lbl, ck, pk, sev, ex_v, wm_v = SIMPLE_EXAMPLE_CONFIGS.get(
+                                    fname,
+                                    (Path(p).stem.replace("_", " ").title(), "general", "auto_clean", "medium", 0.0, 0.0),
+                                )
+                                s_rows.append([p, ck, pk, sev, ex_v, wm_v])
+                                s_labels.append(lbl)
+                            with simple_examples_slot:
+                                try:
+                                    simple_examples_comp = gr.Examples(
+                                        examples=s_rows,
+                                        inputs=[
+                                            simple_input,
+                                            simple_case_dd,
+                                            simple_problem_dd,
+                                            simple_severity_radio,
+                                            simple_exp_slider,
+                                            simple_warm_slider,
+                                        ],
+                                        example_labels=s_labels,
+                                        cache_examples=False,
+                                        label="Click a Sample Photo (Auto-Selects Calibrated Case & Severity)",
+                                    )
+                                except TypeError:
+                                    simple_examples_comp = gr.Examples(
+                                        examples=s_rows,
+                                        inputs=[
+                                            simple_input,
+                                            simple_case_dd,
+                                            simple_problem_dd,
+                                            simple_severity_radio,
+                                            simple_exp_slider,
+                                            simple_warm_slider,
+                                        ],
+                                        cache_examples=False,
+                                        label="Click a Sample Photo (Auto-Selects Calibrated Case & Severity)",
+                                    )
+
+                    with gr.Column(scale=6):
+                        if has_image_slider:
+                            simple_compare_view = gr.ImageSlider(
+                                type="numpy",
+                                label="Interactive Before / After Drag Comparison",
+                            )
+                        else:
+                            simple_compare_view = gr.Image(
+                                type="numpy",
+                                label="Before | After Side-by-Side Comparison",
+                                interactive=False,
+                            )
+                        simple_metrics_md = gr.Markdown("*Upload an image and click **Restore Image** to run calibrated restoration.*")
+                        with gr.Tabs():
+                            with gr.TabItem("Restored Full Image"):
+                                simple_restored_out = gr.Image(
+                                    type="numpy",
+                                    label="Restored Output",
+                                    interactive=False,
+                                )
+                            with gr.TabItem("4x Change Heatmap"):
+                                simple_heatmap_out = gr.Image(
+                                    type="numpy",
+                                    label="4x Amplified |Restored - Input| Heatmap",
+                                    interactive=False,
+                                )
+                        simple_download_png = gr.File(label="Download Lossless Full-Resolution PNG")
+
+            # =========================================================================
+            # TAB 2: Expert Studio (Full Controls)
+            # =========================================================================
+            with gr.TabItem("2. Expert Studio (Full Controls)", id="tab_restore"):
                 with gr.Row():
                     with gr.Column(scale=5):
                         input_image = gr.Image(
@@ -591,8 +789,20 @@ def build_gradio_app(
                                 supersample_2x_chk = gr.Checkbox(
                                     value=False,
                                     label="2× Internal Supersampling (2× → 1×)",
-                                    info="Gives small text 4× more VAE latent pixels (~4× slower)",
+                                    info="Gives small text/faces 4× more VAE latent pixels (~4× slower)",
                                 )
+                                supersample_scale_radio = gr.Radio(
+                                    choices=[("1.0× (Off)", 1.0), ("1.5× (Fast Hi-Res)", 1.5), ("2.0× (Max Hi-Res)", 2.0)],
+                                    value=1.0,
+                                    label="Supersample Scale",
+                                    info="Overrides checkbox when > 1.0×",
+                                )
+                                pre_denoise_1x_chk = gr.Checkbox(
+                                    value=False,
+                                    label="1× Pre-Denoise before SS",
+                                    info="Strips 1px ISO noise before supersampling",
+                                )
+                            with gr.Row():
                                 skip_preserve_slider = gr.Slider(
                                     minimum=0.0,
                                     maximum=1.0,
@@ -834,9 +1044,9 @@ def build_gradio_app(
                         download_png = gr.File(label="Download Lossless Full-Resolution PNG")
 
             # =========================================================================
-            # TAB 2: Synthetic Degradation Test Lab (Quantitative PSNR / SSIM Check)
+            # TAB 3: Synthetic Degradation Test Lab (Quantitative PSNR / SSIM Check)
             # =========================================================================
-            with gr.TabItem("2. Synthetic Degradation Test Lab (PSNR / SSIM)", id="tab_synth"):
+            with gr.TabItem("3. Synthetic Degradation Lab (PSNR / SSIM)", id="tab_synth"):
                 gr.Markdown(
                     "Upload any **clean sharp photo**, inject controlled camera/compression/tone degradations, "
                     "and send it directly to **Tab 1** with **exact inverse recovery sliders pre-filled** "
@@ -881,9 +1091,9 @@ def build_gradio_app(
                         synth_info_md = gr.Markdown("*Upload a clean photo and click **Synthesize Degraded Image**.*")
 
             # =========================================================================
-            # TAB 3: 1-Click Automated Multi-Scenario Benchmark Suite
+            # TAB 4: 1-Click Automated Multi-Scenario Benchmark Suite
             # =========================================================================
-            with gr.TabItem("3. Full Benchmark Contact Sheets", id="tab_bench"):
+            with gr.TabItem("4. Benchmark Contact Sheets", id="tab_bench"):
                 gr.Markdown(
                     "Runs `ControllableInferencer.benchmark()` on any uploaded photo to generate the complete "
                     "**Raw As-Is Slider Sweep** + **4-Scenario Directional & Selective Stress-Test Sheet** with per-tile PSNR/SSIM."
@@ -1055,6 +1265,8 @@ def build_gradio_app(
             stage1_steps_val: int,
             step_mode_val: str,
             supersample_2x_on: bool,
+            supersample_scale_val: float,
+            pre_denoise_1x_on: bool,
             skip_preserve_val: float,
             unsharp_val: float,
             gen_refine_on: bool,
@@ -1086,13 +1298,16 @@ def build_gradio_app(
 
             up_factor = max(1, int(up_val or 1))
             use_ss2x = bool(supersample_2x_on)
-            eff_scale = up_factor * (2 if use_ss2x else 1)
+            ss_scale = float(supersample_scale_val or 1.0)
+            if use_ss2x and ss_scale <= 1.01:
+                ss_scale = 2.0
+            eff_scale = float(up_factor) * float(ss_scale)
             space_cap_note = ""
             if _is_hf_space():
                 max_out_side = int(os.environ.get("HF_SPACE_MAX_OUTPUT_SIDE", "2048") or 2048)
                 cur_max = max(rgb.shape[:2])
                 if max_out_side > 0 and cur_max * eff_scale > max_out_side:
-                    max_in_side = max(256, max_out_side // eff_scale)
+                    max_in_side = max(256, int(max_out_side / max(1.0, eff_scale)))
                     scale = float(max_in_side) / float(cur_max)
                     nw = max(64, int(round(rgb.shape[1] * scale)))
                     nh = max(64, int(round(rgb.shape[0] * scale)))
@@ -1170,6 +1385,8 @@ def build_gradio_app(
                     skip_preserve=s1_skip_keep,
                     supersample_2x=use_ss2x,
                     unsharp_amount=s1_unsharp,
+                    supersample_scale=ss_scale,
+                    pre_denoise_1x=bool(pre_denoise_1x_on),
                 )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -1203,8 +1420,10 @@ def build_gradio_app(
             exp_tags = []
             if s1_steps > 1:
                 exp_tags.append(f"{s1_steps}st/{s1_mode}")
-            if use_ss2x:
-                exp_tags.append("2xSS")
+            if ss_scale > 1.01:
+                exp_tags.append(f"{ss_scale:.1f}xSS")
+            if bool(pre_denoise_1x_on) and ss_scale > 1.01:
+                exp_tags.append("1xPreDN")
             if s1_skip_keep > 1e-4:
                 exp_tags.append(f"skipKeep={s1_skip_keep:.2f}")
             if s1_unsharp > 1e-4:
@@ -1256,6 +1475,8 @@ def build_gradio_app(
                 stage1_steps_slider,
                 step_mode_dd,
                 supersample_2x_chk,
+                supersample_scale_radio,
+                pre_denoise_1x_chk,
                 skip_preserve_slider,
                 unsharp_slider,
                 gen_refine_chk,
@@ -1284,6 +1505,300 @@ def build_gradio_app(
                 download_png,
                 metrics_md,
                 mask_preview_img,
+            ],
+        )
+
+        # ── Tab 1 Callbacks: Guided Quick Restore ──
+        def _on_simple_case_or_sev_change(case_k, prob_k, sev_k, str_pct, exp_v, warm_v, fast_on):
+            def_pct = get_default_detail_pct(case_k, prob_k, sev_k)
+            cfg_res = resolve_simple_controls(
+                case_k,
+                prob_k,
+                sev_k,
+                detail_pct=def_pct,
+                strength_pct=str_pct,
+                exposure=exp_v,
+                warmth=warm_v,
+                fast_mode=fast_on,
+                has_feature_corrector=(inferencer.refiner.feature_corrector is not None),
+            )
+            return gr.update(value=def_pct), cfg_res["summary_md"]
+
+        def _on_simple_summary_refresh(case_k, prob_k, sev_k, det_pct, str_pct, exp_v, warm_v, fast_on):
+            cfg_res = resolve_simple_controls(
+                case_k,
+                prob_k,
+                sev_k,
+                detail_pct=det_pct,
+                strength_pct=str_pct,
+                exposure=exp_v,
+                warmth=warm_v,
+                fast_mode=fast_on,
+                has_feature_corrector=(inferencer.refiner.feature_corrector is not None),
+            )
+            return cfg_res["summary_md"]
+
+        for trig in (simple_case_dd, simple_problem_dd, simple_severity_radio):
+            trig.change(
+                _on_simple_case_or_sev_change,
+                inputs=[
+                    simple_case_dd,
+                    simple_problem_dd,
+                    simple_severity_radio,
+                    simple_strength_slider,
+                    simple_exp_slider,
+                    simple_warm_slider,
+                    simple_fast_chk,
+                ],
+                outputs=[simple_detail_slider, simple_profile_md],
+            )
+        for trig in (simple_detail_slider, simple_strength_slider, simple_exp_slider, simple_warm_slider, simple_fast_chk):
+            trig.change(
+                _on_simple_summary_refresh,
+                inputs=[
+                    simple_case_dd,
+                    simple_problem_dd,
+                    simple_severity_radio,
+                    simple_detail_slider,
+                    simple_strength_slider,
+                    simple_exp_slider,
+                    simple_warm_slider,
+                    simple_fast_chk,
+                ],
+                outputs=[simple_profile_md],
+            )
+
+        def _on_simple_upload_reset(_img_np):
+            return None, None, None, gr.update(value="Global (Whole Image)")
+
+        simple_input.upload(
+            _on_simple_upload_reset,
+            inputs=[simple_input],
+            outputs=[simple_click_xy_state, simple_mask_state, simple_mask_preview, simple_mask_mode],
+        )
+        simple_input.clear(
+            _on_simple_upload_reset,
+            inputs=[simple_input],
+            outputs=[simple_click_xy_state, simple_mask_state, simple_mask_preview, simple_mask_mode],
+        )
+        simple_clear_mask_btn.click(
+            lambda: (None, None, None, gr.update(value="Global (Whole Image)")),
+            outputs=[simple_click_xy_state, simple_mask_state, simple_mask_preview, simple_mask_mode],
+        )
+
+        @_gpu_decorator(duration=30)
+        def _on_simple_image_click(img_np: Optional[np.ndarray], evt: gr.SelectData):
+            if img_np is None or evt is None or evt.index is None:
+                return None, None, None, gr.update()
+            if _is_zerogpu():
+                with _INFER_LOCK:
+                    inferencer.ensure_device("cuda")
+            xy = (float(evt.index[0]), float(evt.index[1]))
+            mask_2d, preview = _extract_click_mask_helper(img_np, xy, feather_px=6.0, thresh_val=0.0)
+            return xy, mask_2d, preview, gr.update(value="1-Click Object Mask (Click Input)")
+
+        simple_input.select(
+            _on_simple_image_click,
+            inputs=[simple_input],
+            outputs=[simple_click_xy_state, simple_mask_state, simple_mask_preview, simple_mask_mode],
+        )
+
+        @_gpu_decorator(duration=60)
+        def _run_simple_restore(
+            img_np: Optional[np.ndarray],
+            case_k: str,
+            prob_k: str,
+            sev_k: str,
+            det_pct: float,
+            str_pct: float,
+            exp_v: float,
+            warm_v: float,
+            fast_on: bool,
+            s_mask_mode: str,
+            s_click_xy: Optional[Tuple[float, float]],
+            s_cached_mask: Optional[np.ndarray],
+        ):
+            rgb = _ensure_rgb_u8(img_np)
+            if rgb is None:
+                raise gr.Error("Please upload an input image first!")
+            if _is_zerogpu():
+                with _INFER_LOCK:
+                    inferencer.ensure_device("cuda")
+
+            cfg_res = resolve_simple_controls(
+                case_key=case_k,
+                problem_key=prob_k,
+                severity=sev_k,
+                detail_pct=det_pct,
+                strength_pct=str_pct,
+                exposure=exp_v,
+                warmth=warm_v,
+                fast_mode=bool(fast_on),
+                has_feature_corrector=(inferencer.refiner.feature_corrector is not None),
+            )
+
+            up_factor = int(cfg_res["upscale"])
+            ss_scale = float(cfg_res["supersample_scale"])
+            eff_scale = float(up_factor) * float(ss_scale)
+            space_cap_note = ""
+            if _is_hf_space():
+                max_out_side = int(os.environ.get("HF_SPACE_MAX_OUTPUT_SIDE", "2048") or 2048)
+                cur_max = max(rgb.shape[:2])
+                if max_out_side > 0 and cur_max * eff_scale > max_out_side:
+                    max_in_side = max(256, int(max_out_side / max(1.0, eff_scale)))
+                    scale = float(max_in_side) / float(cur_max)
+                    nw = max(64, int(round(rgb.shape[1] * scale)))
+                    nh = max(64, int(round(rgb.shape[0] * scale)))
+                    rgb = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA)
+                    space_cap_note = f" *(resized input to {nw}×{nh} for Space {max_out_side}px cap)*"
+
+            active_mask = None
+            mask_preview = None
+            if s_mask_mode == "1-Click Object Mask (Click Input)":
+                if s_cached_mask is not None and s_cached_mask.shape[:2] == rgb.shape[:2]:
+                    active_mask = s_cached_mask
+                    mask_preview = render_mask_overlay_preview(rgb, active_mask, point_xy=s_click_xy)
+                elif s_click_xy is not None:
+                    active_mask, mask_preview = _extract_click_mask_helper(rgb, s_click_xy, 6.0, 0.0)
+                else:
+                    raise gr.Error("Click an object on the Input Photo first, or switch Region back to 'Global'!")
+
+            t0 = time.perf_counter()
+            with _INFER_LOCK:
+                restored_u8, _, _ = inferencer.restore(
+                    image_rgb_u8=rgb,
+                    action=cfg_res["action_spec"],
+                    bg_action="none",
+                    mask_2d=active_mask,
+                    steps=int(cfg_res["steps"]),
+                    fidelity_scale=1.0,
+                    detail_scale=float(cfg_res["detail_scale"]),
+                    upscale=up_factor,
+                    gen_refine_strength=float(cfg_res["gen_refine_strength"]),
+                    gen_structure_lock=float(cfg_res["gen_structure_lock"]),
+                    gen_refine_steps=int(cfg_res["gen_refine_steps"]),
+                    gen_corrector_strength=float(cfg_res["gen_corrector_strength"]),
+                    step_mode=str(cfg_res["step_mode"]),
+                    skip_preserve=float(cfg_res["skip_preserve"]),
+                    supersample_2x=bool(cfg_res["supersample_2x"]),
+                    unsharp_amount=float(cfg_res["unsharp_amount"]),
+                    supersample_scale=ss_scale,
+                    pre_denoise_1x=bool(cfg_res["pre_denoise_1x"]),
+                )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+            ref_rgb = (
+                cv2.resize(rgb, (restored_u8.shape[1], restored_u8.shape[0]), interpolation=cv2.INTER_CUBIC)
+                if restored_u8.shape[:2] != rgb.shape[:2]
+                else rgb
+            )
+            diff_abs = np.abs(restored_u8.astype(np.float32) - ref_rgb.astype(np.float32))
+            heatmap_u8 = _make_diff_heatmap(ref_rgb, restored_u8, amp=4.0)
+            png_path = _save_temp_png(restored_u8, prefix="restored_guided")
+            h, w = restored_u8.shape[:2]
+            metrics_txt = (
+                f"**Resolution:** `{w}×{h}`{space_cap_note} &nbsp;|&nbsp; "
+                f"**Latency:** `{elapsed_ms:.0f} ms` &nbsp;|&nbsp; "
+                f"**Pixel Δ:** mean `{float(diff_abs.mean()):.2f}` / max `{float(diff_abs.max()):.1f}`"
+            )
+            comp_payload = (ref_rgb, restored_u8) if has_image_slider else _make_side_by_side(ref_rgb, restored_u8)
+            return (
+                comp_payload,
+                restored_u8,
+                heatmap_u8,
+                png_path,
+                metrics_txt,
+                cfg_res["summary_md"],
+                mask_preview if mask_preview is not None else gr.update(),
+            )
+
+        simple_restore_btn.click(
+            _run_simple_restore,
+            inputs=[
+                simple_input,
+                simple_case_dd,
+                simple_problem_dd,
+                simple_severity_radio,
+                simple_detail_slider,
+                simple_strength_slider,
+                simple_exp_slider,
+                simple_warm_slider,
+                simple_fast_chk,
+                simple_mask_mode,
+                simple_click_xy_state,
+                simple_mask_state,
+            ],
+            outputs=[
+                simple_compare_view,
+                simple_restored_out,
+                simple_heatmap_out,
+                simple_download_png,
+                simple_metrics_md,
+                simple_profile_md,
+                simple_mask_preview,
+            ],
+        )
+
+        def _send_simple_to_expert(img_np, case_k, prob_k, sev_k, det_pct, str_pct, exp_v, warm_v, fast_on):
+            cfg_res = resolve_simple_controls(
+                case_k,
+                prob_k,
+                sev_k,
+                detail_pct=det_pct,
+                strength_pct=str_pct,
+                exposure=exp_v,
+                warmth=warm_v,
+                fast_mode=bool(fast_on),
+                has_feature_corrector=(inferencer.refiner.feature_corrector is not None),
+            )
+            s2_on = cfg_res["gen_refine_strength"] > 1e-4
+            return (
+                img_np,
+                gr.update(selected="tab_restore"),
+                gr.update(value=cfg_res["detail_scale"]),
+                gr.update(value=cfg_res["upscale"]),
+                gr.update(value=cfg_res["steps"]),
+                gr.update(value=cfg_res["step_mode"]),
+                gr.update(value=cfg_res["supersample_2x"]),
+                gr.update(value=cfg_res["supersample_scale"]),
+                gr.update(value=cfg_res["pre_denoise_1x"]),
+                gr.update(value=cfg_res["skip_preserve"]),
+                gr.update(value=cfg_res["unsharp_amount"]),
+                gr.update(value=s2_on),
+                gr.update(value=cfg_res["gen_refine_strength"] if s2_on else 0.18),
+                gr.update(value=cfg_res["gen_structure_lock"]),
+                *[gr.update(value=v) for v in cfg_res["sliders_7"]],
+            )
+
+        send_to_expert_btn.click(
+            _send_simple_to_expert,
+            inputs=[
+                simple_input,
+                simple_case_dd,
+                simple_problem_dd,
+                simple_severity_radio,
+                simple_detail_slider,
+                simple_strength_slider,
+                simple_exp_slider,
+                simple_warm_slider,
+                simple_fast_chk,
+            ],
+            outputs=[
+                input_image,
+                main_tabs,
+                detail_slider,
+                upscale_radio,
+                stage1_steps_slider,
+                step_mode_dd,
+                supersample_2x_chk,
+                supersample_scale_radio,
+                pre_denoise_1x_chk,
+                skip_preserve_slider,
+                unsharp_slider,
+                gen_refine_chk,
+                gen_strength_slider,
+                gen_lock_slider,
+                *slider_controls,
             ],
         )
 

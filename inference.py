@@ -253,6 +253,7 @@ class ControllableInferencer:
         supersample_2x: bool = False,
         unsharp_amount: float = 0.0,
         supersample_scale: float = 1.0,
+        pre_denoise_1x: bool = False,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
         if abs(float(lens_distortion_k1)) > 1e-4:
@@ -271,11 +272,108 @@ class ControllableInferencer:
                 if not (0.0 <= px <= 1.0 and 0.0 <= py <= 1.0 and (px < 1.0 or py < 1.0)):
                     point_mask = (px * up_factor, py * up_factor)
 
+        signed_types = getattr(self.config, "SIGNED_ACTION_TYPES", ["exposure", "warmth"])
+        fg_vec = parse_action_spec(action, self.config.DEGRADATION_TYPES, signed_types=signed_types)
+        bg_vec = parse_action_spec(bg_action, self.config.DEGRADATION_TYPES, signed_types=signed_types)
+
+        # When 2x/4x Super-Resolution Upscale is requested and action is not explicit 'none', engage SR slider!
+        if up_factor > 1 and (action or "").strip().lower() not in ("none", "preserve", "zero", "identity"):
+            sr_key = "super_resolution" if "super_resolution" in self.config.DEGRADATION_TYPES else "sharpen_focus"
+            if sr_key in self.config.DEGRADATION_TYPES:
+                sr_idx = self.config.DEGRADATION_TYPES.index(sr_key)
+                if fg_vec[sr_idx] < 1e-4:
+                    fg_vec[sr_idx] = 1.0
+
+        eff_tile = (
+            int(getattr(self.config, "INFERENCE_TILE_SIZE", 512) or 0)
+            if tile_size is None
+            else int(tile_size)
+        )
+        eff_overlap = (
+            int(getattr(self.config, "INFERENCE_TILE_OVERLAP", 96) or 0)
+            if tile_overlap is None
+            else int(tile_overlap)
+        )
+        use_amp = (self.device.type == "cuda") and self.config.USE_AMP
+
         target_h, target_w = image_rgb_u8.shape[:2]
         ss_factor = float(supersample_scale or 1.0)
         if bool(supersample_2x) and ss_factor <= 1.0 + 1e-4:
             ss_factor = 2.0
         use_ss = ss_factor > 1.0 + 1e-4
+
+        # Native 1x pre-denoise prevents bicubic supersampling from stretching 1px ISO noise into 2x2 blobs.
+        if (
+            bool(pre_denoise_1x)
+            and use_ss
+            and (not bypass_trained)
+            and "denoise" in self.config.DEGRADATION_TYPES
+        ):
+            dn_idx = self.config.DEGRADATION_TYPES.index("denoise")
+            dn_val = float(fg_vec[dn_idx])
+            has_other = any(abs(float(v)) > 1e-4 for i, v in enumerate(fg_vec) if i != dn_idx)
+            if dn_val >= 0.25 and not has_other:
+                use_ss = False
+                ss_factor = 1.0
+            elif dn_val >= 0.25 and has_other:
+                pre_src_t = (
+                    torch.from_numpy(image_rgb_u8.astype(np.float32) / 255.0)
+                    .permute(2, 0, 1)
+                    .unsqueeze(0)
+                    .to(self.device)
+                )
+                pre_fg = np.zeros_like(fg_vec)
+                pre_fg[dn_idx] = dn_val
+                pre_bg = np.zeros_like(bg_vec)
+                pre_bg[dn_idx] = float(bg_vec[dn_idx])
+                pre_mask = None
+                if point_mask is not None:
+                    pre_mask = extract_one_click_semantic_mask(
+                        self.model.semantic_encoder,
+                        pre_src_t,
+                        point_xy=point_mask,
+                        threshold=mask_threshold,
+                        feather_sigma=feather_sigma,
+                    )
+                elif mask_path is not None:
+                    pre_mask = load_grayscale_mask(
+                        mask_path, height=target_h, width=target_w, feather_sigma=feather_sigma
+                    )
+                elif mask_2d is not None:
+                    pre_mask = np.clip(mask_2d.astype(np.float32), 0.0, 1.0)
+                    if pre_mask.shape[:2] != (target_h, target_w):
+                        pre_mask = cv2.resize(pre_mask, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+
+                if pre_mask is None:
+                    pre_overlay = torch.from_numpy(pre_fg).unsqueeze(0).to(device=self.device, dtype=torch.float32)
+                else:
+                    pre_overlay = build_spatial_action_overlay(
+                        height=target_h,
+                        width=target_w,
+                        fg_action=pre_fg,
+                        bg_action=pre_bg,
+                        mask_2d=pre_mask,
+                        device=self.device,
+                    )
+                with torch.amp.autocast("cuda", enabled=use_amp):
+                    pre_out_t = self.model.sample(
+                        src_01=pre_src_t,
+                        action_input=pre_overlay,
+                        steps=1,
+                        fidelity_scale=1.0,
+                        detail_scale=0.0,
+                        return_trajectory=False,
+                        tile_size=eff_tile,
+                        tile_overlap=eff_overlap,
+                        step_mode="legacy",
+                        skip_preserve=0.0,
+                    )
+                image_rgb_u8 = np.clip(
+                    np.round(pre_out_t[0].permute(1, 2, 0).cpu().numpy() * 255.0), 0.0, 255.0
+                ).astype(np.uint8)
+                fg_vec[dn_idx] = min(dn_val, 0.20)
+                bg_vec[dn_idx] = min(float(bg_vec[dn_idx]), 0.20)
+
         if use_ss:
             if abs(ss_factor - 2.0) < 1e-4:
                 ss_w, ss_h = target_w * 2, target_h * 2
@@ -297,18 +395,6 @@ class ControllableInferencer:
             .unsqueeze(0)
             .to(self.device)
         )
-
-        signed_types = getattr(self.config, "SIGNED_ACTION_TYPES", ["exposure", "warmth"])
-        fg_vec = parse_action_spec(action, self.config.DEGRADATION_TYPES, signed_types=signed_types)
-        bg_vec = parse_action_spec(bg_action, self.config.DEGRADATION_TYPES, signed_types=signed_types)
-
-        # When 2x/4x Super-Resolution Upscale is requested and action is not explicit 'none', engage SR slider!
-        if up_factor > 1 and (action or "").strip().lower() not in ("none", "preserve", "zero", "identity"):
-            sr_key = "super_resolution" if "super_resolution" in self.config.DEGRADATION_TYPES else "sharpen_focus"
-            if sr_key in self.config.DEGRADATION_TYPES:
-                sr_idx = self.config.DEGRADATION_TYPES.index(sr_key)
-                if fg_vec[sr_idx] < 1e-4:
-                    fg_vec[sr_idx] = 1.0
 
         resolved_mask = None
         if point_mask is not None:
@@ -342,23 +428,11 @@ class ControllableInferencer:
         if effective_detail_scale is None and self.ckpt_stage == "pixel_stage":
             effective_detail_scale = 0.0
 
-        eff_tile = (
-            int(getattr(self.config, "INFERENCE_TILE_SIZE", 512) or 0)
-            if tile_size is None
-            else int(tile_size)
-        )
-        eff_overlap = (
-            int(getattr(self.config, "INFERENCE_TILE_OVERLAP", 96) or 0)
-            if tile_overlap is None
-            else int(tile_overlap)
-        )
         if eff_tile > 0 and (h > eff_tile or w > eff_tile):
             print(
                 f"Restoring {w}x{h} image via seamless {eff_tile}x{eff_tile} tiles "
                 f"(overlap={eff_overlap}px)..."
             )
-
-        use_amp = (self.device.type == "cuda") and self.config.USE_AMP
         if bypass_trained:
             pred_t = src_t
             traj_tensors = [src_t] if return_trajectory else None

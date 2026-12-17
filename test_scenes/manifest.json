@@ -508,5 +508,274 @@
     "artist": "Brooke Cagle brookecagle",
     "license": "CC0",
     "source_url": "https://commons.wikimedia.org/wiki/File:Man_in_front_of_brick_wall_(Unsplash).jpg"
+  },
+  {
+    "category": "animals",
+    "clean_path": "clean/animals/animal_kingfisher_vivid.jpg",
+    "degraded_path": "degraded/animals/animal_kingfisher_vivid__sr_blind.png",
+    "recipe": "sr_blind",
+    "injected_state": {
+      "super_resolution": 0.78
+    },
+    "recommended_action": "super_resolution=1.00",
+    "commons_title": "File:Back of common kingfisher (Alcedo atthis).jpg",
+    "artist": "Alexis Lours",
+    "license": "CC BY 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3ABack_of_common_kingfisher_%28Alcedo_atthis%29.jpg"
+  },
+  {
+    "category": "animals",
+    "clean_path": "clean/animals/animal_scarlet_macaw_feathers.jpg",
+    "degraded_path": "degraded/animals/animal_scarlet_macaw_feathers__web_torture.png",
+    "recipe": "web_torture",
+    "injected_state": {
+      "denoise": 0.45,
+      "deartifact": 0.75,
+      "super_resolution": 0.7
+    },
+    "recommended_action": "denoise=1.00,deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Wearing Colombia Colors.jpg",
+    "artist": "Scarlettmarie27",
+    "license": "CC BY-SA 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3AWearing_Colombia_Colors.jpg"
+  },
+  {
+    "category": "text",
+    "clean_path": "clean/text/text_hong_kong_neon_cc0.jpg",
+    "degraded_path": "degraded/text/text_hong_kong_neon_cc0__night_noise_shake.png",
+    "recipe": "night_noise_shake",
+    "injected_state": {
+      "denoise": 0.65,
+      "deblur_motion": 0.5
+    },
+    "recommended_action": "denoise=1.00,deblur_motion=1.00",
+    "commons_title": "File:Hong Kong night street 2.jpg",
+    "artist": "Wilfredo Rodr\u00edguez (Wilfredor)",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3AHong_Kong_night_street_2.jpg"
+  },
+  {
+    "category": "night",
+    "clean_path": "clean/night/night_rainy_neon_reflections.jpg",
+    "degraded_path": "degraded/night/night_rainy_neon_reflections__heavy_noise.png",
+    "recipe": "heavy_noise",
+    "injected_state": {
+      "denoise": 0.78
+    },
+    "recommended_action": "denoise=1.00",
+    "commons_title": "File:DFC 6241 Neon-lit art installations glow over a rainy night in Pattaya reflections shimmering on the wet pavement as scooters and cars pass by.jpg",
+    "artist": "PattayaPatrol",
+    "license": "CC BY-SA 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3ADFC_6241_Neon-lit_art_installations_glow_over_a_rainy_night_in_Pattaya_reflections_shimmering_on_the_wet_pavement_as_scooters_and_cars_pass_by.jpg"
+  },
+  {
+    "category": "cities",
+    "clean_path": "clean/cities/city_trinity_library_hall.jpg",
+    "degraded_path": "degraded/cities/city_trinity_library_hall__sr_jpeg_blur.png",
+    "recipe": "sr_jpeg_blur",
+    "injected_state": {
+      "super_resolution": 0.72,
+      "deartifact": 0.6
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Long Room Interior, Trinity College Dublin, Ireland - Diliff.jpg",
+    "artist": "Diliff",
+    "license": "CC BY-SA 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3ALong_Room_Interior%2C_Trinity_College_Dublin%2C_Ireland_-_Diliff.jpg"
+  },
+  {
+    "category": "people",
+    "clean_path": "clean/people/person_woman_smiling_cc0.jpg",
+    "degraded_path": "degraded/people/person_woman_smiling_cc0__sr_mild_jpeg.png",
+    "recipe": "sr_mild_jpeg",
+    "injected_state": {
+      "super_resolution": 0.65,
+      "deartifact": 0.55
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Smiling woman with a phone (Unsplash).jpg",
+    "artist": "rawpixel.com rawpixel",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3ASmiling_woman_with_a_phone_%28Unsplash%29.jpg"
+  },
+  {
+    "category": "people",
+    "clean_path": "clean/people/person_bw_freckles_cc0.jpg",
+    "degraded_path": "degraded/people/person_bw_freckles_cc0__lowlight_noise.png",
+    "recipe": "lowlight_noise",
+    "injected_state": {
+      "denoise": 0.72
+    },
+    "recommended_action": "denoise=1.00",
+    "commons_title": "File:Curly hair and freckles man (Unsplash).jpg",
+    "artist": "Jeremy Bishop tidesinourveins",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3ACurly_hair_and_freckles_man_%28Unsplash%29.jpg"
+  },
+  {
+    "category": "text",
+    "clean_path": "clean/text/text_laurelhurst_theater_neon.jpg",
+    "degraded_path": "degraded/text/text_laurelhurst_theater_neon__sr_jpeg_blur.png",
+    "recipe": "sr_jpeg_blur",
+    "injected_state": {
+      "super_resolution": 0.7,
+      "deartifact": 0.55
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Laurelhurst Theater neon sign - front view.jpg",
+    "artist": "radcliffe dacanay",
+    "license": "CC BY 2.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3ALaurelhurst_Theater_neon_sign_-_front_view.jpg"
+  },
+  {
+    "category": "text",
+    "clean_path": "clean/text/text_paris_vieux_cafe.jpg",
+    "degraded_path": "degraded/text/text_paris_vieux_cafe__sr_jpeg_blur.png",
+    "recipe": "sr_jpeg_blur",
+    "injected_state": {
+      "super_resolution": 0.72,
+      "deartifact": 0.55
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Au Vieux Paris d'Arcole, 1 May 2018.jpg",
+    "artist": "Pedro Szekely from Los Angeles, USA",
+    "license": "CC BY-SA 2.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3AAu_Vieux_Paris_d%27Arcole%2C_1_May_2018.jpg"
+  },
+  {
+    "category": "night",
+    "clean_path": "clean/night/night_milky_way_elbrus.jpg",
+    "degraded_path": "degraded/night/night_milky_way_elbrus__lowlight_noise.png",
+    "recipe": "lowlight_noise",
+    "injected_state": {
+      "denoise": 0.75,
+      "exposure": -0.45
+    },
+    "recommended_action": "denoise=1.00,exposure=0.45",
+    "commons_title": "File:Milky way in Elbrus.jpg",
+    "artist": "oliwok",
+    "license": "CC BY 4.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3AMilky_way_in_Elbrus.jpg"
+  },
+  {
+    "category": "night",
+    "clean_path": "clean/night/night_shibuya_crossing_tokyo.jpg",
+    "degraded_path": "degraded/night/night_shibuya_crossing_tokyo__night_handheld.png",
+    "recipe": "night_handheld",
+    "injected_state": {
+      "denoise": 0.68,
+      "deartifact": 0.55,
+      "exposure": -0.35
+    },
+    "recommended_action": "denoise=1.00,deartifact=1.00,exposure=0.35",
+    "commons_title": "File:Tokyo Shibuya Scramble Crossing 2018-10-09.jpg",
+    "artist": "Benh LIEU SONG (Flickr)",
+    "license": "CC BY-SA 2.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3ATokyo_Shibuya_Scramble_Crossing_2018-10-09.jpg"
+  },
+  {
+    "category": "landscapes",
+    "clean_path": "clean/landscapes/landscape_lofoten_norway_peaks.jpg",
+    "degraded_path": "degraded/landscapes/landscape_lofoten_norway_peaks__hazy_lowres.png",
+    "recipe": "hazy_lowres",
+    "injected_state": {
+      "dehaze": 0.65,
+      "super_resolution": 0.6,
+      "deartifact": 0.5
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00,dehaze=1.00",
+    "commons_title": "File:Cirrus front over Austnesfjorden, Austv\u00e5g\u00f8ya, Lofoten, Norway, 2015 April.jpg",
+    "artist": "Ximonic (Simo R\u00e4s\u00e4nen)",
+    "license": "CC BY-SA 3.0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3ACirrus_front_over_Austnesfjorden%2C_Austv%C3%A5g%C3%B8ya%2C_Lofoten%2C_Norway%2C_2015_April.jpg"
+  },
+  {
+    "category": "animals",
+    "clean_path": "clean/animals/animal_tiger_thirsty_cc0.jpg",
+    "degraded_path": "degraded/animals/animal_tiger_thirsty_cc0__jpeg_sr.png",
+    "recipe": "jpeg_sr",
+    "injected_state": {
+      "deartifact": 0.7,
+      "super_resolution": 0.72
+    },
+    "recommended_action": "deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Thirsty tiger (Unsplash).jpg",
+    "artist": "Austin Neill arstyy",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3AThirsty_tiger_%28Unsplash%29.jpg"
+  },
+  {
+    "category": "animals",
+    "clean_path": "clean/animals/animal_peacock_feathers_cc0.jpg",
+    "degraded_path": "degraded/animals/animal_peacock_feathers_cc0__sr_blind.png",
+    "recipe": "sr_blind",
+    "injected_state": {
+      "super_resolution": 0.78
+    },
+    "recommended_action": "super_resolution=1.00",
+    "commons_title": "File:Peacocking (Unsplash).jpg",
+    "artist": "Hannes Wolf hannes_wolf",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3APeacocking_%28Unsplash%29.jpg"
+  },
+  {
+    "category": "nature",
+    "clean_path": "clean/nature/nature_sakura_blossoms_cc0.jpg",
+    "degraded_path": "degraded/nature/nature_sakura_blossoms_cc0__jpeg_banding.png",
+    "recipe": "jpeg_banding",
+    "injected_state": {
+      "deartifact": 0.75
+    },
+    "recommended_action": "deartifact=1.00",
+    "commons_title": "File:Cherry blossom (Unsplash).jpg",
+    "artist": "Peng Productions\u00ae thisispeng",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3ACherry_blossom_%28Unsplash%29.jpg"
+  },
+  {
+    "category": "cities",
+    "clean_path": "clean/cities/city_venice_red_facade_cc0.jpg",
+    "degraded_path": "degraded/cities/city_venice_red_facade_cc0__motion_blur.png",
+    "recipe": "motion_blur",
+    "injected_state": {
+      "deblur_motion": 0.65
+    },
+    "recommended_action": "deblur_motion=1.00",
+    "commons_title": "File:Venice (Unsplash).jpg",
+    "artist": "Gabriele Diwald gabrielediwald",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3AVenice_%28Unsplash%29.jpg"
+  },
+  {
+    "category": "cities",
+    "clean_path": "clean/cities/city_havana_vintage_car_cc0.jpg",
+    "degraded_path": "degraded/cities/city_havana_vintage_car_cc0__web_torture.png",
+    "recipe": "web_torture",
+    "injected_state": {
+      "denoise": 0.4,
+      "deartifact": 0.7,
+      "super_resolution": 0.65
+    },
+    "recommended_action": "denoise=1.00,deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Yellow vintage car Havana (Unsplash).jpg",
+    "artist": "Wolf Schram wolfbroadcast",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3AYellow_vintage_car_Havana_%28Unsplash%29.jpg"
+  },
+  {
+    "category": "people",
+    "clean_path": "clean/people/person_closeup_portrait_cc0.jpg",
+    "degraded_path": "degraded/people/person_closeup_portrait_cc0__web_torture.png",
+    "recipe": "web_torture",
+    "injected_state": {
+      "denoise": 0.45,
+      "deartifact": 0.65,
+      "super_resolution": 0.65
+    },
+    "recommended_action": "denoise=1.00,deartifact=1.00,super_resolution=1.00",
+    "commons_title": "File:Face portrait (Unsplash).jpg",
+    "artist": "William Stitt willpower",
+    "license": "CC0",
+    "source_url": "https://commons.wikimedia.org/wiki/File%3AFace_portrait_%28Unsplash%29.jpg"
   }
 ]

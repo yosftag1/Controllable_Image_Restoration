@@ -1200,14 +1200,40 @@ def test_hf_space_deployment_offline():
 
     assert "skip_preserve" in _fn_arg_names("models/skip_vae.py", "decode_with_skips")
     assert {"step_mode", "skip_preserve"}.issubset(_fn_arg_names("models/controllable_restorer.py", "sample"))
-    assert {"step_mode", "skip_preserve", "supersample_2x", "unsharp_amount"}.issubset(
+    assert {"step_mode", "skip_preserve", "supersample_2x", "unsharp_amount", "supersample_scale", "pre_denoise_1x"}.issubset(
         _fn_arg_names("inference.py", "restore")
     )
     assert {"stage1_steps_val", "step_mode_val", "supersample_2x_on", "skip_preserve_val", "unsharp_val"}.issubset(
         _fn_arg_names("app.py", "_run_restore")
     )
+    assert {"case_k", "prob_k", "sev_k", "det_pct", "str_pct", "fast_on"}.issubset(
+        _fn_arg_names("app.py", "_run_simple_restore")
+    )
 
-    print("[PASS] Hugging Face Spaces ZeroGPU import hygiene, 8 examples & bundle staging verified.")
+    # 6. Verify calibrated Case x Severity profiles & safe caps
+    from utils.calibration_profiles import (
+        CASE_ORDER,
+        PROBLEM_ORDER,
+        get_default_detail_pct,
+        resolve_simple_controls,
+    )
+
+    for ck in CASE_ORDER:
+        for pk in PROBLEM_ORDER:
+            for sev in ("mild", "medium", "heavy"):
+                def_pct = get_default_detail_pct(ck, pk, sev)
+                assert 0.0 <= def_pct <= 100.0
+                res_max = resolve_simple_controls(ck, pk, sev, detail_pct=100.0, strength_pct=100.0)
+                assert res_max["detail_scale"] <= res_max["safe_caps"]["max_detail_scale"] + 1e-6
+                if pk == "upscale_2x":
+                    assert res_max["upscale"] == 2 and res_max["supersample_scale"] == 1.0
+                if ck in ("text_signage", "portraits", "night_lowlight", "cities_architecture"):
+                    assert res_max["gen_refine_strength"] == 0.0
+                res_fast = resolve_simple_controls(ck, pk, sev, detail_pct=100.0, fast_mode=True)
+                assert res_fast["supersample_scale"] == 1.0 and res_fast["gen_refine_strength"] == 0.0
+                assert res_fast["pre_denoise_1x"] is False
+
+    print("[PASS] Hugging Face Spaces ZeroGPU import hygiene, calibrated profiles, 8 examples & bundle staging verified.")
 
 
 if __name__ == "__main__":
