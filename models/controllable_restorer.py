@@ -1091,6 +1091,39 @@ class ControllableRestorer(nn.Module):
 
         return (wy[:, None] * wx[None, :]).clamp_(min=1e-5).unsqueeze(0).unsqueeze(0)
 
+    @staticmethod
+    def _blend_tile_semantics(
+        sem_out: Dict[str, torch.Tensor],
+        global_sem_vec: Optional[torch.Tensor],
+        global_sem_tokens: Optional[torch.Tensor],
+        blend_w: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Blend whole-image DINOv2 context into tile-local semantics so zoomed tiles retain scene identity."""
+        w = min(0.80, max(0.0, float(blend_w or 0.0)))
+        if global_sem_vec is None or w <= 1e-4:
+            return sem_out["tokens"], sem_out["global"]
+
+        loc_global = sem_out["global"].float()
+        g_vec = global_sem_vec.to(device=loc_global.device, dtype=torch.float32)
+        if g_vec.shape[0] != loc_global.shape[0] and loc_global.shape[0] % g_vec.shape[0] == 0:
+            g_vec = g_vec.repeat(loc_global.shape[0] // g_vec.shape[0], 1)
+        sem_global = (1.0 - w) * loc_global + w * g_vec
+
+        if global_sem_tokens is not None and "grid" in sem_out:
+            tile_tok16 = (
+                F.adaptive_avg_pool2d(sem_out["grid"].float(), (4, 4))
+                .flatten(2)
+                .transpose(1, 2)
+            )
+            g_tok = global_sem_tokens.to(device=tile_tok16.device, dtype=torch.float32)
+            if g_tok.shape[0] != tile_tok16.shape[0] and tile_tok16.shape[0] % g_tok.shape[0] == 0:
+                g_tok = g_tok.repeat(tile_tok16.shape[0] // g_tok.shape[0], 1, 1)
+            tok_w = 0.50 * w
+            sem_tokens = (1.0 - tok_w) * tile_tok16 + tok_w * g_tok
+        else:
+            sem_tokens = sem_out["tokens"]
+        return sem_tokens, sem_global
+
     @torch.no_grad()
     def _sample_single(
         self,
@@ -1102,6 +1135,9 @@ class ControllableRestorer(nn.Module):
         return_trajectory: bool = False,
         step_mode: str = "legacy",
         skip_preserve: float = 0.0,
+        global_sem_vec: Optional[torch.Tensor] = None,
+        global_sem_tokens: Optional[torch.Tensor] = None,
+        global_sem_blend: float = 0.0,
     ):
         _, _, h, w = src_01.shape
         action_map = self.action_overlay.ensure_spatial_map(action_input, h, w)
@@ -1131,8 +1167,11 @@ class ControllableRestorer(nn.Module):
                 act_padded = action_map
 
             sem_out = self.semantic_encoder(cur_padded)
+            sem_tokens, sem_global = self._blend_tile_semantics(
+                sem_out, global_sem_vec, global_sem_tokens, global_sem_blend
+            )
             step_act = (act_padded / float(steps)) if mode == "latent_fractional" else act_padded
-            cross_tokens = self.action_overlay(step_act, sem_out["tokens"], sem_out["global"])
+            cross_tokens = self.action_overlay(step_act, sem_tokens, sem_global)
             del sem_out
 
             z_cur, enc_skips = self.skip_vae.encode_with_skips(cur_padded)
@@ -1233,7 +1272,10 @@ class ControllableRestorer(nn.Module):
                 act_padded = act_step
 
             sem_out = self.semantic_encoder(cur_padded)
-            cross_tokens = self.action_overlay(act_padded, sem_out["tokens"], sem_out["global"])
+            sem_tokens, sem_global = self._blend_tile_semantics(
+                sem_out, global_sem_vec, global_sem_tokens, global_sem_blend
+            )
+            cross_tokens = self.action_overlay(act_padded, sem_tokens, sem_global)
             del sem_out
 
             if mode == "rgb_progressive" and steps > 1:
@@ -1350,6 +1392,23 @@ class ControllableRestorer(nn.Module):
         if action_input.ndim == 4:
             full_act_4d = self.action_overlay.ensure_spatial_map(action_input, h, w)
 
+        # Compute whole-image DINOv2 semantics once so zoomed-in tiles keep full scene identity
+        max_sem_side = 518
+        if max(h, w) > max_sem_side:
+            sem_sc = float(max_sem_side) / float(max(h, w))
+            sem_h = max(self.semantic_encoder.patch_size, int(round(h * sem_sc)))
+            sem_w = max(self.semantic_encoder.patch_size, int(round(w * sem_sc)))
+            sem_full_in = F.interpolate(src_01, size=(sem_h, sem_w), mode="bilinear", align_corners=False)
+        else:
+            sem_full_in = src_01
+        full_sem = self.semantic_encoder(sem_full_in)
+        full_sem_global = full_sem["global"]
+        full_sem_grid = full_sem["grid"].float()
+        del full_sem, sem_full_in
+
+        tile_area_ratio = float(tile_h * tile_w) / float(max(1, h * w))
+        ctx_w = min(0.75, max(0.25, 1.0 - math.sqrt(tile_area_ratio)))
+
         acc_rgb = torch.zeros_like(src_01, dtype=torch.float32)
         acc_w = torch.zeros((1, 1, h, w), device=src_01.device, dtype=torch.float32)
         acc_traj = (
@@ -1360,10 +1419,42 @@ class ControllableRestorer(nn.Module):
 
         for y0 in y_starts:
             y1 = y0 + tile_h
+            ys = torch.linspace(
+                (y0 + 0.5) / float(h) * 2.0 - 1.0,
+                (y1 - 0.5) / float(h) * 2.0 - 1.0,
+                4,
+                device=src_01.device,
+                dtype=torch.float32,
+            )
             for x0 in x_starts:
                 x1 = x0 + tile_w
                 src_tile = src_01[:, :, y0:y1, x0:x1]
                 act_tile = full_act_4d[:, :, y0:y1, x0:x1] if full_act_4d is not None else action_input
+
+                xs = torch.linspace(
+                    (x0 + 0.5) / float(w) * 2.0 - 1.0,
+                    (x1 - 0.5) / float(w) * 2.0 - 1.0,
+                    4,
+                    device=src_01.device,
+                    dtype=torch.float32,
+                )
+                gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+                sample_grid = (
+                    torch.stack([gx, gy], dim=-1)
+                    .unsqueeze(0)
+                    .expand(src_01.shape[0], -1, -1, -1)
+                )
+                tile_global_tokens = (
+                    F.grid_sample(
+                        full_sem_grid,
+                        sample_grid,
+                        mode="bilinear",
+                        padding_mode="border",
+                        align_corners=False,
+                    )
+                    .flatten(2)
+                    .transpose(1, 2)
+                )
 
                 win = self._build_tile_feather_window(
                     y0, y1, x0, x1, h, w, tile_overlap, device=src_01.device
@@ -1378,6 +1469,9 @@ class ControllableRestorer(nn.Module):
                         return_trajectory=True,
                         step_mode=step_mode,
                         skip_preserve=skip_preserve,
+                        global_sem_vec=full_sem_global,
+                        global_sem_tokens=tile_global_tokens,
+                        global_sem_blend=ctx_w,
                     )
                     acc_rgb[:, :, y0:y1, x0:x1].add_(tile_out.float() * win)
                     for s_idx, frame_t in enumerate(tile_traj):
@@ -1392,6 +1486,9 @@ class ControllableRestorer(nn.Module):
                         return_trajectory=False,
                         step_mode=step_mode,
                         skip_preserve=skip_preserve,
+                        global_sem_vec=full_sem_global,
+                        global_sem_tokens=tile_global_tokens,
+                        global_sem_blend=ctx_w,
                     )
                     acc_rgb[:, :, y0:y1, x0:x1].add_(tile_out.float() * win)
 

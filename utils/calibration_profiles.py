@@ -611,6 +611,7 @@ def resolve_simple_controls(
     s2_strength = min(float(prof["max_stage2_strength"]), float(rec["s2_strength"])) if use_s2 else 0.0
     s2_lock = float(rec["s2_lock"]) if use_s2 else 0.75
     s2_corr = 0.85 if use_s2 else 0.0
+    s2_skip = 0.35 if use_s2 else 0.0
 
     tags: List[str] = []
     if upscale > 1:
@@ -629,7 +630,7 @@ def resolve_simple_controls(
     if steps > 1:
         tags.append(f"{steps}-step {step_mode}")
     if use_s2:
-        tags.append(f"Stage-2 s={s2_strength:.2f} (lock={s2_lock:.2f})")
+        tags.append(f"Stage-2 s={s2_strength:.2f} (DDIM, skip={s2_skip:.2f}, lock={s2_lock:.2f})")
     else:
         tags.append("Stage-2 OFF" if prof["allow_stage2"] else "Stage-2 LOCKED OFF")
 
@@ -654,6 +655,9 @@ def resolve_simple_controls(
         "gen_structure_lock": s2_lock,
         "gen_refine_steps": 1,
         "gen_corrector_strength": s2_corr,
+        "gen_sampler": "ddim",
+        "gen_skip_vae_strength": s2_skip,
+        "gen_skip_vae_edge_mask": True,
         "safe_caps": {
             "max_detail_scale": max_detail,
             "allow_stage2": bool(prof["allow_stage2"]),

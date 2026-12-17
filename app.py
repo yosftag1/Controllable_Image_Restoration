@@ -756,7 +756,7 @@ def build_gradio_app(
                                 choices=[("1x (Same Size)", 1), ("2x Super-Res", 2), ("4x Super-Res", 4)],
                                 value=1,
                                 label="Output Upscale",
-                                info="2x/4x runs bicubic pre-upscale + tiled Super-Resolution",
+                                info="2× runs tiled SR | 4× cascades 2× → 2× with whole-image DINOv2 context",
                                 scale=2,
                             )
 
@@ -840,10 +840,10 @@ def build_gradio_app(
                                 )
                                 gen_steps_slider = gr.Slider(
                                     minimum=1,
-                                    maximum=8,
+                                    maximum=4,
                                     value=int(getattr(inferencer.config, "DEFAULT_GEN_REFINE_STEPS", 1)),
                                     step=1,
-                                    label="Steps (1–8)",
+                                    label="Steps (1–4)",
                                     scale=2,
                                 )
                                 gen_seed_num = gr.Number(
@@ -854,13 +854,13 @@ def build_gradio_app(
                                 )
                             gen_sampler_dd = gr.Dropdown(
                                 choices=[
-                                    ("Ancestral Re-Noise (SD-Turbo Default)", "ancestral"),
-                                    ("DDIM Deterministic (No Re-Noise)", "ddim"),
+                                    ("DDIM Deterministic (Recommended)", "ddim"),
                                     ("DDIM Low-Noise Hybrid (η=0.35)", "ddim_hybrid"),
+                                    ("Ancestral Re-Noise (Legacy)", "ancestral"),
                                 ],
-                                value="ancestral",
+                                value=str(getattr(inferencer.config, "DEFAULT_GEN_SAMPLER", "ddim")),
                                 label="Stage-2 Sampler",
-                                info="Use DDIM when Steps >= 3 to stop fresh noise from scrambling thin lines",
+                                info="DDIM prevents fresh noise from erasing thin lines on 2–4 step passes",
                             )
                             gen_prompt_box = gr.Textbox(
                                 value="",
@@ -889,50 +889,29 @@ def build_gradio_app(
                                 open=(not is_hf_space),
                             ):
                                 with gr.Row():
-                                    corr_up1_slider = gr.Slider(
-                                        minimum=0.0,
-                                        maximum=1.5,
-                                        value=1.0,
-                                        step=0.05,
-                                        label="up_1 (Coarse H/16) Ratio",
-                                        info="Try 0.35–0.55 to stop erasing thin lines while keeping up_2 strong",
-                                    )
-                                    corr_up2_slider = gr.Slider(
-                                        minimum=0.0,
-                                        maximum=1.5,
-                                        value=1.0,
-                                        step=0.05,
-                                        label="up_2 (Fine H/8) Ratio",
-                                        info="Keep ~1.0 for crisp local texture correction",
-                                    )
-                                    corr_sched_dd = gr.Dropdown(
-                                        choices=[
-                                            ("Constant (Every Step)", "constant"),
-                                            ("Decay High → Low (1.0 → 0.25)", "linear_decay"),
-                                            ("Ramp Low → High (0.25 → 1.0)", "linear_ramp"),
-                                            ("Final Step Only", "last_only"),
-                                            ("First Step Only", "first_only"),
-                                            ("Split Evenly (1/N per Step)", "split_decayed"),
-                                        ],
-                                        value="constant",
-                                        label="Corrector Step Schedule",
-                                    )
-                                with gr.Row():
                                     gen_skip_vae_slider = gr.Slider(
                                         minimum=0.0,
                                         maximum=1.0,
-                                        value=0.0,
+                                        value=float(getattr(inferencer.config, "DEFAULT_GEN_SKIP_VAE_STRENGTH", 0.35)),
                                         step=0.05,
                                         label="Stage-2 Skip-VAE Line Injection",
-                                        info="Injects Stage-1 H/2 & H/4 VAE skips into Stage-2 decode (try 0.15–0.40)",
+                                        info="Injects Stage-1 H/2 & H/4 VAE skips to prevent thin-line deletion (0.35–0.50 recommended)",
                                         scale=3,
                                     )
                                     gen_skip_edge_chk = gr.Checkbox(
-                                        value=True,
+                                        value=bool(getattr(inferencer.config, "DEFAULT_GEN_SKIP_VAE_EDGE_MASK", True)),
                                         label="Edge-Mask Skip-VAE (Lines Only)",
                                         info="Restricts Skip-VAE injection to thin lines/edges so flat textures stay 100% Stage-2",
                                         scale=2,
                                     )
+                                corr_sched_dd = gr.Dropdown(
+                                    choices=[
+                                        ("Constant (Every Step — Recommended)", "constant"),
+                                        ("Decay High → Low (1.0 → 0.25)", "linear_decay"),
+                                    ],
+                                    value="constant",
+                                    label="Corrector Step Schedule (when Steps > 1)",
+                                )
                             with gr.Accordion(
                                 "Feature Corrector Checkpoint",
                                 open=(inferencer.refiner.feature_corrector is None),
@@ -1056,14 +1035,25 @@ def build_gradio_app(
                                 interactive=False,
                             )
 
+                        default_tile_px = int(getattr(inferencer.config, "INFERENCE_TILE_SIZE", 512) or 512)
+                        if _is_zerogpu():
+                            default_tile_px = max(default_tile_px, 768)
+                        elif inferencer.device.type == "cuda" and torch.cuda.is_available():
+                            try:
+                                vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+                                if vram_gb >= 12.0:
+                                    default_tile_px = max(default_tile_px, 768)
+                            except Exception:
+                                pass
+
                         with gr.Accordion("Advanced High-Res Tiling & Full-Frame Lens Distortion", open=False):
                             tile_slider = gr.Slider(
                                 minimum=0,
                                 maximum=1024,
-                                value=int(getattr(inferencer.config, "INFERENCE_TILE_SIZE", 512) or 512),
+                                value=default_tile_px,
                                 step=64,
                                 label="Seamless Tile Size (px)",
-                                info="512 recommended for 2K/4K photos (0 = untiled)",
+                                info="512 = low VRAM | 768 recommended for 2×/4× Super-Res (0 = untiled)",
                             )
                             lens_k1_slider = gr.Slider(
                                 minimum=-0.35,
@@ -1346,8 +1336,6 @@ def build_gradio_app(
             gen_adaptive_on: bool,
             use_corr_on: bool,
             corr_strength_val: float,
-            corr_up1_val: float,
-            corr_up2_val: float,
             corr_sched_val: str,
             gen_sampler_val: str,
             gen_skip_vae_val: float,
@@ -1372,15 +1360,21 @@ def build_gradio_app(
             eff_scale = float(up_factor) * float(ss_scale)
             space_cap_note = ""
             if _is_hf_space():
-                max_out_side = int(os.environ.get("HF_SPACE_MAX_OUTPUT_SIDE", "2048") or 2048)
+                max_out_side = int(os.environ.get("HF_SPACE_MAX_OUTPUT_SIDE", "2560") or 2560)
                 cur_max = max(rgb.shape[:2])
+                if max_out_side > 0 and up_factor == 4 and cur_max * 4 > max_out_side and cur_max * 2 <= max_out_side:
+                    up_factor = 2
+                    eff_scale = float(up_factor) * float(ss_scale)
+                    space_cap_note = (
+                        f" *(capped to 2× to preserve native {rgb.shape[1]}×{rgb.shape[0]} pixels under Space {max_out_side}px limit)*"
+                    )
                 if max_out_side > 0 and cur_max * eff_scale > max_out_side:
                     max_in_side = max(256, int(max_out_side / max(1.0, eff_scale)))
                     scale = float(max_in_side) / float(cur_max)
                     nw = max(64, int(round(rgb.shape[1] * scale)))
                     nh = max(64, int(round(rgb.shape[0] * scale)))
                     rgb = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA)
-                    space_cap_note = f" *(resized input to {nw}×{nh} for Space {max_out_side}px cap)*"
+                    space_cap_note += f" *(resized input to {nw}×{nh} for Space {max_out_side}px cap)*"
 
             fg_spec = _format_sliders_to_action_spec(list(slider_vals))
             bg_clean = (bg_spec or "none").strip()
@@ -1449,10 +1443,8 @@ def build_gradio_app(
                     gen_adaptive_strength=bool(gen_adaptive_on),
                     gen_pnp_lock=eff_pnp,
                     gen_corrector_strength=eff_corr,
-                    gen_corrector_up1_scale=float(corr_up1_val),
-                    gen_corrector_up2_scale=float(corr_up2_val),
                     gen_corrector_schedule=str(corr_sched_val or "constant"),
-                    gen_sampler=str(gen_sampler_val or "ancestral"),
+                    gen_sampler=str(gen_sampler_val or "ddim"),
                     gen_skip_vae_strength=float(gen_skip_vae_val or 0.0),
                     gen_skip_vae_edge_mask=bool(gen_skip_edge_on),
                     step_mode=s1_mode,
@@ -1478,14 +1470,10 @@ def build_gradio_app(
             h, w = restored_u8.shape[:2]
             if gen_str > 1e-4:
                 ref_tags = [f"{int(gen_steps_val or 1)}st"]
-                if str(gen_sampler_val or "ancestral") != "ancestral":
+                if str(gen_sampler_val or "ddim") != "ancestral":
                     ref_tags.append(str(gen_sampler_val))
                 if inferencer.refiner.feature_corrector is not None and eff_corr > 1e-4:
                     ref_tags.append(f"corr={eff_corr:.2f}")
-                    if abs(float(corr_up1_val) - 1.0) > 1e-3:
-                        ref_tags.append(f"up1={float(corr_up1_val):.2f}")
-                    if abs(float(corr_up2_val) - 1.0) > 1e-3:
-                        ref_tags.append(f"up2={float(corr_up2_val):.2f}")
                     if str(corr_sched_val or "constant") != "constant":
                         ref_tags.append(f"sched={corr_sched_val}")
                 if float(gen_skip_vae_val or 0.0) > 1e-4:
@@ -1579,8 +1567,6 @@ def build_gradio_app(
                 gen_adaptive_chk,
                 use_corr_chk,
                 corr_strength_slider,
-                corr_up1_slider,
-                corr_up2_slider,
                 corr_sched_dd,
                 gen_sampler_dd,
                 gen_skip_vae_slider,
@@ -1734,15 +1720,21 @@ def build_gradio_app(
             eff_scale = float(up_factor) * float(ss_scale)
             space_cap_note = ""
             if _is_hf_space():
-                max_out_side = int(os.environ.get("HF_SPACE_MAX_OUTPUT_SIDE", "2048") or 2048)
+                max_out_side = int(os.environ.get("HF_SPACE_MAX_OUTPUT_SIDE", "2560") or 2560)
                 cur_max = max(rgb.shape[:2])
+                if max_out_side > 0 and up_factor == 4 and cur_max * 4 > max_out_side and cur_max * 2 <= max_out_side:
+                    up_factor = 2
+                    eff_scale = float(up_factor) * float(ss_scale)
+                    space_cap_note = (
+                        f" *(capped to 2× to preserve native {rgb.shape[1]}×{rgb.shape[0]} pixels under Space {max_out_side}px limit)*"
+                    )
                 if max_out_side > 0 and cur_max * eff_scale > max_out_side:
                     max_in_side = max(256, int(max_out_side / max(1.0, eff_scale)))
                     scale = float(max_in_side) / float(cur_max)
                     nw = max(64, int(round(rgb.shape[1] * scale)))
                     nh = max(64, int(round(rgb.shape[0] * scale)))
                     rgb = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA)
-                    space_cap_note = f" *(resized input to {nw}×{nh} for Space {max_out_side}px cap)*"
+                    space_cap_note += f" *(resized input to {nw}×{nh} for Space {max_out_side}px cap)*"
 
             active_mask = None
             mask_preview = None
@@ -1770,6 +1762,9 @@ def build_gradio_app(
                     gen_structure_lock=float(cfg_res["gen_structure_lock"]),
                     gen_refine_steps=int(cfg_res["gen_refine_steps"]),
                     gen_corrector_strength=float(cfg_res["gen_corrector_strength"]),
+                    gen_sampler=str(cfg_res.get("gen_sampler", "ddim")),
+                    gen_skip_vae_strength=float(cfg_res.get("gen_skip_vae_strength", 0.0)),
+                    gen_skip_vae_edge_mask=bool(cfg_res.get("gen_skip_vae_edge_mask", True)),
                     step_mode=str(cfg_res["step_mode"]),
                     skip_preserve=float(cfg_res["skip_preserve"]),
                     supersample_2x=bool(cfg_res["supersample_2x"]),

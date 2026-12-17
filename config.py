@@ -88,6 +88,9 @@ class Config:
     DEFAULT_GEN_ADAPTIVE_STRENGTH = True
     DEFAULT_GEN_PNP_LOCK = 0.0
     DEFAULT_CORRECTOR_STRENGTH = 0.85
+    DEFAULT_GEN_SAMPLER = "ddim"
+    DEFAULT_GEN_SKIP_VAE_STRENGTH = 0.35
+    DEFAULT_GEN_SKIP_VAE_EDGE_MASK = True
 
     # Native 1-Step ADD-distilled SD-Turbo midpoint (`t=499`: 1/sqrt_ab=1.90, strong crisp prior, stable FP16)
     DEFAULT_INFERENCE_STEPS = 1

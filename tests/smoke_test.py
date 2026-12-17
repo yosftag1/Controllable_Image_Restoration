@@ -536,7 +536,7 @@ def test_model_and_stages_mock():
     assert tiled_out.shape == (1, 3, 100, 110) and len(tiled_traj) == 3
     assert torch.allclose(tiled_out[:, :, :, 50:], big_src[:, :, :, 50:], atol=1e-6)
 
-    for m_name in ("latent_fractional", "latent_damped", "rgb_fractional"):
+    for m_name in ("latent_fractional", "latent_damped", "rgb_fractional", "rgb_progressive"):
         ms_out = model.sample(
             src[:1],
             neg_act,
@@ -1266,6 +1266,12 @@ def test_hf_space_deployment_offline():
         "skip_vae_edge_mask",
     }.issubset(_fn_arg_names("models/generative_refiner.py", "refine"))
     assert {"step_mode", "skip_preserve"}.issubset(_fn_arg_names("models/controllable_restorer.py", "sample"))
+    assert {"global_sem_vec", "global_sem_tokens", "global_sem_blend"}.issubset(
+        _fn_arg_names("models/controllable_restorer.py", "_sample_single")
+    )
+    assert {"sem_out", "global_sem_vec", "global_sem_tokens", "blend_w"}.issubset(
+        _fn_arg_names("models/controllable_restorer.py", "_blend_tile_semantics")
+    )
     assert {
         "step_mode",
         "skip_preserve",
@@ -1286,8 +1292,6 @@ def test_hf_space_deployment_offline():
         "supersample_2x_on",
         "skip_preserve_val",
         "unsharp_val",
-        "corr_up1_val",
-        "corr_up2_val",
         "corr_sched_val",
         "gen_sampler_val",
         "gen_skip_vae_val",
@@ -1345,6 +1349,10 @@ def test_hf_space_deployment_offline():
                     assert res_max["supersample_scale"] == 1.0
                 res_hi = resolve_simple_controls(ck, pk, sev, detail_pct=100.0, input_max_side=1024)
                 assert 1024 * res_hi["supersample_scale"] <= 1536.5
+                if res_max["gen_refine_strength"] > 1e-4:
+                    assert res_max["gen_sampler"] == "ddim"
+                    assert abs(res_max["gen_skip_vae_strength"] - 0.35) < 1e-6
+                    assert res_max["gen_skip_vae_edge_mask"] is True
 
     assert {
         "corrector_up1_scale",

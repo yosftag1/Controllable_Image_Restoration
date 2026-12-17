@@ -268,6 +268,79 @@ class ControllableInferencer:
             )
 
         up_factor = max(1, int(upscale or 1))
+        is_identity_req = (action or "").strip().lower() in ("none", "preserve", "zero", "identity")
+
+        # Progressive cascaded 2x -> 2x SR for 4x upscale keeps both passes inside the model's ~2x sweet spot
+        if up_factor == 4 and (not bypass_trained) and (not is_identity_req):
+            mid_2x_u8, mid_mask, _ = self.restore(
+                image_rgb_u8=image_rgb_u8,
+                action=action,
+                bg_action=bg_action,
+                point_mask=point_mask,
+                mask_path=mask_path,
+                mask_2d=mask_2d,
+                mask_threshold=mask_threshold,
+                feather_sigma=feather_sigma,
+                steps=steps,
+                fidelity_scale=fidelity_scale,
+                detail_scale=detail_scale,
+                return_trajectory=False,
+                tile_size=tile_size,
+                tile_overlap=tile_overlap,
+                lens_distortion_k1=0.0,
+                upscale=2,
+                gen_refine_strength=0.0,
+                bypass_trained=False,
+                step_mode=step_mode,
+                skip_preserve=skip_preserve,
+                supersample_2x=False,
+                unsharp_amount=0.0,
+                supersample_scale=1.0,
+                pre_denoise_1x=False,
+            )
+            bg_is_none = (bg_action or "none").strip().lower() in ("none", "preserve", "zero", "identity")
+            pass2_bg = "none" if bg_is_none else "super_resolution=0.5"
+            return self.restore(
+                image_rgb_u8=mid_2x_u8,
+                action="super_resolution=1.0,deartifact=0.25",
+                bg_action=pass2_bg,
+                point_mask=None,
+                mask_path=None,
+                mask_2d=mid_mask,
+                mask_threshold=mask_threshold,
+                feather_sigma=feather_sigma,
+                steps=1,
+                fidelity_scale=fidelity_scale,
+                detail_scale=detail_scale,
+                return_trajectory=return_trajectory,
+                tile_size=tile_size,
+                tile_overlap=tile_overlap,
+                lens_distortion_k1=0.0,
+                upscale=2,
+                gen_refine_strength=gen_refine_strength,
+                gen_prompt=gen_prompt,
+                gen_structure_lock=gen_structure_lock,
+                gen_refine_steps=gen_refine_steps,
+                gen_seed=gen_seed,
+                bypass_trained=False,
+                gen_guidance_scale=gen_guidance_scale,
+                gen_adaptive_strength=gen_adaptive_strength,
+                gen_pnp_lock=gen_pnp_lock,
+                gen_corrector_strength=gen_corrector_strength,
+                step_mode="legacy",
+                skip_preserve=skip_preserve,
+                supersample_2x=False,
+                unsharp_amount=unsharp_amount,
+                supersample_scale=1.0,
+                pre_denoise_1x=False,
+                gen_corrector_up1_scale=gen_corrector_up1_scale,
+                gen_corrector_up2_scale=gen_corrector_up2_scale,
+                gen_corrector_schedule=gen_corrector_schedule,
+                gen_sampler=gen_sampler,
+                gen_skip_vae_strength=gen_skip_vae_strength,
+                gen_skip_vae_edge_mask=gen_skip_vae_edge_mask,
+            )
+
         if up_factor > 1:
             h0, w0 = image_rgb_u8.shape[:2]
             image_rgb_u8 = cv2.resize(
@@ -283,7 +356,7 @@ class ControllableInferencer:
         bg_vec = parse_action_spec(bg_action, self.config.DEGRADATION_TYPES, signed_types=signed_types)
 
         # When 2x/4x Super-Resolution Upscale is requested and action is not explicit 'none', engage SR slider!
-        if up_factor > 1 and (action or "").strip().lower() not in ("none", "preserve", "zero", "identity"):
+        if up_factor > 1 and (not is_identity_req):
             sr_key = "super_resolution" if "super_resolution" in self.config.DEGRADATION_TYPES else "sharpen_focus"
             if sr_key in self.config.DEGRADATION_TYPES:
                 sr_idx = self.config.DEGRADATION_TYPES.index(sr_key)
@@ -300,6 +373,9 @@ class ControllableInferencer:
             if tile_overlap is None
             else int(tile_overlap)
         )
+        if tile_size is None and up_factor >= 2 and self.device.type == "cuda" and eff_tile > 0:
+            eff_tile = max(eff_tile, 768)
+            eff_overlap = max(eff_overlap, 128)
         use_amp = (self.device.type == "cuda") and self.config.USE_AMP
 
         target_h, target_w = image_rgb_u8.shape[:2]
