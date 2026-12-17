@@ -149,6 +149,11 @@ class ControllableInferencer:
     def _sync_config_from_dict(self, cfg_dict: dict) -> None:
         for key, val in cfg_dict.items():
             setattr(self.config, key, val)
+        # Checkpoints saved before learned skip-fade / fidelity decoder LoRA existed -> legacy architecture
+        if cfg_dict and "SKIP_FADE_MODE" not in cfg_dict:
+            self.config.SKIP_FADE_MODE = "fixed"
+        if cfg_dict and "VAE_DEC_PIX_LORA_RANK" not in cfg_dict:
+            self.config.VAE_DEC_PIX_LORA_RANK = 0
         if hasattr(self.config, "DEGRADATION_TYPES"):
             self.config.NUM_ACTIONS = len(self.config.DEGRADATION_TYPES)
 

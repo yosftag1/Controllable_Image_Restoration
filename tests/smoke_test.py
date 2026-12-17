@@ -78,7 +78,9 @@ def test_selective_pipeline():
     assert "deblur_motion" in cfg.DESTRUCTIVE_SKIP_ACTIONS and "super_resolution" in cfg.DESTRUCTIVE_SKIP_ACTIONS
     assert cfg.LOSS_PIXEL_STAGE_PERCEPTUAL_WEIGHT >= 0.30 and cfg.LOSS_PIXEL_STAGE_EDGE_WEIGHT > 0.0
     assert cfg.LOSS_EDGE_GRAD_WEIGHT > 0.0 and cfg.LOSS_GAN_WEIGHT > 0.0
-    assert cfg.TRAINING_MODE == "joint" and cfg.DISC_TYPE == "unet_pixel"
+    assert cfg.TRAINING_MODE == "phased" and cfg.DISC_TYPE == "unet_pixel"
+    assert cfg.SKIP_FADE_MODE == "learned" and cfg.VAE_DEC_PIX_LORA_RANK > 0
+    assert 0.0 <= cfg.SCALE_AUG_PROB < 1.0 and cfg.SCALE_AUG_MAX >= 1.0
 
     pil_cfg = PilotConfig()
     assert pil_cfg.EPOCHS == 12 and pil_cfg.PIXEL_STAGE_EPOCHS == 8
@@ -550,7 +552,104 @@ def test_model_and_stages_mock():
 
     mask_2d = extract_one_click_semantic_mask(model.semantic_encoder, src[:1], point_xy=(0.5, 0.5))
     assert mask_2d.shape == (64, 64) and 0.0 <= float(mask_2d.min()) and float(mask_2d.max()) <= 1.0
+
+    # Learned skip fade: initialised at the legacy fixed 90/95/98% values -> identical outputs to "fixed" mode
+    sv = model.skip_vae
+    assert sv.skip_fade_logit is not None and tuple(sv.skip_fade_logit.shape) == (3, 3)
+    for lvl, ref in enumerate((0.90, 0.95, 0.98)):
+        assert torch.allclose(sv.level_fade_vector(lvl), torch.full((3,), ref), atol=1e-4)
+    assert any(p is sv.skip_fade_logit for p in groups["pixel_stage"]), "skip fade must train with the pixel group"
+    assert len(sv.vae_dec_pix_lora_params) > 0, "Fidelity decoder LoRA (dec_fid) must exist"
+    assert all(any(p is gp for gp in groups["pixel_stage"]) for p in sv.vae_dec_pix_lora_params)
+    model.eval()
+    sr_act = torch.zeros(1, cfg.NUM_ACTIONS, 64, 64)
+    sr_act[:, 3] = 1.0
+    sr_act[:, 2, :, :32] = 0.7
+    with torch.no_grad():
+        for br in sv.up_skip_bridges:
+            br.zero_proj.weight.normal_(0.0, 0.05)  # make skips actually matter
+        out_learned = model.sample(src[:1], sr_act, steps=1, detail_scale=0.0)
+        saved_logit = sv.skip_fade_logit
+        sv.skip_fade_logit = None  # legacy fixed path
+        out_fixed = model.sample(src[:1], sr_act, steps=1, detail_scale=0.0)
+        sv.skip_fade_logit = saved_logit
+        assert torch.allclose(out_learned, out_fixed, atol=1e-5), "Learned fade at init must equal legacy fixed fade"
+        sv.skip_fade_logit.data[:, 1] = -4.0  # open super_resolution skips fully
+        out_open = model.sample(src[:1], sr_act, steps=1, detail_scale=0.0)
+        assert not torch.allclose(out_open, out_fixed, atol=1e-5), "Learned fade must change the skip path"
+        sv.skip_fade_logit.data.copy_(saved_logit.data)
+        # dec_fid expert: no effect on tone-only / identity regions, active on structural sliders
+        dec_fid_ups = [m.pix_experts["dec_fid"].up for m in sv.vae.decoder.modules() if hasattr(m, "pix_experts") and "dec_fid" in m.pix_experts]
+        assert dec_fid_ups, "dec_fid expert not injected into decoder layers"
+        base_sr = model.sample(src[:1], sr_act, steps=1, detail_scale=0.0)
+        base_neg = model.sample(src[:1], neg_act, steps=1, detail_scale=0.0)
+        for up in dec_fid_ups:
+            up.weight.normal_(0.0, 0.05)
+        assert not torch.allclose(model.sample(src[:1], sr_act, steps=1, detail_scale=0.0), base_sr, atol=1e-5)
+        assert torch.allclose(model.sample(src[:1], neg_act, steps=1, detail_scale=0.0), base_neg, atol=1e-6), (
+            "dec_fid must be inert on tone-only actions"
+        )
+        for up in dec_fid_ups:
+            up.weight.zero_()
+        for br in sv.up_skip_bridges:
+            br.zero_proj.weight.zero_()
+    model.train()
     print("[PASS] 1-Step SD-Turbo, Routed LoRA-MoE, VAE-Dec LoRA, DINOv2-Disc & DDP gradients verified.")
+
+
+def test_phased_training_helpers():
+    import random as _random
+    import torch
+    from config import DebugConfig
+    from models.controllable_restorer import ControllableRestorer
+    import train as train_mod
+
+    cfg = DebugConfig()
+    cfg.GENERATOR_BACKBONE = "mock_tiny"
+    cfg.SEMANTIC_ENCODER_TYPE = "mock_tiny"
+    cfg.PATCH_SIZE = 64
+    cfg.TRAINING_MODE = "phased"
+    cfg.PIXEL_STAGE_EPOCHS = 3
+    assert [train_mod.determine_epoch_stage(e, cfg) for e in (1, 3, 4, 5)] == [
+        "fidelity_stage", "fidelity_stage", "detail_stage", "detail_stage"
+    ]
+    assert train_mod.loss_stage_for("fidelity_stage") == "joint" and train_mod.loss_stage_for("pixel_stage") == "pixel_stage"
+    rng = _random.Random(0)
+    d_vals = [train_mod.sample_detail_scale("detail_stage", cfg, rng) for _ in range(200)]
+    lo, _hi = cfg.PHASE_B_D_RANGE
+    assert min(d_vals) >= lo - 1e-9 and max(d_vals) <= 1.0 and any(d == 1.0 for d in d_vals)
+    assert all(train_mod.sample_detail_scale("fidelity_stage", cfg, rng) == 0.0 for _ in range(5))
+
+    model = ControllableRestorer(cfg)
+    groups = model.get_stage_parameter_groups()
+    fade = model.skip_vae.skip_fade_logit
+
+    opt_a, _ = train_mod.build_stage_optimizer(model, "fidelity_stage", cfg)
+    assert all(p.requires_grad for p in groups["pixel_stage"])
+    assert not any(p.requires_grad for p in groups["semantic_stage"])
+    fade_groups = [pg for pg in opt_a.param_groups if any(p is fade for p in pg["params"])]
+    assert len(fade_groups) == 1 and fade_groups[0]["weight_decay"] == 0.0 and len(fade_groups[0]["params"]) == 1
+    assert fade_groups[0]["lr"] > cfg.LEARNING_RATE
+
+    opt_b, _ = train_mod.build_stage_optimizer(model, "detail_stage", cfg)
+    assert all(p.requires_grad for p in groups["semantic_stage"])
+    assert not any(p.requires_grad for p in groups["pixel_stage"]), "Phase B must freeze the fidelity path"
+    opt_ids = {id(p) for pg in opt_b.param_groups for p in pg["params"]}
+    assert not any(id(p) in opt_ids for p in groups["pixel_stage"])
+
+    # Phase B: d=0 output is exactly the frozen Phase-A model regardless of detail-branch weights
+    model.eval()
+    src = torch.rand(1, 3, 64, 64)
+    act = torch.zeros(1, cfg.NUM_ACTIONS, 64, 64)
+    act[:, 3] = 1.0
+    with torch.no_grad():
+        ref_d0 = model.sample(src, act, steps=1, detail_scale=0.0)
+        for p in groups["semantic_stage"]:
+            p.normal_(0.0, 0.05)
+        assert torch.allclose(model.sample(src, act, steps=1, detail_scale=0.0), ref_d0, atol=1e-6)
+        for p in groups["semantic_stage"]:
+            p.zero_()
+    print("[PASS] Phased (fidelity -> detail) training helpers, optimizer groups & d=0 invariance verified.")
 
 
 def test_lora_fusion_equivalence():
@@ -1395,6 +1494,7 @@ if __name__ == "__main__":
 
         test_lora_fusion_equivalence()
         test_model_and_stages_mock()
+        test_phased_training_helpers()
         test_generative_refiner_mock()
         test_comprehensive_eval_torch_mock()
         test_profile_model_torch_mock()

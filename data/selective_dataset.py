@@ -1543,6 +1543,10 @@ class ControllableRestorationDataset(_TorchDataset):
         text_on = is_train and (
             bool(getattr(config, "FINETUNE_DETAIL", False))
             or not bool(getattr(config, "TEXT_FT_ONLY", True))
+            or (
+                str(getattr(config, "TRAINING_MODE", "")).lower() == "phased"
+                and bool(getattr(config, "PHASED_TEXT_SAMPLING", True))
+            )
         )
         self._text_pair_prob = float(getattr(config, "TEXT_PAIR_PROB", 0.12)) if (text_on and text_recs) else 0.0
         self._text_clean_prob = float(getattr(config, "TEXT_CLEAN_PROB", 0.10)) if (text_on and text_recs) else 0.0
@@ -1552,6 +1556,9 @@ class ControllableRestorationDataset(_TorchDataset):
         self._min_lap_var = float(getattr(config, "CLEAN_PATCH_MIN_LAPLACIAN_VAR", 65.0))
         self._smooth_allow_prob = float(getattr(config, "CLEAN_PATCH_SMOOTH_ALLOW_PROB", 0.08))
         self._paired_min_motion_diff = float(getattr(config, "PAIRED_MIN_MOTION_DIFF", 9.0))
+        self._scale_aug_prob = float(getattr(config, "SCALE_AUG_PROB", 0.0)) if is_train else 0.0
+        self._scale_aug_max = max(1.0, float(getattr(config, "SCALE_AUG_MAX", 2.0)))
+        self._last_crop_scaled = False
 
         self._cache_capacity = int(getattr(config, "DECODE_CACHE_SIZE", 16)) if is_train else 0
         self._paired_cache_capacity = max(4, self._cache_capacity // 2) if (is_train and self.paired_records) else 0
@@ -1612,6 +1619,26 @@ class ControllableRestorationDataset(_TorchDataset):
     def _crop_and_augment(self, img_rgb: np.ndarray, allow_geom: bool = True) -> np.ndarray:
         h, w = img_rgb.shape[:2]
         ps = self.patch_size
+        self._last_crop_scaled = False
+
+        # Scale augmentation: crop a smaller PATCH/s window and bicubic-zoom it to PATCH
+        if self.is_train and self._scale_aug_prob > 0.0 and random.random() < self._scale_aug_prob:
+            s = random.uniform(1.0, self._scale_aug_max)
+            cs = max(16, int(round(ps / s)))
+            if s > 1.05 and h >= cs and w >= cs:
+                best_crop, best_var = None, -1.0
+                for _ in range(max(1, self._sharpness_candidates)):
+                    y = random.randint(0, h - cs)
+                    x = random.randint(0, w - cs)
+                    cand = img_rgb[y : y + cs, x : x + cs]
+                    v = self._estimate_patch_laplacian_var(cand)
+                    if v > best_var:
+                        best_var, best_crop = v, cand
+                    if v >= self._min_lap_var:
+                        break
+                crop = cv2.resize(best_crop, (ps, ps), interpolation=cv2.INTER_CUBIC)
+                self._last_crop_scaled = True
+                return self._augment_crop_pair(crop, allow_geom=allow_geom)
 
         if h >= ps and w >= ps:
             if self.is_train:
@@ -1830,6 +1857,7 @@ class ControllableRestorationDataset(_TorchDataset):
 
     def __getitem__(self, idx):
         rng = np.random.default_rng() if self.is_train else np.random.default_rng(self.config.SEED + idx)
+        self._last_crop_scaled = False
 
         # 1. Sample ARTIFACT FIRST (balanced around artifact budget!)
         primary_artifact = self.pipeline.sample_primary_artifact(rng=rng)
@@ -1908,7 +1936,7 @@ class ControllableRestorationDataset(_TorchDataset):
                 x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, gan_clean = self.pipeline.synthesize_components(
                     clean_u8, rng=rng, align_only=self.align_only, primary_artifact=primary_artifact
                 )
-                if rendered_text:
+                if rendered_text or self._last_crop_scaled:
                     gan_clean = False
 
         inv_255 = np.float32(1.0 / 255.0)

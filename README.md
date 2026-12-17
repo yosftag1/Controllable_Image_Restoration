@@ -31,9 +31,10 @@ All control resides in a **7-Channel Spatial Control Overlay** $\mathbf{A}(y, x)
    - Disables blind unconditioned VAE encoder LoRA (`VAE_ENC_LORA_RANK = 0`).
    - Shuts down blurry/low-res/hazy encoder skips (`90–98%` off) for `deblur_motion`, `super_resolution`, and `dehaze` in **both** Stage 1 and Stage 2 so input blur never bleeds through.
    - Adds a Stage-2 `sem_branch`-only VAE Decoder LoRA (`r = 8`, zero at `detail_scale = 0.0` and zero on `denoise`/tone) for crisp 1–2px micro-edges.
-3. **Joint Single-Phase Training (`TRAINING_MODE = "joint"`), Real LPIPS & Full-Res U-Net Pixel Discriminator**:
-   - **Default (`joint`):** Trains pixel and semantic/detail LoRA adapters together from step 0 with per-step randomized `detail_scale` (`0.0` fidelity, `1.0` detail, and intermediate values), interpolating smoothly between fidelity losses (Charbonnier L1 + Latent + LPIPS + Edge Grad) and detail losses (lower L1 + low-pass Latent + strong real VGG-LPIPS + full-resolution Spectral-Norm U-Net Pixel Discriminator after `GAN_WARMUP_STEPS = 1500`). Best checkpoint selection uses `val_lpips`.
-   - **Legacy (`--training-mode staged`):** Still available to run Stage 1 (`pixel_stage`) followed by Stage 2 (`semantic_stage`).
+3. **Phased Training (default, `TRAINING_MODE = "phased"`), Real LPIPS & Full-Res U-Net Pixel Discriminator**:
+   - **Phase A `fidelity_stage` (epochs `1..PIXEL_STAGE_EPOCHS`):** trains ONLY the fidelity/pixel group at `detail_scale = 0` (no GAN): UNet LoRA-MoE, **learned destructive-skip fade** (`SKIP_FADE_MODE = "learned"`, per decoder level × destructive slider, initialised at the legacy 90/95/98 % shutdown), skip bridges, and a **fidelity VAE-decoder LoRA** (`VAE_DEC_PIX_LORA_RANK = 8`, routed by structural sliders). Text crops (`PHASED_TEXT_SAMPLING`) and 1–2× zoom augmentation (`SCALE_AUG_PROB`) are on. Best checkpoint = `restore_psnr − 4·LPIPS`.
+   - **Phase B `detail_stage`:** reloads the best Phase-A weights (`model_best_fidelity.pt`), **freezes them**, and trains ONLY the detail branch (UNet + VAE-decoder `sem_branch`) with `detail_scale ~ {1.0 | U(0.25, 1)}` + GAN. Best checkpoint = lowest LPIPS whose PSNR stays within `PHASE_B_MAX_PSNR_DROP` (1 dB) of Phase A. `detail_scale = 0` is bit-identical to the Phase-A model.
+   - **`--training-mode joint`:** previous single-phase mode (shared weights also receive detail/GAN gradients). **`--training-mode staged`:** legacy fixed-`d=1` Stage 2.
 4. **Artifact-First, Dataset-Balanced Sampling & Single-to-Compound Curriculum**:
    - Samples by artifact budget first (Big 3 = 72%), then balances across datasets inside each artifact (`DIV2K` 45% / `Flickr2K` 35% / `OST` 20% for clean pool; per-subdataset balanced GoPro/HIDE/RealBlur + synthetic DIV2K for motion blur; `REUSE_PAIRED_CLEAN_FOR_SYNTH = False`).
    - Starts ~84% single-artifact -> ~62% single / 38% compound, boosts `denoise + deblur_motion` with demosaiced & noise-before-JPEG ISP noise, and explicitly trains the `"all"` preset (`16%` on both synthetic and real pairs).
@@ -66,6 +67,13 @@ python tests/smoke_test.py
   --train-root /kaggle/input/datasets/thaihoa1476050/df2k-ost/train \
   --paired-motion-root /kaggle/input/datasets/jishnuparayilshibu/a-curated-list-of-image-deblurring-datasets \
   --val-root /kaggle/input/datasets/thaihoa1476050/df2k-ost/test/DIV2K_valid
+```
+With the default phased mode, `--pixel-epochs` sets the Phase-A length and `--epochs` the total. Phase A → B happens automatically in one run. Watch the `skip_fade(learned) L0[...] L1[...] L2[...]` line after each epoch to see which skips the model re-opens.
+
+**Phase B only, from an existing Phase-A checkpoint:**
+```bash
+python train.py --resume checkpoints/model_best_fidelity.pt --remaining-pixel-epochs 0 --extra-epochs 4 \
+  --train-root ... --val-root ... --paired-motion-root ...
 ```
 
 **Detail + Text Fine-Tune (resume from `model_best.pt`, ~4 extra epochs):**

@@ -66,6 +66,9 @@ class Config:
     VAE_ENC_LORA_ALPHA = 0.0
     VAE_DEC_LORA_RANK = 8
     VAE_DEC_LORA_ALPHA = 8.0
+    # Fidelity-path VAE Decoder LoRA (pixel group, active at detail_scale=0, routed by structural sliders).
+    # Gives the faithful path its own decoder capacity for crisp 1-2px strokes / text. 0 = legacy (none).
+    VAE_DEC_PIX_LORA_RANK = 8
     TONE_HEAD_HIDDEN_DIM = 32
 
     DEFAULT_POS_PROMPT = (
@@ -100,6 +103,13 @@ class Config:
     INITIAL_VELOCITY_SCALE = 1.0
     # Drop encoder skips on 15% of training steps so UNet `hat_z_0` carries full sharp restoration on its own
     SKIP_DROPOUT_PROB = 0.15
+    # Destructive-task encoder-skip fade (deblur_motion / super_resolution / dehaze):
+    #   "fixed"   = legacy hard-coded 90/95/98% shutdown per decoder level.
+    #   "learned" = per-level x per-destructive-slider learnable fade, initialised AT the legacy values
+    #               (so old checkpoints behave identically) and trained with its own LR / zero weight decay
+    #               so the model can re-open skips where they carry useful geometry (e.g. SR text strokes).
+    SKIP_FADE_MODE = "learned"
+    SKIP_FADE_LR = 3e-3
 
     # -------------------------------------------------------------------------
     # 3. Streamlined 7-Control Orthogonal Space (5 Unsigned [0, 1] Fixes + 2 Signed [-1, +1] Grades)
@@ -260,13 +270,34 @@ class Config:
     SEED = 42
 
     # Training Mode:
-    #   "joint"  (Option A default): Train pixel + semantic/detail adapters jointly from step 0 with
-    #            per-step randomized detail_scale, fidelity<->detail loss interpolation, real LPIPS,
-    #            and full-resolution U-Net Pixel Discriminator (after GAN_WARMUP_STEPS).
-    #   "staged" (Legacy 2-Stage): Pixel Stage (Epochs 1..PIXEL_STAGE_EPOCHS) -> Semantic Stage.
-    TRAINING_MODE = "joint"
+    #   "phased" (default): Phase A `fidelity_stage` (epochs 1..PIXEL_STAGE_EPOCHS) trains ONLY the pixel /
+    #            fidelity group at detail_scale=0 (no GAN), selected on PSNR (+ light LPIPS penalty).
+    #            Phase B `detail_stage` reloads the best Phase-A weights, FREEZES them, and trains ONLY the
+    #            detail branch with randomized detail_scale in [PHASE_B_D_RANGE] + GAN, selected on LPIPS
+    #            with a PSNR floor. Guarantees d=0 == best faithful model (no GAN gradients leak into it).
+    #   "joint"  : Train pixel + semantic/detail adapters jointly from step 0 with per-step randomized
+    #            detail_scale (shared weights receive detail/GAN gradients).
+    #   "staged" (Legacy 2-Stage): Pixel Stage -> Semantic Stage at fixed detail_scale=1.0.
+    TRAINING_MODE = "phased"
     EPOCHS = 15
     PIXEL_STAGE_EPOCHS = 10
+
+    # Phase A (`fidelity_stage`) checkpoint selection: score = restore_psnr - W * val_lpips
+    PHASE_A_SELECT_LPIPS_WEIGHT = 4.0
+    # Phase B (`detail_stage`)
+    PHASE_B_PIXEL_LR = 0.0                     # 0 = fidelity path fully frozen (d=0 output bit-identical)
+    PHASE_B_SEM_LR_MULT = 1.25                 # detail-branch LR = LEARNING_RATE * mult
+    PHASE_B_D_ONE_PROB = 0.50                  # P(d=1); otherwise d ~ U(PHASE_B_D_RANGE). d=0 gives no grad.
+    PHASE_B_D_RANGE = (0.25, 1.0)
+    PHASE_B_GAN_WARMUP_STEPS = 400             # fresh discriminator -> D-only warmup steps
+    PHASE_B_MAX_PSNR_DROP = 1.0                # best-ckpt PSNR floor = Phase-A best PSNR - this (dB)
+    PHASED_TEXT_SAMPLING = True                # enable TextOCR / rendered-text crops in phased training
+
+    # Scale augmentation (train only, synthetic clean crops): with prob P, crop a PATCH/s window and
+    # bicubic-upscale it to PATCH (s ~ U(1, MAX)) so the model also learns content at the 1.5-2x
+    # magnification used by supersampled inference. Zoomed crops are excluded from GAN "real" samples.
+    SCALE_AUG_PROB = 0.20
+    SCALE_AUG_MAX = 2.0
 
     LEARNING_RATE = 1e-4
     WEIGHT_DECAY = 1e-4
@@ -347,7 +378,7 @@ class Config:
     TEXT_PAIR_PROB = 0.12            # real TextOCR blur/sharp pair
     TEXT_CLEAN_PROB = 0.10           # TextOCR sharp image -> synthetic degradation pipeline
     TEXT_RENDER_PROB = 0.06          # render synthetic text onto a normal clean crop
-    TEXT_FT_ONLY = True              # text sampling probs only active when FINETUNE_DETAIL
+    TEXT_FT_ONLY = True              # text sampling probs only active when FINETUNE_DETAIL (or phased + PHASED_TEXT_SAMPLING)
     JOINT_DET_L1_LOWPASS = True      # detail-end L1 on 2x low-passed images (applies only when FINETUNE_DETAIL)
     PAIRED_ALLOW_EVAL_SPLIT_FOR_TRAIN = False  # never train on HIDE/RealBlur_J test-only sets
 
@@ -374,6 +405,7 @@ class DebugConfig(Config):
     PIXEL_STAGE_EPOCHS = 1
     CURRICULUM_WARMUP_EPOCHS = 0
     GAN_WARMUP_STEPS = 0
+    PHASE_B_GAN_WARMUP_STEPS = 0
     MIN_STEPS_PER_EPOCH = 0
     PATCH_SIZE = 128
     BATCH_SIZE = 2

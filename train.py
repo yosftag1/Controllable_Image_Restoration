@@ -139,18 +139,51 @@ def print_gpu_usage(header: str = "GPU Status"):
             print(f"  GPU {idx} ({name})")
 
 
+DETAIL_STAGES = ("semantic_stage", "joint", "detail_stage")   # stages that train the detail branch / GAN
+RANDOM_D_STAGES = ("joint", "detail_stage")                     # stages with per-step randomized detail_scale
+
+
 def determine_epoch_stage(epoch_1based: int, config: Config) -> str:
-    """Resolve 2-stage training phase for 1-based epoch index."""
-    if config.TRAINING_MODE.lower() == "joint":
+    """Resolve training phase for 1-based epoch index."""
+    mode = str(config.TRAINING_MODE).lower()
+    if mode == "joint":
         return "joint"
+    if mode == "phased":
+        return "fidelity_stage" if epoch_1based <= config.PIXEL_STAGE_EPOCHS else "detail_stage"
     if epoch_1based <= config.PIXEL_STAGE_EPOCHS:
         return "pixel_stage"
     return "semantic_stage"
 
 
+def loss_stage_for(stage: str) -> str:
+    """Phased stages reuse the joint fidelity<->detail loss recipe (d=0 in Phase A, random d in Phase B)."""
+    return "joint" if stage in ("fidelity_stage", "detail_stage") else stage
+
+
+def sample_detail_scale(stage: str, config: Config, rng_d: random.Random) -> float:
+    """Per-optimizer-step detail_scale for the active stage."""
+    if stage == "joint":
+        u = rng_d.random()
+        p0 = float(getattr(config, "JOINT_D_ZERO_PROB", 0.40))
+        p1 = float(getattr(config, "JOINT_D_ONE_PROB", 0.40))
+        if u < p0:
+            return 0.0
+        if u < p0 + p1:
+            return 1.0
+        lo, hi = getattr(config, "JOINT_D_MID_RANGE", (0.25, 1.0))
+        return rng_d.uniform(float(lo), float(hi))
+    if stage == "detail_stage":
+        # d=0 would give the frozen-base detail branch zero gradient, so it is never sampled here
+        if rng_d.random() < float(getattr(config, "PHASE_B_D_ONE_PROB", 0.50)):
+            return 1.0
+        lo, hi = getattr(config, "PHASE_B_D_RANGE", (0.25, 1.0))
+        return rng_d.uniform(float(lo), float(hi))
+    return 0.0 if stage in ("pixel_stage", "fidelity_stage") else 1.0
+
+
 def compute_curriculum_boost(epoch_1based: int, stage: str, config: Config) -> float:
     """Single-to-compound curriculum boost in early pixel_stage epochs for crisp per-slider grounding."""
-    if stage not in ("pixel_stage", "joint"):
+    if stage not in ("pixel_stage", "joint", "fidelity_stage"):
         return 0.0
     warmup_ep = int(getattr(config, "CURRICULUM_WARMUP_EPOCHS", 0) or 0)
     if warmup_ep <= 0:
@@ -166,23 +199,46 @@ def build_stage_optimizer(raw_model: ControllableRestorer, stage: str, config: C
     raw_model.set_training_stage(stage)
     groups = raw_model.get_stage_parameter_groups()
 
+    fade_ids = {id(p) for p in raw_model.skip_vae.skip_fade_parameters()}
+
+    def _pixel_groups(lr: float) -> list:
+        """Pixel group with the learnable skip-fade logits split into their own (high-LR, no-WD) group."""
+        main = [p for p in groups["pixel_stage"] if id(p) not in fade_ids]
+        out = [{"params": main, "lr": lr}]
+        fade = [p for p in groups["pixel_stage"] if id(p) in fade_ids]
+        if fade:
+            fade_lr = float(getattr(config, "SKIP_FADE_LR", 3e-3)) * (lr / max(1e-12, float(config.LEARNING_RATE)))
+            out.append({"params": fade, "lr": fade_lr, "weight_decay": 0.0})
+        return out
+
     param_groups = []
-    if getattr(config, "FINETUNE_DETAIL", False) and stage == "joint":
+    if stage == "fidelity_stage":
+        param_groups.extend(_pixel_groups(config.LEARNING_RATE))
+    elif stage == "detail_stage":
+        sem_lr = config.LEARNING_RATE * float(getattr(config, "PHASE_B_SEM_LR_MULT", 1.25))
+        param_groups.append({"params": groups["semantic_stage"], "lr": sem_lr})
+        pix_lr = float(getattr(config, "PHASE_B_PIXEL_LR", 0.0))
+        if pix_lr > 0.0:
+            for p in groups["pixel_stage"]:
+                p.requires_grad = True
+            param_groups.extend(_pixel_groups(pix_lr))
+    elif getattr(config, "FINETUNE_DETAIL", False) and stage == "joint":
         sem_lr = float(getattr(config, "FT_SEM_LR", 3e-5))
         pix_lr = float(getattr(config, "FT_PIXEL_LR", 5e-6))
         param_groups.append({"params": groups["semantic_stage"], "lr": sem_lr})
         if pix_lr > 0.0:
-            param_groups.append({"params": groups["pixel_stage"], "lr": pix_lr})
+            param_groups.extend(_pixel_groups(pix_lr))
         else:
             for p in groups["pixel_stage"]:
                 p.requires_grad = False
     elif stage == "pixel_stage":
-        param_groups.append({"params": groups["pixel_stage"], "lr": config.LEARNING_RATE})
+        param_groups.extend(_pixel_groups(config.LEARNING_RATE))
     elif stage == "semantic_stage":
         param_groups.append({"params": groups["semantic_stage"], "lr": config.LEARNING_RATE * 1.25})
     elif stage == "joint":
-        param_groups.append({"params": groups["pixel_stage"], "lr": config.LEARNING_RATE})
+        param_groups.extend(_pixel_groups(config.LEARNING_RATE))
         param_groups.append({"params": groups["semantic_stage"], "lr": config.LEARNING_RATE * 1.25})
+    param_groups = [pg for pg in param_groups if len(pg["params"]) > 0]
 
     optimizer = optim.AdamW(param_groups, weight_decay=config.WEIGHT_DECAY)
     active_count = sum(p.numel() for pg in param_groups for p in pg["params"] if p.requires_grad)
@@ -316,7 +372,7 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
     raw_model = unwrap_model(model)
     raw_model.eval()
     use_amp = config.USE_AMP and (device.type == "cuda")
-    if stage == "joint":
+    if stage in RANDOM_D_STAGES:
         detail_scale = 1.0
     elif stage == "semantic_stage":
         detail_scale = config.DEFAULT_DETAIL_SCALE
@@ -515,7 +571,7 @@ def save_controllable_validation_grid(
             fg_vec = parse_action_spec(fg_str, config.DEGRADATION_TYPES, signed_types=signed_types)
             bg_vec = parse_action_spec(bg_str, config.DEGRADATION_TYPES, signed_types=signed_types) if bg_str else None
             overlay = build_spatial_action_overlay(h, w, fg_vec, bg_vec, mask_2d, device=device)
-            eff_d = d_scale if stage in ("semantic_stage", "joint") else 0.0
+            eff_d = d_scale if stage in DETAIL_STAGES else 0.0
             with torch.amp.autocast("cuda", enabled=use_amp):
                 pred_t = raw_model.sample(
                     src_01=src_t,
@@ -557,7 +613,7 @@ def save_controllable_validation_grid(
 
             specs.append((label, pred_u8, foot_txt, foot_col))
 
-        best_row_db = dual_full_db if (stage in ("semantic_stage", "joint") or pix_full_db == in_db) else pix_full_db
+        best_row_db = dual_full_db if (stage in DETAIL_STAGES or pix_full_db == in_db) else pix_full_db
         row_log_parts.append(f"{row_tag}: {in_db:.1f}->{best_row_db:.1f}dB ({best_row_db - in_db:+.1f}, Shp {dual_full_shp:.2f}x)")
 
         pad = 8
@@ -603,6 +659,8 @@ def save_checkpoint(
     filename: str,
     disc_state_dict: dict = None,
     disc_opt_state_dict: dict = None,
+    best_stage_score: float = None,
+    fidelity_ref_psnr: float = None,
 ):
     """Save lightweight unwrapped adapter checkpoint for resuming & inference."""
     ckpt_dir = Path(config.CHECKPOINT_DIR)
@@ -612,6 +670,8 @@ def save_checkpoint(
         "epoch": epoch,
         "stage": stage,
         "best_psnr": best_psnr,
+        "best_stage_score": best_stage_score,
+        "fidelity_ref_psnr": fidelity_ref_psnr,
         "trainable_state_dict": raw_model.trainable_state_dict(),
         "optimizer_state_dict": optimizer.state_dict() if optimizer is not None else None,
         "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
@@ -657,6 +717,9 @@ def save_checkpoint(
             "VAE_ENC_LORA_ALPHA": getattr(config, "VAE_ENC_LORA_ALPHA", 0.0),
             "VAE_DEC_LORA_RANK": getattr(config, "VAE_DEC_LORA_RANK", 8),
             "VAE_DEC_LORA_ALPHA": getattr(config, "VAE_DEC_LORA_ALPHA", 8.0),
+            "VAE_DEC_PIX_LORA_RANK": int(getattr(config, "VAE_DEC_PIX_LORA_RANK", 0) or 0),
+            "SKIP_FADE_MODE": str(getattr(config, "SKIP_FADE_MODE", "fixed")),
+            "TRAINING_MODE": str(getattr(config, "TRAINING_MODE", "joint")),
             "ACTION_HIDDEN_DIM": config.ACTION_HIDDEN_DIM,
             "SPATIAL_MOD_HIDDEN_DIM": config.SPATIAL_MOD_HIDDEN_DIM,
             "TONE_HEAD_HIDDEN_DIM": getattr(config, "TONE_HEAD_HIDDEN_DIM", 32),
@@ -1004,6 +1067,7 @@ def train(
         start_epoch = 1
         best_psnr = -1.0
         best_stage_score = -1e9
+        fidelity_ref_psnr = None   # Phase-A best restore PSNR (Phase-B checkpoint floor)
         resumed_stage = None
         resumed_opt_state = None
         resumed_sched_state = None
@@ -1053,11 +1117,18 @@ def train(
                 last_epoch = start_epoch - 1
                 best_psnr = float(ckpt.get("best_psnr", -1.0))
                 resumed_stage = ckpt.get("stage")
-                best_stage_score = (
-                    -1e9
-                    if determine_epoch_stage(start_epoch, config) == "joint"
-                    else (best_psnr if best_psnr > 0 else -1e9)
-                )
+                start_stage = determine_epoch_stage(start_epoch, config)
+                saved_score = ckpt.get("best_stage_score")
+                if saved_score is not None and resumed_stage == start_stage:
+                    best_stage_score = float(saved_score)
+                elif start_stage in ("joint", "fidelity_stage", "detail_stage"):
+                    best_stage_score = -1e9
+                else:
+                    best_stage_score = best_psnr if best_psnr > 0 else -1e9
+                if ckpt.get("fidelity_ref_psnr") is not None:
+                    fidelity_ref_psnr = float(ckpt["fidelity_ref_psnr"])
+                elif resumed_stage == "fidelity_stage" and best_psnr > 0:
+                    fidelity_ref_psnr = best_psnr
                 resumed_opt_state = ckpt.get("optimizer_state_dict")
                 resumed_sched_state = ckpt.get("scheduler_state_dict")
                 resumed_disc_state = ckpt.get("disc_state_dict")
@@ -1164,7 +1235,7 @@ def train(
             stage = determine_epoch_stage(epoch, config)
             cur_boost = compute_curriculum_boost(epoch, stage, config)
             train_dataset.set_curriculum_boost(cur_boost)
-            train_dataset.set_detail_stage_focus(stage == "semantic_stage")
+            train_dataset.set_detail_stage_focus(stage in ("semantic_stage", "detail_stage"))
 
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch)
@@ -1184,14 +1255,58 @@ def train(
                     best_psnr = -1.0
                     best_stage_score = -1e9
 
+                if prev_stage == "fidelity_stage" and stage == "detail_stage":
+                    if best_psnr > 0:
+                        fidelity_ref_psnr = best_psnr
+                    fid_backup_p = Path(config.CHECKPOINT_DIR) / "model_best_fidelity.pt"
+                    if current_stage == "fidelity_stage":
+                        # Same run: Phase B must start from the BEST Phase-A weights, not the last epoch.
+                        best_ckpt_p = Path(config.CHECKPOINT_DIR) / "model_best.pt"
+                        if is_main and best_ckpt_p.exists():
+                            shutil.copy2(str(best_ckpt_p), str(fid_backup_p))
+                            print(
+                                f"[Phase A->B] Backed up best fidelity checkpoint "
+                                f"({best_psnr:.2f} dB) -> {fid_backup_p}",
+                                flush=True,
+                            )
+                        if is_ddp:
+                            dist.barrier()
+                        if fid_backup_p.exists():
+                            try:
+                                fid_ckpt = torch.load(str(fid_backup_p), map_location=device, weights_only=False)
+                            except TypeError:
+                                fid_ckpt = torch.load(str(fid_backup_p), map_location=device)
+                            raw_model.load_trainable_state_dict(fid_ckpt.get("trainable_state_dict") or {})
+                            del fid_ckpt
+                            if is_main:
+                                print("[Phase A->B] Reloaded best Phase-A weights before freezing them.", flush=True)
+                    elif is_main:
+                        print(
+                            "[Phase B] Starting from the resumed checkpoint's fidelity weights "
+                            "(pass the Phase-A model_best.pt / model_best_fidelity.pt to --resume).",
+                            flush=True,
+                        )
+                    if is_main and fidelity_ref_psnr is not None:
+                        print(
+                            f"[Phase B] PSNR floor for best-checkpoint selection = "
+                            f"{fidelity_ref_psnr - float(getattr(config, 'PHASE_B_MAX_PSNR_DROP', 1.0)):.2f} dB",
+                            flush=True,
+                        )
+                    best_psnr = -1.0
+                    best_stage_score = -1e9
+
                 if is_ddp and model is not raw_model:
                     del model
                     gc.collect()
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
                 current_stage = stage
+                # Frozen-base Phase B must see the exact inference-time skip path (no random skip dropout)
+                raw_model.skip_vae.skip_dropout_prob = (
+                    0.0 if stage == "detail_stage" else float(getattr(config, "SKIP_DROPOUT_PROB", 0.15))
+                )
                 optimizer, active_params = build_stage_optimizer(raw_model, stage, config)
-                if stage == "pixel_stage":
+                if stage in ("pixel_stage", "fidelity_stage"):
                     stage_rem = max(1, config.PIXEL_STAGE_EPOCHS - epoch + 1)
                 else:
                     stage_rem = max(1, config.EPOCHS - epoch + 1)
@@ -1248,7 +1363,7 @@ def train(
                         raw_model,
                         device_ids=[local_rank],
                         output_device=local_rank,
-                        find_unused_parameters=(stage == "joint"),
+                        find_unused_parameters=(stage in RANDOM_D_STAGES),
                     )
                 else:
                     model = raw_model
@@ -1256,7 +1371,7 @@ def train(
                 # Setup or tear down Discriminator (full-res U-Net Pixel Discriminator or legacy DINOv2)
                 gan_weight = float(getattr(config, "LOSS_GAN_WEIGHT", 0.08))
                 disc_kind = str(getattr(config, "DISC_TYPE", "unet_pixel")).lower()
-                if stage in ("semantic_stage", "joint") and gan_weight > 0.0:
+                if stage in DETAIL_STAGES and gan_weight > 0.0:
                     if raw_disc is None:
                         disc_lr = float(getattr(config, "GAN_DISC_LR", 1e-4))
                         if disc_kind == "unet_pixel":
@@ -1357,6 +1472,8 @@ def train(
             csd_every = max(1, int(getattr(config, "CSD_EVERY_N_STEPS", 4)))
             gan_target_w = float(getattr(config, "LOSS_GAN_WEIGHT", 0.15))
             gan_warmup = max(0, int(getattr(config, "GAN_WARMUP_STEPS", 50)))
+            if stage == "detail_stage":
+                gan_warmup = max(0, int(getattr(config, "PHASE_B_GAN_WARMUP_STEPS", gan_warmup)))
             dino_disc_max_sz = int(getattr(config, "DINO_DISC_MAX_SIZE", 252))
             det_idx_dev = raw_model.detail_action_indices.to(device)
 
@@ -1389,33 +1506,24 @@ def train(
                 tp = _ptick("h2d", tp)
 
                 try:
-                    if stage == "joint":
+                    if stage in RANDOM_D_STAGES:
                         # Identical across DDP ranks and across micro-batches of one optimizer step
                         rng_d = random.Random(int(config.SEED) * 1_000_003 + epoch * 100_003 + opt_step_idx)
-                        u = rng_d.random()
-                        p0 = float(getattr(config, "JOINT_D_ZERO_PROB", 0.40))
-                        p1 = float(getattr(config, "JOINT_D_ONE_PROB", 0.40))
-                        if u < p0:
-                            d_scale = 0.0
-                        elif u < p0 + p1:
-                            d_scale = 1.0
-                        else:
-                            lo, hi = getattr(config, "JOINT_D_MID_RANGE", (0.25, 1.0))
-                            d_scale = rng_d.uniform(float(lo), float(hi))
+                        d_scale = sample_detail_scale(stage, config, rng_d)
                     else:
-                        d_scale = 0.0 if stage == "pixel_stage" else 1.0
+                        d_scale = 0.0 if stage in ("pixel_stage", "fidelity_stage") else 1.0
                     next_opt_step = opt_step_idx + 1
                     do_csd = (
                         is_sync_step
-                        and (stage in ("semantic_stage", "joint"))
+                        and (stage in DETAIL_STAGES)
                         and (next_opt_step == 1 or (next_opt_step % csd_every == 0))
                     )
                     gan_min_d = float(getattr(config, "JOINT_GAN_MIN_D", 0.25))
                     use_gan = (
                         (raw_disc is not None)
-                        and (stage in ("semantic_stage", "joint"))
+                        and (stage in DETAIL_STAGES)
                         and (gan_target_w > 0.0)
-                        and (stage != "joint" or d_scale >= gan_min_d)
+                        and (stage not in RANDOM_D_STAGES or d_scale >= gan_min_d)
                     )
                     if use_gan:
                         eff_counter = sem_step_counter + (1 if is_sync_step else 0)
@@ -1423,7 +1531,7 @@ def train(
                             eff_gan_w = 0.0
                         else:
                             eff_gan_w = gan_target_w * min(1.0, float(eff_counter - gan_warmup) / 100.0)
-                        if stage == "joint":
+                        if stage in RANDOM_D_STAGES:
                             eff_gan_w *= d_scale
                         if det_idx_dev.numel() > 0:
                             det_mask = act_map.float().index_select(1, det_idx_dev).abs().amax(dim=1, keepdim=True).clamp(0.0, 1.0)
@@ -1447,7 +1555,7 @@ def train(
                                 pred_01=out["pred"],
                                 target_01=tgt,
                                 action_map=act_map,
-                                stage=stage,
+                                stage=loss_stage_for(stage),
                                 src_01=src,
                                 hat_z_0=out.get("hat_z_0"),
                                 hat_z_1=out.get("hat_z_1"),
@@ -1508,7 +1616,7 @@ def train(
                             optimizer.step()
                         optimizer.zero_grad(set_to_none=True)
                         opt_step_idx += 1
-                        if raw_disc is not None and stage in ("semantic_stage", "joint") and gan_target_w > 0.0:
+                        if raw_disc is not None and stage in DETAIL_STAGES and gan_target_w > 0.0:
                             sem_step_counter += 1
                     tp = _ptick("opt", tp)
                 finally:
@@ -1589,7 +1697,7 @@ def train(
                         avg_lat = running.get("lat", 0.0) / micro_idx
                         avg_perc = running.get("perc", 0.0) / micro_idx
                         avg_edge = running.get("edge", 0.0) / micro_idx
-                        if stage == "pixel_stage":
+                        if stage in ("pixel_stage", "fidelity_stage"):
                             avg_pres = running.get("pres", 0.0) / micro_idx
                             loss_parts = (
                                 f"loss={avg_tot:.4f} l1={avg_l1:.4f} lat={avg_lat:.4f} "
@@ -1600,7 +1708,7 @@ def train(
                             avg_dloss = running.get("d_loss", 0.0) / micro_idx
                             avg_csd = running.get("csd", 0.0) / micro_idx
                             avg_d = running.get("d", 0.0) / micro_idx
-                            d_part = f" d_s={avg_d:.2f}" if stage == "joint" else ""
+                            d_part = f" d_s={avg_d:.2f}" if stage in RANDOM_D_STAGES else ""
                             gan_part = f" g_gan={avg_ggan:.3f} d={avg_dloss:.3f}" if raw_disc is not None else ""
                             csd_part = f" csd={avg_csd:.4f}" if getattr(config, "LOSS_CSD_WEIGHT", 0.0) > 0.0 else ""
                             loss_parts = (
@@ -1687,12 +1795,40 @@ def train(
                         cur_score = -val_metrics.get("val_lpips", val_dists)
                     elif stage == "semantic_stage":
                         cur_score = rest_psnr - 12.0 * val_dists
+                    elif stage == "fidelity_stage":
+                        cur_score = rest_psnr - float(getattr(config, "PHASE_A_SELECT_LPIPS_WEIGHT", 4.0)) * val_lpips
+                    elif stage == "detail_stage":
+                        # Best perceptual quality whose PSNR stays within PHASE_B_MAX_PSNR_DROP of Phase A
+                        cur_score = -val_lpips
+                        if fidelity_ref_psnr is not None:
+                            floor = fidelity_ref_psnr - float(getattr(config, "PHASE_B_MAX_PSNR_DROP", 1.0))
+                            if rest_psnr < floor:
+                                cur_score = -val_lpips - 10.0 - (floor - rest_psnr)
+                                print(
+                                    f"  [Phase B] restore_psnr {rest_psnr:.2f} dB is below the floor "
+                                    f"{floor:.2f} dB -> deprioritised for model_best.pt",
+                                    flush=True,
+                                )
                     else:
                         cur_score = rest_psnr
                     if cur_score > best_stage_score:
                         best_stage_score = cur_score
                         best_psnr = rest_psnr
-                        save_checkpoint(raw_model, optimizer, scheduler, epoch, stage, best_psnr, config, "model_best.pt")
+                        save_checkpoint(
+                            raw_model,
+                            optimizer,
+                            scheduler,
+                            epoch,
+                            stage,
+                            best_psnr,
+                            config,
+                            "model_best.pt",
+                            best_stage_score=best_stage_score,
+                            fidelity_ref_psnr=fidelity_ref_psnr,
+                        )
+
+                if raw_model.skip_vae.skip_fade_logit is not None:
+                    print(f"  ↳ {raw_model.skip_vae.skip_fade_summary()}", flush=True)
 
                 disc_sd = {k: v.detach().cpu() for k, v in raw_disc.state_dict().items()} if raw_disc is not None else None
                 disc_osd = disc_opt.state_dict() if disc_opt is not None else None
@@ -1707,6 +1843,8 @@ def train(
                     "model_latest.pt",
                     disc_state_dict=disc_sd,
                     disc_opt_state_dict=disc_osd,
+                    best_stage_score=best_stage_score,
+                    fidelity_ref_psnr=fidelity_ref_psnr,
                 )
                 if epoch % config.CHECKPOINT_EVERY_N_EPOCHS == 0:
                     save_checkpoint(
@@ -1781,7 +1919,7 @@ def main():
         choices=["dinov2_reg", "mock_tiny"],
         default=None,
     )
-    parser.add_argument("--training-mode", type=str, choices=["staged", "joint"], default=None)
+    parser.add_argument("--training-mode", type=str, choices=["phased", "staged", "joint"], default=None)
     parser.add_argument("--patch-size", type=int, default=None, help="Training crop resolution (e.g. 256, 384, 512)")
     parser.add_argument("--batch-size", type=int, default=None, help="Global micro-batch size across all GPUs")
     parser.add_argument("--grad-accum", type=int, default=None, help="Gradient accumulation steps (eff batch = batch_size * grad_accum)")

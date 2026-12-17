@@ -709,7 +709,9 @@ class ControllableRestorer(nn.Module):
         pixel_params = (
             list(self.unet_pix_lora_params)
             + list(self.skip_vae.vae_pix_lora_params)
+            + list(getattr(self.skip_vae, "vae_dec_pix_lora_params", []))
             + list(self.skip_vae.skip_bridge_parameters())
+            + list(self.skip_vae.skip_fade_parameters())
             + list(self.action_overlay.parameters())
             + list(self.spatial_mod_params)
             + list(self.pixel_refiner.pixel_stage_parameters())
@@ -727,6 +729,7 @@ class ControllableRestorer(nn.Module):
             p.requires_grad = False
 
         stage = stage.lower()
+        stage = {"fidelity_stage": "pixel_stage", "detail_stage": "semantic_stage"}.get(stage, stage)
         if stage == "pixel_stage":
             for p in groups["pixel_stage"]:
                 p.requires_grad = True

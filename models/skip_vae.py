@@ -214,17 +214,26 @@ class SkipConnectedVAE(nn.Module):
             z_dummy, enc_skips = self._raw_encode(dummy)
             dec_channels = self._probe_decoder_channels(z_dummy)
 
-        # Stage-2 detail-gated VAE Decoder LoRA (`rank=0` for pixel stage -> 100% frozen at detail_scale=0!)
+        # VAE Decoder LoRA, two independent branches on the same wrapped decoder layers:
+        #   * Stage-2 detail-gated `sem_branch` (scaled by detail_scale, routed by DETAIL_ACTION_TYPES)
+        #   * Fidelity `dec_fid` expert (pixel group, scaled by fidelity_scale, routed spatially by the
+        #     structural sliders -> exactly 0 where no structural slider is active, e.g. tone-only/identity)
         dec_sem_rank = int(getattr(config, "VAE_DEC_LORA_RANK", 8) or 0)
         dec_sem_alpha = float(getattr(config, "VAE_DEC_LORA_ALPHA", float(dec_sem_rank)))
-        if dec_sem_rank > 0:
-            _, dec_sem_params = inject_generator_dual_lora(
+        dec_pix_rank = int(getattr(config, "VAE_DEC_PIX_LORA_RANK", 0) or 0)
+        dec_pix_specs = (
+            [{"name": "dec_fid", "indices": list(struct_idx), "rank": dec_pix_rank}]
+            if (dec_pix_rank > 0 and struct_idx)
+            else None
+        )
+        if dec_sem_rank > 0 or dec_pix_specs:
+            dec_pix_params, dec_sem_params = inject_generator_dual_lora(
                 self.vae.decoder,
                 rank=0,
                 alpha=0.0,
                 conv_rank=0,
                 conv_alpha=0.0,
-                expert_specs=None,
+                expert_specs=dec_pix_specs,
                 sem_rank=dec_sem_rank,
                 sem_alpha=dec_sem_alpha,
                 sem_conv_rank=dec_sem_rank,
@@ -233,12 +242,27 @@ class SkipConnectedVAE(nn.Module):
                 include_conv=True,
             )
         else:
-            dec_sem_params = []
+            dec_pix_params, dec_sem_params = [], []
         self.vae_sem_lora_params = list(dec_sem_params)
+        # Kept separate from `vae_pix_lora_params` (encoder) so encoder grad-checkpointing stays off
+        self.vae_dec_pix_lora_params = list(dec_pix_params)
 
         num_actions = config.NUM_ACTIONS
         mod_hidden = getattr(config, "SPATIAL_MOD_HIDDEN_DIM", 64)
         self.skip_dropout_prob = float(getattr(config, "SKIP_DROPOUT_PROB", 0.15))
+
+        # Destructive-skip fade. Legacy values per decoder level (deepest -> shallowest).
+        self.destr_base_fade = (0.90, 0.95, 0.98)
+        self.destr_detail_fade = (0.05, 0.03, 0.00)
+        self.skip_fade_mode = str(getattr(config, "SKIP_FADE_MODE", "fixed") or "fixed").strip().lower()
+        if self.skip_fade_mode == "learned" and len(destr_idx) > 0:
+            # [3 levels, K destructive sliders], initialised at the legacy fade (logit space)
+            init = torch.tensor(self.destr_base_fade, dtype=torch.float32).clamp(1e-3, 1.0 - 1e-3)
+            init_logit = torch.log(init / (1.0 - init)).view(3, 1).repeat(1, len(destr_idx))
+            self.skip_fade_logit: Optional[nn.Parameter] = nn.Parameter(init_logit)
+        else:
+            self.skip_fade_mode = "fixed"
+            self.skip_fade_logit = None
 
         self.up_skip_bridges = nn.ModuleList(
             [
@@ -360,10 +384,8 @@ class SkipConnectedVAE(nn.Module):
 
         detail_env = min(1.0, max(0.0, float(detail_scale)))
         preserve_env = min(1.0, max(0.0, float(skip_preserve)))
-        # Keep `denoise`/`deartifact`/tone encoder skips intact while shutting down blurry/low-res/hazy
-        # input skips across ALL 3 scales in BOTH Stage 1 (90/95/98% off) and Stage 2 (95/98/98% off).
-        destr_base_fade = (0.90, 0.95, 0.98)
-        destr_detail_fade = (0.05, 0.03, 0.00)
+        # Keep `denoise`/`deartifact`/tone encoder skips intact while fading blurry/low-res/hazy input
+        # skips on destructive sliders (legacy fixed 90/95/98% off, or learned per level x slider).
         skip_indices = [2, 1, 0]
         for idx, up_block in enumerate(dec.up_blocks):
             if idx < 3 and len(enc_skips) > skip_indices[idx]:
@@ -372,8 +394,7 @@ class SkipConnectedVAE(nn.Module):
                 if release_skips and not use_ckpt:
                     enc_skips[s_idx] = None
                 if enc_skip is not None:
-                    level_fade = (destr_base_fade[idx] + destr_detail_fade[idx] * detail_env) * (1.0 - preserve_env)
-                    if level_fade > 1e-4 and self.destructive_action_indices.numel() > 0:
+                    if (1.0 - preserve_env) > 1e-4 and self.destructive_action_indices.numel() > 0:
                         thw = h.shape[-2:]
                         a_loc = (
                             F.interpolate(action_map.float(), size=thw, mode="area")
@@ -381,8 +402,10 @@ class SkipConnectedVAE(nn.Module):
                             else action_map.float()
                         )
                         di = self.destructive_action_indices.to(a_loc.device)
-                        destr_act = a_loc.index_select(1, di).abs().amax(dim=1, keepdim=True).clamp(0.0, 1.0)
-                        eff_keep = keep_mask * (1.0 - level_fade * destr_act).clamp(0.0, 1.0)
+                        destr_act = a_loc.index_select(1, di).abs().clamp(0.0, 1.0)  # [B, K, h, w]
+                        fade_k = self.level_fade_vector(idx, detail_env).to(destr_act.device)  # [K]
+                        eff_fade = (destr_act * fade_k.view(1, -1, 1, 1)).amax(dim=1, keepdim=True)
+                        eff_keep = keep_mask * (1.0 - eff_fade * (1.0 - preserve_env)).clamp(0.0, 1.0)
                     else:
                         eff_keep = keep_mask
 
@@ -485,3 +508,32 @@ class SkipConnectedVAE(nn.Module):
 
     def skip_bridge_parameters(self) -> List[nn.Parameter]:
         return list(self.up_skip_bridges.parameters())
+
+    def skip_fade_parameters(self) -> List[nn.Parameter]:
+        """Learnable destructive-skip fade logits (own param group: higher LR, zero weight decay)."""
+        return [self.skip_fade_logit] if self.skip_fade_logit is not None else []
+
+    def level_fade_vector(self, level_idx: int, detail_env: float = 0.0) -> torch.Tensor:
+        """Per-destructive-slider fade in [0, 1] for decoder level `level_idx` (0 = deepest)."""
+        k = int(self.destructive_action_indices.numel())
+        extra = float(self.destr_detail_fade[level_idx]) * float(detail_env)
+        if self.skip_fade_logit is not None:
+            base = torch.sigmoid(self.skip_fade_logit[level_idx].float())
+        else:
+            base = torch.full((max(1, k),), float(self.destr_base_fade[level_idx]), dtype=torch.float32)
+        return (base + extra).clamp(0.0, 1.0)
+
+    @torch.no_grad()
+    def skip_fade_summary(self) -> str:
+        """Human-readable learned fade table, e.g. 'L0[deblur=0.90 sr=0.71 haze=0.93] ...'."""
+        names = []
+        deg = list(getattr(self.config, "DEGRADATION_TYPES", []))
+        short = {"deblur_motion": "deblur", "super_resolution": "sr", "dehaze": "haze"}
+        for i in self.destructive_action_indices.tolist():
+            n = deg[i] if i < len(deg) else str(i)
+            names.append(short.get(n, n))
+        parts = []
+        for lvl in range(3):
+            vec = self.level_fade_vector(lvl, 0.0).cpu().tolist()
+            parts.append("L%d[%s]" % (lvl, " ".join(f"{n}={v:.2f}" for n, v in zip(names, vec))))
+        return f"skip_fade({self.skip_fade_mode}) " + " ".join(parts)
