@@ -719,6 +719,12 @@ class ShowcaseRunner:
         unsharp_amount: float = 0.0,
         supersample_scale: float = 1.0,
         pre_denoise_1x: bool = False,
+        corrector_up1_scale: float = 1.0,
+        corrector_up2_scale: float = 1.0,
+        corrector_schedule: str = "constant",
+        gen_sampler: str = "ancestral",
+        skip_vae_strength: float = 0.0,
+        skip_vae_edge_mask: bool = True,
     ) -> Tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         if self.custom_fn is not None:
@@ -743,6 +749,12 @@ class ShowcaseRunner:
                 "unsharp_amount": float(unsharp_amount),
                 "supersample_scale": float(supersample_scale),
                 "pre_denoise_1x": bool(pre_denoise_1x),
+                "corrector_up1_scale": float(corrector_up1_scale),
+                "corrector_up2_scale": float(corrector_up2_scale),
+                "corrector_schedule": str(corrector_schedule),
+                "gen_sampler": str(gen_sampler),
+                "skip_vae_strength": float(skip_vae_strength),
+                "skip_vae_edge_mask": bool(skip_vae_edge_mask),
             }
             sig = inspect.signature(self.custom_fn)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -780,6 +792,12 @@ class ShowcaseRunner:
             unsharp_amount=float(unsharp_amount),
             supersample_scale=float(supersample_scale),
             pre_denoise_1x=bool(pre_denoise_1x),
+            gen_corrector_up1_scale=float(corrector_up1_scale),
+            gen_corrector_up2_scale=float(corrector_up2_scale),
+            gen_corrector_schedule=str(corrector_schedule),
+            gen_sampler=str(gen_sampler),
+            gen_skip_vae_strength=float(skip_vae_strength),
+            gen_skip_vae_edge_mask=bool(skip_vae_edge_mask),
         )
         return out, (time.perf_counter() - t0) * 1000.0
 

@@ -1346,6 +1346,21 @@ def test_hf_space_deployment_offline():
                 res_hi = resolve_simple_controls(ck, pk, sev, detail_pct=100.0, input_max_side=1024)
                 assert 1024 * res_hi["supersample_scale"] <= 1536.5
 
+    assert {
+        "corrector_up1_scale",
+        "corrector_up2_scale",
+        "corrector_schedule",
+        "gen_sampler",
+        "skip_vae_strength",
+        "skip_vae_edge_mask",
+    }.issubset(_fn_arg_names("export_showcase.py", "restore"))
+    assert "compute_thin_line_retention" in (
+        PROJECT_ROOT / "run_calibration_sweep.py"
+    ).read_text(encoding="utf-8")
+    assert '"stage2_lab"' in (
+        PROJECT_ROOT / "run_calibration_sweep.py"
+    ).read_text(encoding="utf-8")
+
     restorer_src = (PROJECT_ROOT / "models" / "controllable_restorer.py").read_text(encoding="utf-8")
     assert '"rgb_progressive"' in restorer_src
 

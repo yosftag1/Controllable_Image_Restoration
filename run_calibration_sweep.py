@@ -24,6 +24,7 @@ Offline Smoke Test (CPU, ~3s):
 """
 
 import argparse
+import csv
 from datetime import datetime
 import gc
 import json
@@ -455,6 +456,421 @@ ROUND2_STAGE2_CANDIDATE: Dict[str, Any] = {
     "gen_steps": 1,
     "corrector_strength": 0.85,
 }
+
+
+STAGE2_LAB_LADDER: List[Dict[str, Any]] = [
+    {
+        "id": "S00_s1_1x",
+        "short": "S00 S1 1x",
+        "label": "Stage-1 Baseline (1-pass, 1x native, d=0.85)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "pre_denoise_1x": False,
+        "stage2": False,
+    },
+    {
+        "id": "S01_s1_ss15",
+        "short": "S01 S1 1.5xSS",
+        "label": "Stage-1 Calibrated Ref (1.5xSS + 1xPreDN, d=0.85)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.5,
+        "pre_denoise_1x": True,
+        "sr2x_override": {
+            "short": "S01 S1 SR2x",
+            "label": "Stage-1 2x SR Ref (d=0.85, native 2x)",
+            "supersample_scale": 1.0,
+            "pre_denoise_1x": False,
+        },
+        "stage2": False,
+    },
+    {
+        "id": "S02_s1_rgbprog3",
+        "short": "S02 S1 Prog3",
+        "label": "Stage-1 RGB Progressive (3-pass weak->crisp, d=0.85)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 3,
+        "step_mode": "rgb_progressive",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "pre_denoise_1x": False,
+        "stage2": False,
+    },
+    {
+        "id": "S03_s2_base_1st",
+        "short": "S03 S2 Base",
+        "label": "Old Stage-2 Baseline (s=0.30, 1st, corr=1.0, up1=1.0, up2=1.0, anc, skip=0)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 1,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 1.00,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "constant",
+        "gen_sampler": "ancestral",
+        "skip_vae_strength": 0.00,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S04_up1_045",
+        "short": "S04 up1=0.45",
+        "label": "Axis 1 Split: up1=0.45, up2=1.0 (s=0.30, 1st, corr=1.0)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 1,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 0.45,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "constant",
+        "gen_sampler": "ancestral",
+        "skip_vae_strength": 0.00,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S05_up1_000",
+        "short": "S05 up2 Only",
+        "label": "Axis 1 Split: up1=0.0, up2=1.0 (up2-only, s=0.30, 1st, corr=1.0)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 1,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 0.00,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "constant",
+        "gen_sampler": "ancestral",
+        "skip_vae_strength": 0.00,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S06_skip_025_edge",
+        "short": "S06 Skip .25E",
+        "label": "Axis 2 Skip-VAE: 0.25 Edge-Masked (s=0.30, 1st, corr=1.0, up1=1.0)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 1,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 1.00,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "constant",
+        "gen_sampler": "ancestral",
+        "skip_vae_strength": 0.25,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S07_skip_050_edge",
+        "short": "S07 Skip .50E",
+        "label": "Axis 2 Skip-VAE: 0.50 Edge-Masked (s=0.30, 1st, corr=1.0, up1=1.0)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 1,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 1.00,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "constant",
+        "gen_sampler": "ancestral",
+        "skip_vae_strength": 0.50,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S08_skip_025_full",
+        "short": "S08 Skip .25F",
+        "label": "Axis 2 Control: 0.25 Full-Frame Skip-VAE (no edge mask, s=0.30, 1st)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 1,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 1.00,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "constant",
+        "gen_sampler": "ancestral",
+        "skip_vae_strength": 0.25,
+        "skip_vae_edge_mask": False,
+    },
+    {
+        "id": "S09_3st_anc_const",
+        "short": "S09 3st Anc",
+        "label": "Axis 3 Control: 3-Step Ancestral + Constant corr (s=0.30, corr=1.0)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 3,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 1.00,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "constant",
+        "gen_sampler": "ancestral",
+        "skip_vae_strength": 0.00,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S10_3st_ddim_const",
+        "short": "S10 3st DDIM",
+        "label": "Axis 3: 3-Step DDIM Deterministic + Constant corr (s=0.30, corr=1.0)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 3,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 1.00,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "constant",
+        "gen_sampler": "ddim",
+        "skip_vae_strength": 0.00,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S11_3st_ddim_decay",
+        "short": "S11 3st Decay",
+        "label": "Axis 3: 3-Step DDIM + Decay (1.0->0.25) (s=0.30, corr=1.0)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 3,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 1.00,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "linear_decay",
+        "gen_sampler": "ddim",
+        "skip_vae_strength": 0.00,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S12_3st_ddim_last",
+        "short": "S12 3st Last",
+        "label": "Axis 3: 3-Step DDIM + Final Step Only corr (s=0.30, corr=1.0)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 3,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 1.00,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "last_only",
+        "gen_sampler": "ddim",
+        "skip_vae_strength": 0.00,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S13_3st_hyb_split",
+        "short": "S13 3st Hyb",
+        "label": "Axis 3: 3-Step DDIM Hybrid (eta=0.35) + Split 1/N (s=0.30, corr=1.0)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 3,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 1.00,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "split_decayed",
+        "gen_sampler": "ddim_hybrid",
+        "skip_vae_strength": 0.00,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S14_6st_ddim_split",
+        "short": "S14 6st DDIM",
+        "label": "Axis 3 High-Step: 6-Step DDIM + Split 1/N (s=0.30, corr=1.0)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 6,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 1.00,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "split_decayed",
+        "gen_sampler": "ddim",
+        "skip_vae_strength": 0.00,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S15_combo_1st_safe",
+        "short": "S15 Combo 1st",
+        "label": "Combo A (1-Step): up1=0.45 + up2=1.0 + Edge Skip 0.25 (s=0.30)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 1,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 0.45,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "constant",
+        "gen_sampler": "ancestral",
+        "skip_vae_strength": 0.25,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S16_combo_3st_ddim",
+        "short": "S16 Combo 3st",
+        "label": "Combo B (3-Step DDIM): up1=0.45 + Decay + Edge Skip 0.25 (s=0.30)",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.30,
+        "gen_structure_lock": 0.75,
+        "gen_steps": 3,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 0.45,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "linear_decay",
+        "gen_sampler": "ddim",
+        "skip_vae_strength": 0.25,
+        "skip_vae_edge_mask": True,
+    },
+    {
+        "id": "S17_combo_gentle2st",
+        "short": "S17 Gentle 2st",
+        "label": "Combo C (Gentle s=0.20): 2st DDIM + up1=0.45 + Last + Edge Skip 0.20",
+        "action_scale": 1.00,
+        "detail_scale": 0.85,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": True,
+        "gen_refine_strength": 0.20,
+        "gen_structure_lock": 0.80,
+        "gen_steps": 2,
+        "corrector_strength": 1.00,
+        "corrector_up1_scale": 0.45,
+        "corrector_up2_scale": 1.00,
+        "corrector_schedule": "last_only",
+        "gen_sampler": "ddim",
+        "skip_vae_strength": 0.20,
+        "skip_vae_edge_mask": True,
+    },
+]
 
 
 # -----------------------------------------------------------------------------
@@ -1017,6 +1433,97 @@ ROUND2_CASES: List[Dict[str, Any]] = [
     },
 ]
 
+STAGE2_LAB_CASES: List[Dict[str, Any]] = [
+    {
+        "case_key": "s2lab_tiger_whiskers",
+        "bucket": "wildlife_fur",
+        "severity": "medium",
+        "title": "Thirsty Tiger — Whiskers & Fine Fur (Thin-Line Stress Test)",
+        "scene_stem": "animal_tiger_thirsty_cc0",
+        "ladder": "stage2_lab",
+        "upscale": 1,
+        "injected_state": {"super_resolution": 0.60, "deartifact": 0.55},
+        "base_action": {"super_resolution": 1.0, "deartifact": 1.0},
+    },
+    {
+        "case_key": "s2lab_monkey_sr2x",
+        "bucket": "wildlife_fur",
+        "severity": "sr2x",
+        "title": "Snow Monkey Meditation — 2x SR Eyelashes & Frost Fur",
+        "scene_stem": "snow_monkey_meditation_closeup",
+        "ladder": "stage2_lab",
+        "upscale": 2,
+        "injected_state": {},
+        "base_action": {"super_resolution": 1.0, "deartifact": 0.25},
+    },
+    {
+        "case_key": "s2lab_portrait_glasses",
+        "bucket": "portraits",
+        "severity": "medium",
+        "title": "Outdoor Glasses Portrait — Glasses Rims, Eyelashes & Hair",
+        "scene_stem": "person_outdoor_glasses_cc0",
+        "ladder": "stage2_lab",
+        "upscale": 1,
+        "injected_state": {"denoise": 0.40, "deartifact": 0.55, "super_resolution": 0.55},
+        "base_action": {"denoise": 1.0, "deartifact": 1.0, "super_resolution": 1.0},
+    },
+    {
+        "case_key": "s2lab_text_bmv",
+        "bucket": "text_signage",
+        "severity": "medium",
+        "title": "BMV Books Signage — Small Letter Strokes & Serif Edges",
+        "scene_stem": "text_bmv_books_sign",
+        "ladder": "stage2_lab",
+        "upscale": 1,
+        "injected_state": {"super_resolution": 0.60, "deartifact": 0.55},
+        "base_action": {"super_resolution": 1.0, "deartifact": 1.0},
+    },
+    {
+        "case_key": "s2lab_text_moore_sr2x",
+        "bucket": "text_signage",
+        "severity": "sr2x",
+        "title": "Moore Hotel Brick Signs — 2x SR Mortar Lines & Text",
+        "scene_stem": "city_moore_hotel_brick_signs",
+        "ladder": "stage2_lab",
+        "upscale": 2,
+        "injected_state": {},
+        "base_action": {"super_resolution": 1.0, "deartifact": 0.25},
+    },
+    {
+        "case_key": "s2lab_city_paris_motion",
+        "bucket": "cities_architecture",
+        "severity": "heavy",
+        "title": "Paris Architecture — Wrought-Iron Railings & Motion Blur",
+        "scene_stem": "city_paris_architecture_view",
+        "ladder": "stage2_lab",
+        "upscale": 1,
+        "injected_state": {"deblur_motion": 0.68},
+        "base_action": {"deblur_motion": 1.0},
+    },
+    {
+        "case_key": "s2lab_nature_ferns",
+        "bucket": "nature_landscape",
+        "severity": "medium",
+        "title": "Ferns & Stream Waterfall — Fine Fern Fronds & Foliage",
+        "scene_stem": "nature_ferns_stream_waterfall",
+        "ladder": "stage2_lab",
+        "upscale": 1,
+        "injected_state": {"dehaze": 0.50, "super_resolution": 0.55},
+        "base_action": {"dehaze": 1.0, "super_resolution": 1.0},
+    },
+    {
+        "case_key": "s2lab_night_neon",
+        "bucket": "night_lowlight",
+        "severity": "medium",
+        "title": "Rainy Neon Reflections — Glowing Lines & High-ISO Noise",
+        "scene_stem": "night_rainy_neon_reflections",
+        "ladder": "stage2_lab",
+        "upscale": 1,
+        "injected_state": {"denoise": 0.70},
+        "base_action": {"denoise": 1.0},
+    },
+]
+
 
 # -----------------------------------------------------------------------------
 # Helpers
@@ -1144,6 +1651,26 @@ def _apply_degradation(
     return pipeline.render_with_params(clean_u8, s_vec, params)
 
 
+def compute_thin_line_retention(pred_u8: np.ndarray, gt_u8: np.ndarray) -> float:
+    """Measure retention [0, 1] of the sharpest top-10% GT thin lines/edges (capped to prevent halo gaming)."""
+    gt_gray = cv2.cvtColor(gt_u8, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    pr_gray = cv2.cvtColor(pred_u8, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gx_gt = cv2.Scharr(gt_gray, cv2.CV_32F, 1, 0) / 32.0
+    gy_gt = cv2.Scharr(gt_gray, cv2.CV_32F, 0, 1) / 32.0
+    gx_pr = cv2.Scharr(pr_gray, cv2.CV_32F, 1, 0) / 32.0
+    gy_pr = cv2.Scharr(pr_gray, cv2.CV_32F, 0, 1) / 32.0
+    mag_gt = np.sqrt(gx_gt * gx_gt + gy_gt * gy_gt)
+    mag_pr = np.sqrt(gx_pr * gx_pr + gy_pr * gy_pr)
+    thresh = max(12.0, float(np.percentile(mag_gt, 90.0)))
+    mask = mag_gt >= thresh
+    if not np.any(mask):
+        mask = mag_gt >= max(1.0, float(np.percentile(mag_gt, 90.0)))
+    if not np.any(mask):
+        return 1.0
+    ratio = np.minimum(mag_pr[mask], mag_gt[mask]) / np.maximum(mag_gt[mask], 1e-6)
+    return float(np.clip(np.mean(ratio), 0.0, 1.0))
+
+
 def _compute_metrics(
     pred_u8: np.ndarray,
     gt_u8: Optional[np.ndarray],
@@ -1156,6 +1683,7 @@ def _compute_metrics(
         row["psnr_y"] = round(float(compute_psnr_y(pred_u8, gt_u8)), 3)
         row["ssim_y"] = round(float(compute_ssim_y(pred_u8, gt_u8)), 4)
         row["edge_grad_l1"] = round(float(compute_edge_grad_l1(pred_u8, gt_u8)), 4)
+        row["line_retention"] = round(float(compute_thin_line_retention(pred_u8, gt_u8)), 4)
     if metric_suite is not None:
         if gt_u8 is not None and gt_u8.shape == pred_u8.shape:
             extra = metric_suite.evaluate_pair(pred_u8, gt_u8, src_u8=src_u8, compute_nr=True)
@@ -1190,6 +1718,13 @@ def _make_mock_restore_fn():
         base = f * (1.0 - smooth_w) + blur * smooth_w
         # Detail boost proportional to detail_scale + unsharp_amount + gen_refine_strength
         boost = float(detail_scale) * 0.9 + float(unsharp_amount) * 0.5 + float(gen_refine_strength) * 1.2
+        if float(gen_refine_strength) > 1e-4:
+            up1_s = float(kwargs.get("corrector_up1_scale", 1.0))
+            skip_s = float(kwargs.get("skip_vae_strength", 0.0))
+            sampler_s = str(kwargs.get("gen_sampler", "ancestral"))
+            boost += 0.15 * (1.0 - up1_s) + 0.20 * skip_s
+            if sampler_s == "ddim":
+                boost += 0.05
         eff_ss = float(supersample_scale or (2.0 if supersample_2x else 1.0))
         if eff_ss > 1.01:
             boost *= max(0.80, 1.0 - 0.08 * (eff_ss - 1.0))
@@ -1861,6 +2396,7 @@ _REVIEW_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const parts = [];
       if (m.psnr_y != null) parts.push("PSNR-Y " + Number(m.psnr_y).toFixed(2) + " dB");
       if (m.ssim_y != null) parts.push("SSIM " + Number(m.ssim_y).toFixed(3));
+      if (m.line_retention != null) parts.push("LineRet " + (Number(m.line_retention) * 100).toFixed(1) + "%");
       if (m.lpips != null) parts.push("LPIPS " + Number(m.lpips).toFixed(3));
       if (m.musiq != null) parts.push("MUSIQ " + Number(m.musiq).toFixed(1));
       if (m.runtime_ms != null && m.runtime_ms > 0) parts.push(Math.round(m.runtime_ms) + " ms");
@@ -1880,7 +2416,22 @@ _REVIEW_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       if (p.steps > 1) bits.push(p.steps + "-step " + p.step_mode);
       if (p.unsharp_amount > 0) bits.push("unsharp=" + Number(p.unsharp_amount).toFixed(2));
-      if (p.stage2) bits.push("S2(s=" + p.gen_refine_strength + ",lock=" + p.gen_structure_lock + ")");
+      if (p.stage2) {
+        const s2bits = ["s=" + p.gen_refine_strength, "lock=" + p.gen_structure_lock];
+        if (p.gen_steps && p.gen_steps > 1) s2bits.push(p.gen_steps + "st");
+        if (p.gen_sampler && p.gen_sampler !== "ancestral") s2bits.push(p.gen_sampler);
+        if (p.corrector_up1_scale != null && Math.abs(Number(p.corrector_up1_scale) - 1.0) > 1e-3) {
+          s2bits.push("up1=" + Number(p.corrector_up1_scale).toFixed(2));
+        }
+        if (p.corrector_up2_scale != null && Math.abs(Number(p.corrector_up2_scale) - 1.0) > 1e-3) {
+          s2bits.push("up2=" + Number(p.corrector_up2_scale).toFixed(2));
+        }
+        if (p.corrector_schedule && p.corrector_schedule !== "constant") s2bits.push(p.corrector_schedule);
+        if (p.skip_vae_strength && Number(p.skip_vae_strength) > 1e-4) {
+          s2bits.push("s2skip=" + Number(p.skip_vae_strength).toFixed(2) + (p.skip_vae_edge_mask === false ? "F" : "E"));
+        }
+        bits.push("S2(" + s2bits.join(",") + ")");
+      }
       return bits.join(" | ");
     }
 
@@ -2389,6 +2940,165 @@ def write_review_html(manifest: Dict[str, Any], out_root: Path) -> Path:
     return out_path
 
 
+def write_sweep_summary(manifest: Dict[str, Any], out_root: Path) -> Tuple[Path, Path]:
+    """Export quantitative `SWEEP_SUMMARY.md` leaderboard and `sweep_summary.csv`."""
+    csv_path = out_root / "sweep_summary.csv"
+    md_path = out_root / "SWEEP_SUMMARY.md"
+
+    fieldnames = [
+        "case_id",
+        "bucket",
+        "severity",
+        "candidate_id",
+        "short",
+        "stage2",
+        "steps",
+        "step_mode",
+        "gen_steps",
+        "gen_sampler",
+        "gen_refine_strength",
+        "corrector_strength",
+        "corrector_up1_scale",
+        "corrector_up2_scale",
+        "corrector_schedule",
+        "skip_vae_strength",
+        "skip_vae_edge_mask",
+        "psnr_y",
+        "ssim_y",
+        "line_retention",
+        "edge_grad_l1",
+        "lpips",
+        "musiq",
+        "runtime_ms",
+    ]
+
+    agg: Dict[str, Dict[str, Any]] = {}
+    cand_order: List[str] = []
+    by_bucket: Dict[str, Dict[str, Dict[str, List[float]]]] = {}
+
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for c in manifest.get("cases", []):
+            bk = str(c.get("bucket", "unknown"))
+            for cand in c.get("candidates", []):
+                cid = str(cand["id"])
+                p = cand.get("params", {})
+                m = cand.get("metrics", {})
+                if cid not in agg:
+                    cand_order.append(cid)
+                    agg[cid] = {
+                        "short": cand.get("short", cid),
+                        "label": cand.get("label", cid),
+                        "vals": {k: [] for k in ("psnr_y", "ssim_y", "line_retention", "edge_grad_l1", "lpips", "musiq", "runtime_ms")},
+                    }
+                for mk in agg[cid]["vals"]:
+                    v = m.get(mk)
+                    if isinstance(v, (int, float)) and np.isfinite(v):
+                        agg[cid]["vals"][mk].append(float(v))
+                        by_bucket.setdefault(bk, {}).setdefault(cid, {}).setdefault(mk, []).append(float(v))
+
+                writer.writerow(
+                    {
+                        "case_id": c.get("case_id", ""),
+                        "bucket": bk,
+                        "severity": c.get("severity", ""),
+                        "candidate_id": cid,
+                        "short": cand.get("short", cid),
+                        "stage2": p.get("stage2", False),
+                        "steps": p.get("steps", 1),
+                        "step_mode": p.get("step_mode", "legacy"),
+                        "gen_steps": p.get("gen_steps", 0),
+                        "gen_sampler": p.get("gen_sampler", ""),
+                        "gen_refine_strength": p.get("gen_refine_strength", 0.0),
+                        "corrector_strength": p.get("corrector_strength", 0.0),
+                        "corrector_up1_scale": p.get("corrector_up1_scale", 1.0),
+                        "corrector_up2_scale": p.get("corrector_up2_scale", 1.0),
+                        "corrector_schedule": p.get("corrector_schedule", "constant"),
+                        "skip_vae_strength": p.get("skip_vae_strength", 0.0),
+                        "skip_vae_edge_mask": p.get("skip_vae_edge_mask", True),
+                        "psnr_y": m.get("psnr_y", ""),
+                        "ssim_y": m.get("ssim_y", ""),
+                        "line_retention": m.get("line_retention", ""),
+                        "edge_grad_l1": m.get("edge_grad_l1", ""),
+                        "lpips": m.get("lpips", ""),
+                        "musiq": m.get("musiq", ""),
+                        "runtime_ms": m.get("runtime_ms", ""),
+                    }
+                )
+
+    def _mean(vals: List[float]) -> Optional[float]:
+        return float(np.mean(vals)) if vals else None
+
+    def _fmt(v: Optional[float], spec: str = ".2f") -> str:
+        return format(v, spec) if v is not None else "—"
+
+    base_cid = "S03_s2_base_1st" if "S03_s2_base_1st" in agg else (cand_order[0] if cand_order else None)
+    base_psnr = _mean(agg[base_cid]["vals"]["psnr_y"]) if base_cid else None
+    base_lr = _mean(agg[base_cid]["vals"]["line_retention"]) if base_cid else None
+
+    lines = [
+        f"# Sweep Summary — `{manifest.get('preset', '')}` ({manifest.get('num_cases', 0)} cases)",
+        "",
+        f"- **Run ID:** `{manifest.get('run_id', '')}`",
+        f"- **Elapsed:** `{manifest.get('elapsed_sec', 0)}s` | **Stage-2 Active:** `{manifest.get('stage2_included', False)}`",
+        f"- **Delta Baseline:** `{base_cid}`" if base_cid else "- **Delta Baseline:** N/A",
+        "",
+        "## Overall Candidate Leaderboard (Mean Across All Cases)",
+        "",
+        "| Candidate | PSNR-Y (dB) | Δ PSNR | SSIM-Y | LineRet ↑ | Δ LineRet | EdgeL1 ↓ | LPIPS ↓ | MUSIQ ↑ | Time (ms) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+
+    for cid in cand_order:
+        vals = agg[cid]["vals"]
+        p_m = _mean(vals["psnr_y"])
+        s_m = _mean(vals["ssim_y"])
+        lr_m = _mean(vals["line_retention"])
+        eg_m = _mean(vals["edge_grad_l1"])
+        lp_m = _mean(vals["lpips"])
+        mq_m = _mean(vals["musiq"])
+        rt_m = _mean(vals["runtime_ms"])
+        dp = (p_m - base_psnr) if (p_m is not None and base_psnr is not None) else None
+        dlr = ((lr_m - base_lr) * 100.0) if (lr_m is not None and base_lr is not None) else None
+        dp_s = f"{dp:+.2f}" if dp is not None else "—"
+        dlr_s = f"{dlr:+.2f}%" if dlr is not None else "—"
+        lr_s = f"{lr_m * 100.0:.1f}%" if lr_m is not None else "—"
+        lines.append(
+            f"| `{cid}` ({agg[cid]['short']}) | {_fmt(p_m, '.2f')} | {dp_s} | {_fmt(s_m, '.4f')} | "
+            f"{lr_s} | {dlr_s} | {_fmt(eg_m, '.4f')} | {_fmt(lp_m, '.4f')} | {_fmt(mq_m, '.1f')} | {_fmt(rt_m, '.0f')} |"
+        )
+
+    if by_bucket:
+        lines.extend(["", "## Top Candidates by Scene Bucket", ""])
+        lines.append("| Bucket | Best PSNR-Y | Best LineRet ↑ | Best LPIPS ↓ |")
+        lines.append("|---|---|---|---|")
+        for bk in sorted(by_bucket.keys()):
+            c_map = by_bucket[bk]
+            best_p = max(
+                ((cid, _mean(d.get("psnr_y", []))) for cid, d in c_map.items()),
+                key=lambda x: x[1] if x[1] is not None else -1e9,
+                default=(None, None),
+            )
+            best_lr = max(
+                ((cid, _mean(d.get("line_retention", []))) for cid, d in c_map.items()),
+                key=lambda x: x[1] if x[1] is not None else -1e9,
+                default=(None, None),
+            )
+            best_lp = min(
+                ((cid, _mean(d.get("lpips", []))) for cid, d in c_map.items() if d.get("lpips")),
+                key=lambda x: x[1] if x[1] is not None else 1e9,
+                default=(None, None),
+            )
+            p_cell = f"`{best_p[0]}` ({best_p[1]:.2f} dB)" if best_p[1] is not None else "—"
+            lr_cell = f"`{best_lr[0]}` ({best_lr[1] * 100.0:.1f}%)" if best_lr[1] is not None else "—"
+            lp_cell = f"`{best_lp[0]}` ({best_lp[1]:.4f})" if best_lp[1] is not None else "—"
+            lines.append(f"| `{bk}` | {p_cell} | {lr_cell} | {lp_cell} |")
+
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return md_path, csv_path
+
+
 def _zip_directory(src_dir: Path, zip_path: Path) -> Path:
     with zipfile.ZipFile(str(zip_path), "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for p in sorted(src_dir.rglob("*")):
@@ -2415,7 +3125,7 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
             inferencer=None,
             config=cfg,
             custom_fn=_make_mock_restore_fn(),
-            has_feature_corrector=bool(args.include_stage2 and not args.no_stage2),
+            has_feature_corrector=bool((args.include_stage2 or args.preset == "stage2_lab") and not args.no_stage2),
             tile_size=int(args.tile_size),
             tile_overlap=int(args.tile_overlap),
             seed=int(args.seed),
@@ -2440,10 +3150,17 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
         )
 
     use_stage2 = bool(
-        (args.include_stage2 or (args.feature_corrector is not None))
+        (args.include_stage2 or args.preset == "stage2_lab" or (args.feature_corrector is not None))
         and (not args.no_stage2)
         and runner.has_feature_corrector
     )
+    if args.preset == "stage2_lab" and not use_stage2:
+        print(
+            "[Warning] `--preset stage2_lab` was launched without a loaded Feature Corrector! "
+            "Pass `--feature-corrector ./checkpoints/feature_corrector/feature_corrector_best.pt` "
+            "to benchmark the Feature Corrector axes.",
+            flush=True,
+        )
 
     metric_suite: Optional[MetricSuite] = None
     if not args.no_metrics:
@@ -2462,12 +3179,18 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
         case_specs = [c for c in STANDARD_CASES if c.get("quick")]
     elif args.preset == "round2":
         case_specs = list(ROUND2_CASES)
+    elif args.preset == "stage2_lab":
+        case_specs = list(STAGE2_LAB_CASES)
     elif args.preset == "full":
         case_specs = list(STANDARD_CASES) + list(FULL_EXTRA_CASES)
     else:
         case_specs = list(STANDARD_CASES)
 
-    eff_max_side = int(args.max_side) if args.max_side is not None else (768 if args.preset == "round2" else 576)
+    eff_max_side = (
+        int(args.max_side)
+        if args.max_side is not None
+        else (768 if args.preset in ("round2", "stage2_lab") else 576)
+    )
 
     if args.buckets:
         allowed = {b.strip() for b in args.buckets.split(",") if b.strip()}
@@ -2558,7 +3281,9 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
         )
         in_metrics = _compute_metrics(input_for_view, gt_u8, input_for_view, 0.0, metric_suite)
 
-        if spec["ladder"] == "round2":
+        if spec["ladder"] == "stage2_lab":
+            ladder = list(STAGE2_LAB_LADDER)
+        elif spec["ladder"] == "round2":
             ladder = list(ROUND2_LADDER)
             if use_stage2:
                 ladder.append(ROUND2_STAGE2_CANDIDATE)
@@ -2586,6 +3311,12 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
                     "structure_lock": float(cand.get("gen_structure_lock", 0.85)),
                     "gen_steps": int(cand.get("gen_steps", 1)),
                     "corrector_strength": float(cand.get("corrector_strength", 0.85)),
+                    "corrector_up1_scale": float(cand.get("corrector_up1_scale", 1.0)),
+                    "corrector_up2_scale": float(cand.get("corrector_up2_scale", 1.0)),
+                    "corrector_schedule": str(cand.get("corrector_schedule", "constant")),
+                    "gen_sampler": str(cand.get("gen_sampler", "ancestral")),
+                    "skip_vae_strength": float(cand.get("skip_vae_strength", 0.0)),
+                    "skip_vae_edge_mask": bool(cand.get("skip_vae_edge_mask", True)),
                 }
 
             pred_u8, rt_ms = runner.restore(
@@ -2599,6 +3330,7 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
                 supersample_2x=bool(cand.get("supersample_2x", False)),
                 unsharp_amount=float(cand.get("unsharp_amount", 0.0)),
                 supersample_scale=float(cand.get("supersample_scale", 1.0)),
+                pre_denoise_1x=bool(cand.get("pre_denoise_1x", False)),
                 **s2_kwargs,
             )
 
@@ -2620,9 +3352,18 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
                         "step_mode": str(cand.get("step_mode", "legacy")),
                         "supersample_2x": bool(cand.get("supersample_2x", False)),
                         "supersample_scale": float(cand.get("supersample_scale", 1.0)),
+                        "pre_denoise_1x": bool(cand.get("pre_denoise_1x", False)),
                         "stage2": bool(cand.get("stage2", False)),
                         "gen_refine_strength": float(cand.get("gen_refine_strength", 0.0)),
                         "gen_structure_lock": float(cand.get("gen_structure_lock", 0.75)),
+                        "gen_steps": int(cand.get("gen_steps", 1)) if cand.get("stage2") else 0,
+                        "corrector_strength": float(cand.get("corrector_strength", 0.0)) if cand.get("stage2") else 0.0,
+                        "corrector_up1_scale": float(cand.get("corrector_up1_scale", 1.0)),
+                        "corrector_up2_scale": float(cand.get("corrector_up2_scale", 1.0)),
+                        "corrector_schedule": str(cand.get("corrector_schedule", "constant")),
+                        "gen_sampler": str(cand.get("gen_sampler", "ancestral")),
+                        "skip_vae_strength": float(cand.get("skip_vae_strength", 0.0)),
+                        "skip_vae_edge_mask": bool(cand.get("skip_vae_edge_mask", True)),
                     },
                     "metrics": c_metrics,
                 }
@@ -2664,10 +3405,13 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
     manifest_path = out_root / "calibration_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     review_path = write_review_html(manifest, out_root)
+    summary_md_path, summary_csv_path = write_sweep_summary(manifest, out_root)
 
     print(
         f"[Calibration] Done in {elapsed_s:.1f}s -> {len(manifest_cases)} cases\n"
         f"  Manifest : {manifest_path}\n"
+        f"  Summary  : {summary_md_path}\n"
+        f"  CSV      : {summary_csv_path}\n"
         f"  Workbench: {review_path}",
         flush=True,
     )
@@ -2693,16 +3437,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--preset",
         type=str,
-        choices=["quick", "standard", "full", "round2"],
+        choices=["quick", "standard", "full", "round2", "stage2_lab"],
         default="standard",
-        help="quick=6 cases, standard=24 cases, full=35 cases, round2=12 targeted high-res/SS cases",
+        help="quick=6, standard=24, full=35, round2=12 high-res/SS, stage2_lab=8 thin-line scenes x 18 Stage-2 ablations",
     )
     p.add_argument("--buckets", type=str, default=None, help="Optional comma-separated bucket filter")
     p.add_argument(
         "--max-side",
         type=int,
         default=None,
-        help="Max image side snapped to multiples of 16 (default: 768 for round2, 576 otherwise)",
+        help="Max image side snapped to multiples of 16 (default: 768 for round2/stage2_lab, 576 otherwise)",
     )
     p.add_argument("--tile-size", type=int, default=512, help="Tiled inference tile size")
     p.add_argument("--tile-overlap", type=int, default=96, help="Tiled inference overlap")
