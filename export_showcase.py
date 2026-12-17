@@ -659,6 +659,7 @@ class ShowcaseRunner:
         skip_preserve: float = 0.0,
         supersample_2x: bool = False,
         unsharp_amount: float = 0.0,
+        supersample_scale: float = 1.0,
     ) -> Tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         if self.custom_fn is not None:
@@ -681,6 +682,7 @@ class ShowcaseRunner:
                 "skip_preserve": float(skip_preserve),
                 "supersample_2x": bool(supersample_2x),
                 "unsharp_amount": float(unsharp_amount),
+                "supersample_scale": float(supersample_scale),
             }
             sig = inspect.signature(self.custom_fn)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -716,6 +718,7 @@ class ShowcaseRunner:
             skip_preserve=float(skip_preserve),
             supersample_2x=bool(supersample_2x),
             unsharp_amount=float(unsharp_amount),
+            supersample_scale=float(supersample_scale),
         )
         return out, (time.perf_counter() - t0) * 1000.0
 

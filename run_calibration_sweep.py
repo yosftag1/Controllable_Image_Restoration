@@ -336,6 +336,126 @@ TEXT_LADDER: List[Dict[str, Any]] = [
     },
 ]
 
+ROUND2_LADDER: List[Dict[str, Any]] = [
+    {
+        "id": "R0_1x_d065",
+        "short": "R0 1x d=0.65",
+        "label": "1x Balanced (act=1.00, d=0.65)",
+        "action_scale": 1.00,
+        "detail_scale": 0.65,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": False,
+    },
+    {
+        "id": "R1_1x_d100",
+        "short": "R1 1x d=1.0",
+        "label": "1x Max Stage-1 (R1 P6 baseline, act=1.00, d=1.00)",
+        "action_scale": 1.00,
+        "detail_scale": 1.00,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.0,
+        "stage2": False,
+    },
+    {
+        "id": "R2_ss15_d065",
+        "short": "R2 1.5x d=0.65",
+        "label": "1.5xSS Balanced (ss=1.5x, act=1.00, d=0.65, skip=0.10, unsharp=0.10)",
+        "action_scale": 1.00,
+        "detail_scale": 0.65,
+        "skip_preserve": 0.10,
+        "unsharp_amount": 0.10,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.5,
+        "stage2": False,
+    },
+    {
+        "id": "R3_ss15_d100",
+        "short": "R3 1.5x d=1.0",
+        "label": "1.5xSS Max Stage-1 (ss=1.5x, act=1.00, d=1.00)",
+        "action_scale": 1.00,
+        "detail_scale": 1.00,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": False,
+        "supersample_scale": 1.5,
+        "stage2": False,
+    },
+    {
+        "id": "R4_ss20_d050",
+        "short": "R4 2.0x d=0.50",
+        "label": "2xSS Crisp Text-Safe (ss=2.0x, act=1.00, d=0.50, skip=0.15, unsharp=0.15)",
+        "action_scale": 1.00,
+        "detail_scale": 0.50,
+        "skip_preserve": 0.15,
+        "unsharp_amount": 0.15,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": True,
+        "supersample_scale": 2.0,
+        "stage2": False,
+    },
+    {
+        "id": "R5_ss20_d075",
+        "short": "R5 2.0x d=0.75",
+        "label": "2xSS High Detail (ss=2.0x, act=1.00, d=0.75, unsharp=0.10)",
+        "action_scale": 1.00,
+        "detail_scale": 0.75,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.10,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": True,
+        "supersample_scale": 2.0,
+        "stage2": False,
+    },
+    {
+        "id": "R6_ss20_d100",
+        "short": "R6 2.0x d=1.0",
+        "label": "2xSS Max Stage-1 (ss=2.0x, act=1.00, d=1.00)",
+        "action_scale": 1.00,
+        "detail_scale": 1.00,
+        "skip_preserve": 0.00,
+        "unsharp_amount": 0.00,
+        "steps": 1,
+        "step_mode": "legacy",
+        "supersample_2x": True,
+        "supersample_scale": 2.0,
+        "stage2": False,
+    },
+]
+
+ROUND2_STAGE2_CANDIDATE: Dict[str, Any] = {
+    "id": "R7_ss15_d085_s2",
+    "short": "R7 1.5x +S2",
+    "label": "1.5xSS + Stage-2 Gentle (ss=1.5x, d=0.85, s=0.18, lock=0.85)",
+    "action_scale": 1.00,
+    "detail_scale": 0.85,
+    "skip_preserve": 0.00,
+    "unsharp_amount": 0.00,
+    "steps": 1,
+    "step_mode": "legacy",
+    "supersample_2x": False,
+    "supersample_scale": 1.5,
+    "stage2": True,
+    "gen_refine_strength": 0.18,
+    "gen_structure_lock": 0.85,
+    "gen_steps": 1,
+    "corrector_strength": 0.85,
+}
+
 
 # -----------------------------------------------------------------------------
 # Curated Case Plans (Quick = 6, Standard = 24, Full = 36)
@@ -762,6 +882,141 @@ FULL_EXTRA_CASES: List[Dict[str, Any]] = [
     },
 ]
 
+ROUND2_CASES: List[Dict[str, Any]] = [
+    {
+        "case_key": "r2_text_bmv_med",
+        "bucket": "text_signage",
+        "severity": "medium",
+        "title": "BMV Books Signage — Moderate SR + JPEG (R2 High-Res/SS)",
+        "scene_stem": "text_bmv_books_sign",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"super_resolution": 0.65, "deartifact": 0.55},
+        "base_action": {"super_resolution": 1.0, "deartifact": 1.0},
+    },
+    {
+        "case_key": "r2_text_moore_heavy",
+        "bucket": "text_signage",
+        "severity": "heavy",
+        "title": "Moore Hotel Brick Signs — Heavy SR + JPEG (R2 High-Res/SS)",
+        "scene_stem": "city_moore_hotel_brick_signs",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"super_resolution": 0.78, "deartifact": 0.65},
+        "base_action": {"super_resolution": 1.0, "deartifact": 1.0},
+    },
+    {
+        "case_key": "r2_text_seattle_mild",
+        "bucket": "text_signage",
+        "severity": "mild",
+        "title": "Seattle Bookshop Sign — Mild Softness + JPEG (R2 High-Res/SS)",
+        "scene_stem": "text_seattle_bookshop_sign",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"super_resolution": 0.35, "deartifact": 0.35},
+        "base_action": {"super_resolution": 1.0, "deartifact": 1.0},
+    },
+    {
+        "case_key": "r2_kabukicho_mild",
+        "bucket": "text_signage",
+        "severity": "mild",
+        "title": "Tokyo Kabukicho Neon — Mild Noise + JPEG + Dark (Text & People)",
+        "scene_stem": "text_tokyo_kabukicho_signs",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"denoise": 0.40, "deartifact": 0.35, "exposure": -0.20},
+        "base_action": {"denoise": 1.0, "deartifact": 1.0, "exposure": 0.20},
+    },
+    {
+        "case_key": "r2_kabukicho_med",
+        "bucket": "night_lowlight",
+        "severity": "medium",
+        "title": "Tokyo Kabukicho Neon — Moderate Handheld Night (Text & People)",
+        "scene_stem": "text_tokyo_kabukicho_signs",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"denoise": 0.55, "deblur_motion": 0.38, "exposure": -0.30},
+        "base_action": {"denoise": 1.0, "deblur_motion": 1.0, "exposure": 0.30},
+    },
+    {
+        "case_key": "r2_portrait_studio_mild",
+        "bucket": "portraits",
+        "severity": "mild",
+        "title": "Studio Portrait (CC0) — Mild Everyday Snapshot (R2 High-Res/SS)",
+        "scene_stem": "person_studio_glasses_cc0",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"denoise": 0.30, "deartifact": 0.35, "super_resolution": 0.35},
+        "base_action": {"denoise": 1.0, "deartifact": 1.0, "super_resolution": 1.0},
+    },
+    {
+        "case_key": "r2_portrait_street_med",
+        "bucket": "portraits",
+        "severity": "medium",
+        "title": "Street Portrait (CC0) — Moderate Web Compression (R2 High-Res/SS)",
+        "scene_stem": "person_smiling_street_cc0",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"denoise": 0.45, "deartifact": 0.60, "super_resolution": 0.55},
+        "base_action": {"denoise": 1.0, "deartifact": 1.0, "super_resolution": 1.0},
+    },
+    {
+        "case_key": "r2_monkey_pair_med",
+        "bucket": "wildlife_fur",
+        "severity": "medium",
+        "title": "Snow Monkey Pair — Moderate Noise + JPEG + SR (R2 High-Res/SS)",
+        "scene_stem": "snow_monkey_pair_frost",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"denoise": 0.40, "deartifact": 0.60, "super_resolution": 0.60},
+        "base_action": {"denoise": 1.0, "deartifact": 1.0, "super_resolution": 1.0},
+    },
+    {
+        "case_key": "r2_monkey_baby_mild",
+        "bucket": "wildlife_fur",
+        "severity": "mild",
+        "title": "Snow Monkey Baby — Mild Softness + JPEG (R2 High-Res/SS)",
+        "scene_stem": "snow_monkey_baby_in_snow",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"super_resolution": 0.35, "deartifact": 0.35},
+        "base_action": {"super_resolution": 1.0, "deartifact": 1.0},
+    },
+    {
+        "case_key": "r2_city_foggy_med",
+        "bucket": "cities_architecture",
+        "severity": "medium",
+        "title": "Foggy Skyline — Moderate Haze + Softness (Building Detail/Signs)",
+        "scene_stem": "city_foggy_skyline_haze",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"dehaze": 0.65, "super_resolution": 0.55},
+        "base_action": {"dehaze": 1.0, "super_resolution": 1.0},
+    },
+    {
+        "case_key": "r2_nature_peaks_mild",
+        "bucket": "nature_landscape",
+        "severity": "mild",
+        "title": "Mountain Peaks Lake — Mild Haze + Banding (Texture Check)",
+        "scene_stem": "landscape_mountain_peaks_lake",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"dehaze": 0.35, "deartifact": 0.40},
+        "base_action": {"dehaze": 1.0, "deartifact": 1.0},
+    },
+    {
+        "case_key": "r2_nature_alpine_heavy",
+        "bucket": "nature_landscape",
+        "severity": "heavy",
+        "title": "Alpine Lake Reflection — Heavy Haze + SR + Banding (R2 High-Res/SS)",
+        "scene_stem": "landscape_alpine_lake_reflection",
+        "ladder": "round2",
+        "upscale": 1,
+        "injected_state": {"dehaze": 0.72, "super_resolution": 0.68, "deartifact": 0.60},
+        "base_action": {"dehaze": 1.0, "super_resolution": 1.0, "deartifact": 1.0},
+    },
+]
+
 
 # -----------------------------------------------------------------------------
 # Helpers
@@ -856,13 +1111,17 @@ def build_scaled_action_spec(base_action: Dict[str, float], action_scale: float)
 
 
 def resolve_candidate_for_case(cand: Dict[str, Any], is_sr2x: bool) -> Dict[str, Any]:
-    """Return concrete candidate parameters, ensuring `upscale=2` never stacks `supersample_2x=True`."""
+    """Return concrete candidate parameters, ensuring `upscale=2` never stacks supersampling."""
     c = dict(cand)
     if is_sr2x and "sr2x_override" in c:
         c.update(c["sr2x_override"])
     c.pop("sr2x_override", None)
+    ss_scale = float(c.get("supersample_scale", 2.0 if c.get("supersample_2x") else 1.0))
     if is_sr2x:
         c["supersample_2x"] = False
+        ss_scale = 1.0
+    c["supersample_scale"] = ss_scale
+    c["supersample_2x"] = bool(ss_scale >= 1.99)
     return c
 
 
@@ -919,6 +1178,7 @@ def _make_mock_restore_fn():
         unsharp_amount: float = 0.0,
         gen_refine_strength: float = 0.0,
         supersample_2x: bool = False,
+        supersample_scale: float = 1.0,
         steps: int = 1,
         step_mode: str = "legacy",
         **kwargs,
@@ -930,8 +1190,9 @@ def _make_mock_restore_fn():
         base = f * (1.0 - smooth_w) + blur * smooth_w
         # Detail boost proportional to detail_scale + unsharp_amount + gen_refine_strength
         boost = float(detail_scale) * 0.9 + float(unsharp_amount) * 0.5 + float(gen_refine_strength) * 1.2
-        if supersample_2x:
-            boost *= 0.85
+        eff_ss = float(supersample_scale or (2.0 if supersample_2x else 1.0))
+        if eff_ss > 1.01:
+            boost *= max(0.80, 1.0 - 0.08 * (eff_ss - 1.0))
         if int(steps) > 1:
             boost *= 0.90
         detail = f - blur
@@ -1612,7 +1873,11 @@ _REVIEW_HTML_TEMPLATE = r"""<!DOCTYPE html>
         "detail=" + Number(p.detail_scale).toFixed(2),
         "skip=" + Number(p.skip_preserve).toFixed(2)
       ];
-      if (p.supersample_2x) bits.push("ss2x=ON");
+      if (p.supersample_scale && Number(p.supersample_scale) > 1.01) {
+        bits.push("ss=" + Number(p.supersample_scale).toFixed(1) + "×");
+      } else if (p.supersample_2x) {
+        bits.push("ss=2.0×");
+      }
       if (p.steps > 1) bits.push(p.steps + "-step " + p.step_mode);
       if (p.unsharp_amount > 0) bits.push("unsharp=" + Number(p.unsharp_amount).toFixed(2));
       if (p.stage2) bits.push("S2(s=" + p.gen_refine_strength + ",lock=" + p.gen_structure_lock + ")");
@@ -2195,10 +2460,14 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
     # Select case list by preset
     if args.preset == "quick":
         case_specs = [c for c in STANDARD_CASES if c.get("quick")]
+    elif args.preset == "round2":
+        case_specs = list(ROUND2_CASES)
     elif args.preset == "full":
         case_specs = list(STANDARD_CASES) + list(FULL_EXTRA_CASES)
     else:
         case_specs = list(STANDARD_CASES)
+
+    eff_max_side = int(args.max_side) if args.max_side is not None else (768 if args.preset == "round2" else 576)
 
     if args.buckets:
         allowed = {b.strip() for b in args.buckets.split(",") if b.strip()}
@@ -2236,7 +2505,7 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
 
     print(
         f"[Calibration] Running preset='{args.preset}' ({len(all_specs)} cases, stage2={use_stage2}, "
-        f"max_side={args.max_side}, mock={args.mock}) -> {out_root}",
+        f"max_side={eff_max_side}, mock={args.mock}) -> {out_root}",
         flush=True,
     )
 
@@ -2256,7 +2525,7 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
             print(f"  [Skip] Unreadable image: {img_path}", flush=True)
             continue
 
-        clean_u8 = _resize_snap_mult(raw_rgb, max_side=int(args.max_side), mult=16)
+        clean_u8 = _resize_snap_mult(raw_rgb, max_side=eff_max_side, mult=16)
         h, w = clean_u8.shape[:2]
         upscale = int(spec.get("upscale", 1))
         is_sr2x = upscale > 1
@@ -2289,10 +2558,16 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
         )
         in_metrics = _compute_metrics(input_for_view, gt_u8, input_for_view, 0.0, metric_suite)
 
-        base_ladder = TEXT_LADDER if spec["ladder"] == "text" else PHOTO_LADDER
-        ladder = list(base_ladder)
-        if spec["ladder"] == "photo" and use_stage2:
-            ladder.append(PHOTO_STAGE2_CANDIDATE)
+        if spec["ladder"] == "round2":
+            ladder = list(ROUND2_LADDER)
+            if use_stage2:
+                ladder.append(ROUND2_STAGE2_CANDIDATE)
+        elif spec["ladder"] == "text":
+            ladder = list(TEXT_LADDER)
+        else:
+            ladder = list(PHOTO_LADDER)
+            if use_stage2:
+                ladder.append(PHOTO_STAGE2_CANDIDATE)
 
         cand_entries: List[Dict[str, Any]] = []
         print(
@@ -2323,6 +2598,7 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
                 skip_preserve=float(cand.get("skip_preserve", 0.0)),
                 supersample_2x=bool(cand.get("supersample_2x", False)),
                 unsharp_amount=float(cand.get("unsharp_amount", 0.0)),
+                supersample_scale=float(cand.get("supersample_scale", 1.0)),
                 **s2_kwargs,
             )
 
@@ -2343,6 +2619,7 @@ def run_calibration_sweep(args: argparse.Namespace) -> Dict[str, Any]:
                         "steps": int(cand.get("steps", 1)),
                         "step_mode": str(cand.get("step_mode", "legacy")),
                         "supersample_2x": bool(cand.get("supersample_2x", False)),
+                        "supersample_scale": float(cand.get("supersample_scale", 1.0)),
                         "stage2": bool(cand.get("stage2", False)),
                         "gen_refine_strength": float(cand.get("gen_refine_strength", 0.0)),
                         "gen_structure_lock": float(cand.get("gen_structure_lock", 0.75)),
@@ -2416,12 +2693,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--preset",
         type=str,
-        choices=["quick", "standard", "full"],
+        choices=["quick", "standard", "full", "round2"],
         default="standard",
-        help="quick=6 cases (1/bucket), standard=24 cases (~4-6 min on T4), full=35 cases",
+        help="quick=6 cases, standard=24 cases, full=35 cases, round2=12 targeted high-res/SS cases",
     )
     p.add_argument("--buckets", type=str, default=None, help="Optional comma-separated bucket filter")
-    p.add_argument("--max-side", type=int, default=576, help="Max image side (snapped to multiples of 16)")
+    p.add_argument(
+        "--max-side",
+        type=int,
+        default=None,
+        help="Max image side snapped to multiples of 16 (default: 768 for round2, 576 otherwise)",
+    )
     p.add_argument("--tile-size", type=int, default=512, help="Tiled inference tile size")
     p.add_argument("--tile-overlap", type=int, default=96, help="Tiled inference overlap")
     p.add_argument("--include-stage2", action="store_true", help="Include Stage-2 ultra-gentle candidate")

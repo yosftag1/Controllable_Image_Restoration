@@ -252,6 +252,7 @@ class ControllableInferencer:
         skip_preserve: float = 0.0,
         supersample_2x: bool = False,
         unsharp_amount: float = 0.0,
+        supersample_scale: float = 1.0,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
         if abs(float(lens_distortion_k1)) > 1e-4:
@@ -271,15 +272,23 @@ class ControllableInferencer:
                     point_mask = (px * up_factor, py * up_factor)
 
         target_h, target_w = image_rgb_u8.shape[:2]
-        use_ss2x = bool(supersample_2x)
-        if use_ss2x:
+        ss_factor = float(supersample_scale or 1.0)
+        if bool(supersample_2x) and ss_factor <= 1.0 + 1e-4:
+            ss_factor = 2.0
+        use_ss = ss_factor > 1.0 + 1e-4
+        if use_ss:
+            if abs(ss_factor - 2.0) < 1e-4:
+                ss_w, ss_h = target_w * 2, target_h * 2
+            else:
+                ss_w = max(8, int(round(target_w * ss_factor / 8.0)) * 8)
+                ss_h = max(8, int(round(target_h * ss_factor / 8.0)) * 8)
             image_rgb_u8 = cv2.resize(
-                image_rgb_u8, (target_w * 2, target_h * 2), interpolation=cv2.INTER_CUBIC
+                image_rgb_u8, (ss_w, ss_h), interpolation=cv2.INTER_CUBIC
             )
             if point_mask is not None:
                 px, py = float(point_mask[0]), float(point_mask[1])
                 if not (0.0 <= px <= 1.0 and 0.0 <= py <= 1.0 and (px < 1.0 or py < 1.0)):
-                    point_mask = (px * 2.0, py * 2.0)
+                    point_mask = (px * (ss_w / float(target_w)), py * (ss_h / float(target_h)))
 
         h, w = image_rgb_u8.shape[:2]
         src_t = (
@@ -419,7 +428,7 @@ class ControllableInferencer:
             np.round(pred_t[0].permute(1, 2, 0).cpu().numpy() * 255.0), 0.0, 255.0
         ).astype(np.uint8)
 
-        if use_ss2x and pred_u8.shape[:2] != (target_h, target_w):
+        if use_ss and pred_u8.shape[:2] != (target_h, target_w):
             pred_u8 = cv2.resize(pred_u8, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
             if resolved_mask is not None:
                 resolved_mask = cv2.resize(
