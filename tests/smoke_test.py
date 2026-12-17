@@ -1232,6 +1232,13 @@ def test_hf_space_deployment_offline():
                 res_fast = resolve_simple_controls(ck, pk, sev, detail_pct=100.0, fast_mode=True)
                 assert res_fast["supersample_scale"] == 1.0 and res_fast["gen_refine_strength"] == 0.0
                 assert res_fast["pre_denoise_1x"] is False
+                if pk == "motion_deblur":
+                    assert res_max["supersample_scale"] == 1.0
+                res_hi = resolve_simple_controls(ck, pk, sev, detail_pct=100.0, input_max_side=1024)
+                assert 1024 * res_hi["supersample_scale"] <= 1536.5
+
+    restorer_src = (PROJECT_ROOT / "models" / "controllable_restorer.py").read_text(encoding="utf-8")
+    assert '"rgb_progressive"' in restorer_src
 
     print("[PASS] Hugging Face Spaces ZeroGPU import hygiene, calibrated profiles, 8 examples & bundle staging verified.")
 

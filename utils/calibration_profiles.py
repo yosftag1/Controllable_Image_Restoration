@@ -540,6 +540,7 @@ def resolve_simple_controls(
     warmth: float = 0.0,
     fast_mode: bool = False,
     has_feature_corrector: bool = True,
+    input_max_side: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Resolve simplified user controls into exact capped `ControllableInferencer.restore()` parameters."""
     ck = case_key if case_key in CASE_PROFILES else "general"
@@ -586,7 +587,13 @@ def resolve_simple_controls(
         if is_tone_only:
             eff_detail = 0.0
     else:
-        ss_scale = 1.0 if upscale > 1 else float(rec["supersample_scale"])
+        ss_scale = 1.0 if (upscale > 1 or pk == "motion_deblur") else float(rec["supersample_scale"])
+        if input_max_side is not None and int(input_max_side) > 0 and ss_scale > 1.01:
+            max_ss = 1536.0 / float(input_max_side)
+            if max_ss < 1.2:
+                ss_scale = 1.0
+            else:
+                ss_scale = round(min(ss_scale, max_ss), 2)
         pre_denoise = bool(rec["pre_denoise_1x"]) and (ss_scale > 1.01) and (sliders_7[0] >= 0.25)
         steps = int(rec["steps"])
         step_mode = str(rec["step_mode"])

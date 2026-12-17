@@ -1213,12 +1213,14 @@ class ControllableRestorer(nn.Module):
                 return cur_rgb, trajectory
             return cur_rgb
 
-        # Branch B (`rgb_fractional`) & Branch C (`legacy` / 1-step)
+        # Branch B (`rgb_fractional`, `rgb_progressive`) & Branch C (`legacy` / 1-step)
         cur_rgb = src_01
 
         for i in range(steps):
             if mode == "rgb_fractional" and steps > 1:
                 act_step = action_map / float(steps)
+            elif mode == "rgb_progressive" and steps > 1:
+                act_step = action_map * (0.45 if i < steps - 1 else 0.85)
             else:
                 rem_scale = 1.0 if i == 0 else max(0.25, 1.0 - float(i) / float(steps))
                 act_step = action_map * rem_scale if rem_scale < 1.0 else action_map
@@ -1234,7 +1236,12 @@ class ControllableRestorer(nn.Module):
             cross_tokens = self.action_overlay(act_padded, sem_out["tokens"], sem_out["global"])
             del sem_out
 
-            step_detail = eff_detail if (mode != "rgb_fractional" or i == steps - 1) else 0.0
+            if mode == "rgb_progressive" and steps > 1:
+                step_detail = 0.0 if i < steps - 1 else eff_detail
+                step_skip = max(skip_keep, 0.35) if i < steps - 1 else skip_keep
+            else:
+                step_detail = eff_detail if (mode != "rgb_fractional" or i == steps - 1) else 0.0
+                step_skip = skip_keep
             with generator_lora_context(
                 lambda_pix=fidelity_scale,
                 lambda_sem=step_detail,
@@ -1258,7 +1265,7 @@ class ControllableRestorer(nn.Module):
                     act_padded,
                     detail_scale=step_detail,
                     release_skips=True,
-                    skip_preserve=skip_keep,
+                    skip_preserve=step_skip,
                 )[:, :, :h, :w]
 
             del z_cur, enc_skips, cross_tokens
@@ -1270,7 +1277,7 @@ class ControllableRestorer(nn.Module):
             )
             step_rgb = self._apply_zero_action_lock(src_01, toned_rgb, action_map)
 
-            if steps == 1 or mode == "rgb_fractional":
+            if steps == 1 or mode in ("rgb_fractional", "rgb_progressive"):
                 cur_rgb = step_rgb
             else:
                 blend = 1.0 if i == steps - 1 else min(1.0, (1.0 / float(steps - i)) + 0.35)

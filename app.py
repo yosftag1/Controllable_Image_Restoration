@@ -779,6 +779,7 @@ def build_gradio_app(
                                         ("Latent Fractional (N × action/N, 1 VAE)", "latent_fractional"),
                                         ("Latent Damped Euler (z += (ẑ₀-z)/N, 1 VAE)", "latent_damped"),
                                         ("RGB Fractional (N full passes × action/N)", "rgb_fractional"),
+                                        ("RGB Progressive (Weak passes → Crisp finish)", "rgb_progressive"),
                                         ("Legacy Decay (Original)", "legacy"),
                                     ],
                                     value="latent_fractional",
@@ -1635,6 +1636,7 @@ def build_gradio_app(
                 warmth=warm_v,
                 fast_mode=bool(fast_on),
                 has_feature_corrector=(inferencer.refiner.feature_corrector is not None),
+                input_max_side=max(rgb.shape[:2]),
             )
 
             up_factor = int(cfg_res["upscale"])
