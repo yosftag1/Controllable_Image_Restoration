@@ -254,6 +254,12 @@ class ControllableInferencer:
         unsharp_amount: float = 0.0,
         supersample_scale: float = 1.0,
         pre_denoise_1x: bool = False,
+        gen_corrector_up1_scale: float = 1.0,
+        gen_corrector_up2_scale: float = 1.0,
+        gen_corrector_schedule: str = "constant",
+        gen_sampler: str = "ancestral",
+        gen_skip_vae_strength: float = 0.0,
+        gen_skip_vae_edge_mask: bool = True,
     ):
         """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
         if abs(float(lens_distortion_k1)) > 1e-4:
@@ -486,6 +492,12 @@ class ControllableInferencer:
                         adaptive_strength=(bool(gen_adaptive_strength) and not bypass_trained),
                         pnp_lock=float(gen_pnp_lock),
                         corrector_strength=float(gen_corrector_strength),
+                        corrector_up1_scale=float(gen_corrector_up1_scale),
+                        corrector_up2_scale=float(gen_corrector_up2_scale),
+                        corrector_schedule=str(gen_corrector_schedule),
+                        sampler=str(gen_sampler),
+                        skip_vae_strength=float(gen_skip_vae_strength),
+                        skip_vae_edge_mask=bool(gen_skip_vae_edge_mask),
                     )
                 if return_trajectory and traj_tensors is not None:
                     traj_tensors = list(traj_tensors) + [pred_t]

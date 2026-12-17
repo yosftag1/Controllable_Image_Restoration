@@ -703,13 +703,27 @@ def test_generative_refiner_mock():
     import torch
     from config import DebugConfig
     from models.controllable_restorer import ControllableRestorer
-    from models.generative_refiner import GenerativeDetailRefiner, compute_refine_timesteps
+    from models.generative_refiner import (
+        GenerativeDetailRefiner,
+        compute_refine_timesteps,
+        compute_step_corrector_weight,
+        compute_thin_edge_mask,
+    )
 
     assert compute_refine_timesteps(0.0, steps=2) == []
     ts2 = compute_refine_timesteps(0.6, steps=2)
     assert len(ts2) == 2 and ts2[0] > ts2[1] >= 1
+    ts6 = compute_refine_timesteps(0.6, steps=6)
+    assert len(ts6) == 6 and all(ts6[i] > ts6[i + 1] for i in range(5))
     ts1 = compute_refine_timesteps(1.0, steps=1)
     assert ts1 == [750]
+
+    assert abs(compute_step_corrector_weight(1.0, 0, 4, "constant") - 1.0) < 1e-6
+    assert compute_step_corrector_weight(1.0, 0, 4, "linear_decay") > compute_step_corrector_weight(1.0, 3, 4, "linear_decay")
+    assert compute_step_corrector_weight(1.0, 0, 4, "linear_ramp") < compute_step_corrector_weight(1.0, 3, 4, "linear_ramp")
+    assert compute_step_corrector_weight(1.0, 0, 4, "last_only") == 0.0 and compute_step_corrector_weight(1.0, 3, 4, "last_only") == 1.0
+    assert compute_step_corrector_weight(1.0, 0, 4, "first_only") == 1.0 and compute_step_corrector_weight(1.0, 3, 4, "first_only") == 0.0
+    assert abs(compute_step_corrector_weight(1.0, 2, 4, "split_decayed") - 0.25) < 1e-6
 
     cfg = DebugConfig()
     cfg.GENERATOR_BACKBONE = "mock_tiny"
@@ -775,7 +789,44 @@ def test_generative_refiner_mock():
         )
         assert y_vis.shape == x.shape
         assert float(y_vis.min()) >= 0.0 and float(y_vis.max()) <= 1.0
-    print("[PASS] GenerativeDetailRefiner (PnP, steering, adaptive) & UNetFeatureCorrector verified.")
+
+        # Option #3: 6-step DDIM + split up_1/up_2 + step schedule + edge-masked Skip-VAE decode
+        edge_m = compute_thin_edge_mask(x)
+        assert edge_m.shape == (1, 1, 64, 64) and float(edge_m.min()) >= 0.0 and float(edge_m.max()) <= 1.0
+        y_ddim = refiner.refine(
+            x,
+            strength=0.55,
+            structure_lock=0.6,
+            steps=6,
+            guidance_scale=0.0,
+            src_01=src,
+            corrector_strength=1.0,
+            corrector_up1_scale=0.45,
+            corrector_up2_scale=1.0,
+            corrector_schedule="linear_decay",
+            sampler="ddim",
+            skip_vae_strength=0.30,
+            skip_vae_edge_mask=True,
+        )
+        assert y_ddim.shape == x.shape and torch.isfinite(y_ddim).all()
+        assert float(y_ddim.min()) >= 0.0 and float(y_ddim.max()) <= 1.0
+
+        y_hyb = refiner.refine(
+            x,
+            strength=0.45,
+            structure_lock=0.5,
+            steps=4,
+            guidance_scale=0.0,
+            src_01=src,
+            corrector_strength=1.0,
+            corrector_schedule="last_only",
+            sampler="ddim_hybrid",
+            skip_vae_strength=0.25,
+            skip_vae_edge_mask=False,
+        )
+        assert y_hyb.shape == x.shape and torch.isfinite(y_hyb).all()
+        assert float(y_hyb.min()) >= 0.0 and float(y_hyb.max()) <= 1.0
+    print("[PASS] GenerativeDetailRefiner (PnP, steering, adaptive, DDIM, split-corr, edge Skip-VAE) & UNetFeatureCorrector verified.")
 
 
 def test_comprehensive_eval_offline():
@@ -1199,15 +1250,73 @@ def test_hf_space_deployment_offline():
         raise AssertionError(f"Function '{fn_name}' not found in {file_rel}")
 
     assert "skip_preserve" in _fn_arg_names("models/skip_vae.py", "decode_with_skips")
+    assert {"skip_strength", "edge_mask_01"}.issubset(
+        _fn_arg_names("models/skip_vae.py", "decode_latents_with_edge_skips")
+    )
+    assert {"base_strength", "step_idx", "total_steps", "schedule"}.issubset(
+        _fn_arg_names("models/generative_refiner.py", "compute_step_corrector_weight")
+    )
+    assert "rgb_01" in _fn_arg_names("models/generative_refiner.py", "compute_thin_edge_mask")
+    assert {
+        "corrector_up1_scale",
+        "corrector_up2_scale",
+        "corrector_schedule",
+        "sampler",
+        "skip_vae_strength",
+        "skip_vae_edge_mask",
+    }.issubset(_fn_arg_names("models/generative_refiner.py", "refine"))
     assert {"step_mode", "skip_preserve"}.issubset(_fn_arg_names("models/controllable_restorer.py", "sample"))
-    assert {"step_mode", "skip_preserve", "supersample_2x", "unsharp_amount", "supersample_scale", "pre_denoise_1x"}.issubset(
-        _fn_arg_names("inference.py", "restore")
-    )
-    assert {"stage1_steps_val", "step_mode_val", "supersample_2x_on", "skip_preserve_val", "unsharp_val"}.issubset(
-        _fn_arg_names("app.py", "_run_restore")
-    )
+    assert {
+        "step_mode",
+        "skip_preserve",
+        "supersample_2x",
+        "unsharp_amount",
+        "supersample_scale",
+        "pre_denoise_1x",
+        "gen_corrector_up1_scale",
+        "gen_corrector_up2_scale",
+        "gen_corrector_schedule",
+        "gen_sampler",
+        "gen_skip_vae_strength",
+        "gen_skip_vae_edge_mask",
+    }.issubset(_fn_arg_names("inference.py", "restore"))
+    assert {
+        "stage1_steps_val",
+        "step_mode_val",
+        "supersample_2x_on",
+        "skip_preserve_val",
+        "unsharp_val",
+        "corr_up1_val",
+        "corr_up2_val",
+        "corr_sched_val",
+        "gen_sampler_val",
+        "gen_skip_vae_val",
+        "gen_skip_edge_on",
+    }.issubset(_fn_arg_names("app.py", "_run_restore"))
     assert {"case_k", "prob_k", "sev_k", "det_pct", "str_pct", "fast_on"}.issubset(
         _fn_arg_names("app.py", "_run_simple_restore")
+    )
+
+    # Verify restore_btn.click inputs list length matches _run_restore fixed positional args + *slider_controls
+    run_restore_fn = None
+    restore_click_inputs = None
+    for node in ast.walk(app_tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_restore":
+            run_restore_fn = node
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "click"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "restore_btn"
+        ):
+            for kw in node.keywords:
+                if kw.arg == "inputs" and isinstance(kw.value, ast.List):
+                    restore_click_inputs = kw.value.elts
+    assert run_restore_fn is not None and restore_click_inputs is not None
+    non_starred = [e for e in restore_click_inputs if not isinstance(e, ast.Starred)]
+    assert len(non_starred) == len(run_restore_fn.args.args), (
+        f"restore_btn.click non-starred inputs ({len(non_starred)}) != _run_restore args ({len(run_restore_fn.args.args)})"
     )
 
     # 6. Verify calibrated Case x Severity profiles & safe caps

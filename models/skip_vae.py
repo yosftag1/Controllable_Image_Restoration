@@ -10,7 +10,7 @@
 """
 
 import math
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -413,6 +413,71 @@ class SkipConnectedVAE(nn.Module):
         h = dec.mid_block(h)
         for up_block in dec.up_blocks:
             h = up_block(h)
+        h = dec.conv_norm_out(h)
+        h = dec.conv_act(h)
+        rgb_minus1_to_1 = dec.conv_out(h).float()
+        return (rgb_minus1_to_1 * 0.5 + 0.5).clamp(0.0, 1.0)
+
+    def decode_latents_with_edge_skips(
+        self,
+        latents: torch.Tensor,
+        enc_skips: List[torch.Tensor],
+        skip_strength: float = 0.0,
+        edge_mask_01: Optional[torch.Tensor] = None,
+        high_res_only: bool = True,
+        release_skips: bool = True,
+    ) -> torch.Tensor:
+        """Decode Stage-2 latents with optional edge-masked Stage-1 encoder skip injection."""
+        s_w = min(1.0, max(0.0, float(skip_strength)))
+        if s_w <= 1e-4 or not enc_skips:
+            return self.decode_latents(latents)
+
+        dec = self.vae.decoder
+        vae_dtype = infer_module_dtype(dec, fallback=latents.dtype)
+        bsz = latents.shape[0]
+        zero_action = torch.zeros(
+            (bsz, int(self.config.NUM_ACTIONS), 1, 1),
+            device=latents.device,
+            dtype=torch.float32,
+        )
+
+        h = (latents / self.scaling_factor).to(vae_dtype)
+        if getattr(self.vae, "post_quant_conv", None) is not None:
+            h = self.vae.post_quant_conv(h)
+        h = dec.conv_in(h)
+        h = dec.mid_block(h)
+
+        level_weights = (0.0, 0.50, 1.0) if high_res_only else (0.35, 0.70, 1.0)
+        skip_indices = [2, 1, 0]
+        for idx, up_block in enumerate(dec.up_blocks):
+            if idx < 3 and len(enc_skips) > skip_indices[idx]:
+                s_idx = skip_indices[idx]
+                enc_skip = enc_skips[s_idx]
+                if release_skips:
+                    enc_skips[s_idx] = None
+                w_lvl = s_w * level_weights[idx]
+                if enc_skip is not None and w_lvl > 1e-4:
+                    thw = h.shape[-2:]
+                    if edge_mask_01 is not None:
+                        m_f = edge_mask_01.to(device=latents.device, dtype=torch.float32)
+                        if m_f.ndim == 2:
+                            m_f = m_f.unsqueeze(0).unsqueeze(0)
+                        elif m_f.ndim == 3:
+                            m_f = m_f.unsqueeze(1)
+                        if m_f.shape[0] != bsz and bsz % m_f.shape[0] == 0:
+                            m_f = m_f.repeat(bsz // m_f.shape[0], 1, 1, 1)
+                        if m_f.shape[-2] >= thw[0] and m_f.shape[-1] >= thw[1]:
+                            m_loc = F.adaptive_max_pool2d(m_f, output_size=thw)
+                        else:
+                            m_loc = F.interpolate(m_f, size=thw, mode="bilinear", align_corners=False)
+                        eff_keep = (m_loc * w_lvl).clamp(0.0, 1.0)
+                    else:
+                        eff_keep = torch.full((bsz, 1, 1, 1), w_lvl, device=latents.device, dtype=torch.float32)
+                    h = self.up_skip_bridges[idx](h, enc_skip, zero_action, eff_keep)
+                if enc_skip is not None:
+                    del enc_skip
+            h = up_block(h)
+
         h = dec.conv_norm_out(h)
         h = dec.conv_act(h)
         rgb_minus1_to_1 = dec.conv_out(h).float()

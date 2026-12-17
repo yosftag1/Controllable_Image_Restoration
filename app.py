@@ -838,11 +838,13 @@ def build_gradio_app(
                                     info="0.15-0.30 = subtle grounded texture (recommended) | 0.35-0.55 = strong detail | 0.65+ = heavy redraw",
                                     scale=3,
                                 )
-                                gen_steps_radio = gr.Radio(
-                                    choices=[1, 2, 4],
+                                gen_steps_slider = gr.Slider(
+                                    minimum=1,
+                                    maximum=8,
                                     value=int(getattr(inferencer.config, "DEFAULT_GEN_REFINE_STEPS", 1)),
-                                    label="Steps",
-                                    scale=1,
+                                    step=1,
+                                    label="Steps (1–8)",
+                                    scale=2,
                                 )
                                 gen_seed_num = gr.Number(
                                     value=42,
@@ -850,6 +852,16 @@ def build_gradio_app(
                                     label="Seed",
                                     scale=1,
                                 )
+                            gen_sampler_dd = gr.Dropdown(
+                                choices=[
+                                    ("Ancestral Re-Noise (SD-Turbo Default)", "ancestral"),
+                                    ("DDIM Deterministic (No Re-Noise)", "ddim"),
+                                    ("DDIM Low-Noise Hybrid (η=0.35)", "ddim_hybrid"),
+                                ],
+                                value="ancestral",
+                                label="Stage-2 Sampler",
+                                info="Use DDIM when Steps >= 3 to stop fresh noise from scrambling thin lines",
+                            )
                             gen_prompt_box = gr.Textbox(
                                 value="",
                                 label="Scene / Subject Prompt (Optional)",
@@ -872,6 +884,55 @@ def build_gradio_app(
                                     info="0.5-1.0 recommended when loaded",
                                     scale=3,
                                 )
+                            with gr.Accordion(
+                                "Fine-Line & Multi-Step Stage-2 Controls",
+                                open=(not is_hf_space),
+                            ):
+                                with gr.Row():
+                                    corr_up1_slider = gr.Slider(
+                                        minimum=0.0,
+                                        maximum=1.5,
+                                        value=1.0,
+                                        step=0.05,
+                                        label="up_1 (Coarse H/16) Ratio",
+                                        info="Try 0.35–0.55 to stop erasing thin lines while keeping up_2 strong",
+                                    )
+                                    corr_up2_slider = gr.Slider(
+                                        minimum=0.0,
+                                        maximum=1.5,
+                                        value=1.0,
+                                        step=0.05,
+                                        label="up_2 (Fine H/8) Ratio",
+                                        info="Keep ~1.0 for crisp local texture correction",
+                                    )
+                                    corr_sched_dd = gr.Dropdown(
+                                        choices=[
+                                            ("Constant (Every Step)", "constant"),
+                                            ("Decay High → Low (1.0 → 0.25)", "linear_decay"),
+                                            ("Ramp Low → High (0.25 → 1.0)", "linear_ramp"),
+                                            ("Final Step Only", "last_only"),
+                                            ("First Step Only", "first_only"),
+                                            ("Split Evenly (1/N per Step)", "split_decayed"),
+                                        ],
+                                        value="constant",
+                                        label="Corrector Step Schedule",
+                                    )
+                                with gr.Row():
+                                    gen_skip_vae_slider = gr.Slider(
+                                        minimum=0.0,
+                                        maximum=1.0,
+                                        value=0.0,
+                                        step=0.05,
+                                        label="Stage-2 Skip-VAE Line Injection",
+                                        info="Injects Stage-1 H/2 & H/4 VAE skips into Stage-2 decode (try 0.15–0.40)",
+                                        scale=3,
+                                    )
+                                    gen_skip_edge_chk = gr.Checkbox(
+                                        value=True,
+                                        label="Edge-Mask Skip-VAE (Lines Only)",
+                                        info="Restricts Skip-VAE injection to thin lines/edges so flat textures stay 100% Stage-2",
+                                        scale=2,
+                                    )
                             with gr.Accordion(
                                 "Feature Corrector Checkpoint",
                                 open=(inferencer.refiner.feature_corrector is None),
@@ -1285,6 +1346,12 @@ def build_gradio_app(
             gen_adaptive_on: bool,
             use_corr_on: bool,
             corr_strength_val: float,
+            corr_up1_val: float,
+            corr_up2_val: float,
+            corr_sched_val: str,
+            gen_sampler_val: str,
+            gen_skip_vae_val: float,
+            gen_skip_edge_on: bool,
             tile_val: int,
             lens_k1_val: float,
             *slider_vals,
@@ -1382,6 +1449,12 @@ def build_gradio_app(
                     gen_adaptive_strength=bool(gen_adaptive_on),
                     gen_pnp_lock=eff_pnp,
                     gen_corrector_strength=eff_corr,
+                    gen_corrector_up1_scale=float(corr_up1_val),
+                    gen_corrector_up2_scale=float(corr_up2_val),
+                    gen_corrector_schedule=str(corr_sched_val or "constant"),
+                    gen_sampler=str(gen_sampler_val or "ancestral"),
+                    gen_skip_vae_strength=float(gen_skip_vae_val or 0.0),
+                    gen_skip_vae_edge_mask=bool(gen_skip_edge_on),
                     step_mode=s1_mode,
                     skip_preserve=s1_skip_keep,
                     supersample_2x=use_ss2x,
@@ -1405,8 +1478,19 @@ def build_gradio_app(
             h, w = restored_u8.shape[:2]
             if gen_str > 1e-4:
                 ref_tags = [f"{int(gen_steps_val or 1)}st"]
+                if str(gen_sampler_val or "ancestral") != "ancestral":
+                    ref_tags.append(str(gen_sampler_val))
                 if inferencer.refiner.feature_corrector is not None and eff_corr > 1e-4:
                     ref_tags.append(f"corr={eff_corr:.2f}")
+                    if abs(float(corr_up1_val) - 1.0) > 1e-3:
+                        ref_tags.append(f"up1={float(corr_up1_val):.2f}")
+                    if abs(float(corr_up2_val) - 1.0) > 1e-3:
+                        ref_tags.append(f"up2={float(corr_up2_val):.2f}")
+                    if str(corr_sched_val or "constant") != "constant":
+                        ref_tags.append(f"sched={corr_sched_val}")
+                if float(gen_skip_vae_val or 0.0) > 1e-4:
+                    edge_tag = "(edge)" if bool(gen_skip_edge_on) else "(full)"
+                    ref_tags.append(f"s2skip={float(gen_skip_vae_val):.2f}{edge_tag}")
                 if eff_lock > 1e-4:
                     ref_tags.append(f"lock={eff_lock:.2f}")
                 if eff_pnp > 1e-4:
@@ -1486,7 +1570,7 @@ def build_gradio_app(
                 gen_prompt_box,
                 use_lock_chk,
                 gen_lock_slider,
-                gen_steps_radio,
+                gen_steps_slider,
                 gen_seed_num,
                 use_pnp_chk,
                 gen_pnp_slider,
@@ -1495,6 +1579,12 @@ def build_gradio_app(
                 gen_adaptive_chk,
                 use_corr_chk,
                 corr_strength_slider,
+                corr_up1_slider,
+                corr_up2_slider,
+                corr_sched_dd,
+                gen_sampler_dd,
+                gen_skip_vae_slider,
+                gen_skip_edge_chk,
                 tile_slider,
                 lens_k1_slider,
                 *slider_controls,

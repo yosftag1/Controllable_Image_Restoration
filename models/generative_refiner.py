@@ -75,7 +75,7 @@ def compute_refine_timesteps(
     s = min(1.0, max(0.0, float(strength)))
     if s <= 1e-4:
         return []
-    n_steps = max(1, min(4, int(steps)))
+    n_steps = max(1, min(12, int(steps)))
     t_start = int(round(t_min + (s ** 1.2) * (t_max - t_min)))
     t_start = max(1, min(num_train_timesteps - 1, t_start))
     if n_steps == 1:
@@ -86,6 +86,71 @@ def compute_refine_timesteps(
         if not out or t < out[-1]:
             out.append(t)
     return out
+
+
+def compute_step_corrector_weight(
+    base_strength: float,
+    step_idx: int,
+    total_steps: int,
+    schedule: str = "constant",
+) -> float:
+    """Compute effective feature-corrector strength for denoising step `step_idx` of `total_steps`."""
+    base = max(0.0, float(base_strength))
+    if base <= 1e-5:
+        return 0.0
+    n_tot = max(1, int(total_steps))
+    if n_tot <= 1:
+        return base
+
+    sched = (schedule or "constant").strip().lower()
+    frac = float(step_idx) / float(max(1, n_tot - 1))
+    if sched == "linear_decay":
+        return base * (1.0 - 0.75 * frac)
+    if sched == "linear_ramp":
+        return base * (0.25 + 0.75 * frac)
+    if sched == "last_only":
+        return base if int(step_idx) == (n_tot - 1) else 0.0
+    if sched == "first_only":
+        return base if int(step_idx) == 0 else 0.0
+    if sched == "split_decayed":
+        return base / float(n_tot)
+    return base
+
+
+def compute_thin_edge_mask(
+    rgb_01: torch.Tensor,
+    low_thresh: float = 0.015,
+    high_thresh: float = 0.10,
+) -> torch.Tensor:
+    """Build a seamless [B, 1, H, W] thin-line / edge mask via reflect-padded 3x3 Scharr gradients."""
+    x = rgb_01.float()
+    if x.shape[1] >= 3:
+        y = 0.299 * x[:, 0:1] + 0.587 * x[:, 1:2] + 0.114 * x[:, 2:3]
+    else:
+        y = x.mean(dim=1, keepdim=True)
+
+    dev = y.device
+    kx = torch.tensor(
+        [[-3.0, 0.0, 3.0], [-10.0, 0.0, 10.0], [-3.0, 0.0, 3.0]],
+        device=dev,
+        dtype=torch.float32,
+    ).view(1, 1, 3, 3) / 32.0
+    ky = torch.tensor(
+        [[-3.0, -10.0, -3.0], [0.0, 0.0, 0.0], [3.0, 10.0, 3.0]],
+        device=dev,
+        dtype=torch.float32,
+    ).view(1, 1, 3, 3) / 32.0
+
+    y_pad = F.pad(y, (1, 1, 1, 1), mode="reflect")
+    gx = F.conv2d(y_pad, kx)
+    gy = F.conv2d(y_pad, ky)
+    mag = torch.sqrt(gx * gx + gy * gy + 1e-8)
+
+    denom = max(1e-4, float(high_thresh) - float(low_thresh))
+    edge = ((mag - float(low_thresh)) / denom).clamp(0.0, 1.0)
+    edge = F.max_pool2d(edge, kernel_size=3, stride=1, padding=1)
+    edge = _gaussian_lowpass(edge, sigma=1.0).clamp(0.0, 1.0)
+    return edge
 
 
 def compute_adaptive_spatial_mask(
@@ -309,6 +374,13 @@ class GenerativeDetailRefiner:
         pnp_lock: float = 0.0,
         corrector_strength: float = 1.0,
         tile_noise_slice: Optional[List[torch.Tensor]] = None,
+        corrector_up1_scale: float = 1.0,
+        corrector_up2_scale: float = 1.0,
+        corrector_schedule: str = "constant",
+        sampler: str = "ancestral",
+        ddim_eta: Optional[float] = None,
+        skip_vae_strength: float = 0.0,
+        skip_vae_edge_mask: bool = True,
     ) -> torch.Tensor:
         _, _, th, tw = tile_01.shape
         pad_h = (8 - th % 8) % 8
@@ -332,13 +404,24 @@ class GenerativeDetailRefiner:
         pnp_attn_mods, pnp_feat_mod = _collect_pnp_targets(self.restorer.unet) if pnp_w > 1e-4 else ([], None)
         use_pnp = bool(pnp_w > 1e-4 and (pnp_attn_mods or pnp_feat_mod is not None))
         corr_w = max(0.0, float(corrector_strength))
+        up1_mult = max(0.0, float(corrector_up1_scale))
+        up2_mult = max(0.0, float(corrector_up2_scale))
         use_corr = bool(self.feature_corrector is not None and corr_w > 1e-4)
         corr_up_idxs = self.feature_corrector.target_up_indices() if use_corr else []
+        skip_w = min(1.0, max(0.0, float(skip_vae_strength)))
+        sampler_mode = (sampler or "ancestral").strip().lower()
 
         with generator_lora_context(
             lambda_pix=0.0, lambda_sem=0.0, device=dev, spatial_action_map=None
         ), _spatial_action_context(None, device=dev):
-            z_0 = self.restorer.skip_vae.encode_target_latents(tile_padded).float()
+            if skip_w > 1e-4:
+                z_0_raw, enc_skips = self.restorer.skip_vae.encode_with_skips(tile_padded)
+                z_0 = z_0_raw.float()
+                edge_mask = compute_thin_edge_mask(tile_padded) if bool(skip_vae_edge_mask) else None
+            else:
+                z_0 = self.restorer.skip_vae.encode_target_latents(tile_padded).float()
+                enc_skips = None
+                edge_mask = None
             lp_z0 = _gaussian_lowpass(z_0, sigma=2.0) if (lock > 1e-4 and len(timesteps) > 1) else None
             unet_dtype = infer_module_dtype(self.restorer.unet, fallback=z_0.dtype)
             bsz = z_0.shape[0]
@@ -419,22 +502,27 @@ class GenerativeDetailRefiner:
                         )
 
                 if use_corr:
+                    step_corr_w = compute_step_corrector_weight(
+                        corr_w, idx, len(timesteps), schedule=corrector_schedule
+                    )
                     up_blocks = getattr(self.restorer.unet, "up_blocks", None)
-                    if up_blocks is not None:
+                    if up_blocks is not None and step_corr_w > 1e-5:
                         corr_mod = self.feature_corrector
 
-                        def _make_corr_inj(k_name: str):
+                        def _make_corr_inj(k_name: str, layer_w: float):
                             def _cinj(_m, _i, out):
                                 if not isinstance(out, torch.Tensor):
                                     return out
-                                return corr_mod.forward_layer(k_name, out, z_0, t_ref, strength=corr_w)
+                                return corr_mod.forward_layer(k_name, out, z_0, t_ref, strength=layer_w)
                             return _cinj
 
                         for uidx in corr_up_idxs:
                             k_name = f"up_{uidx}"
-                            if uidx < len(up_blocks):
+                            layer_mult = up1_mult if uidx == 1 else (up2_mult if uidx == 2 else 1.0)
+                            layer_w = step_corr_w * layer_mult
+                            if uidx < len(up_blocks) and layer_w > 1e-5:
                                 inj_handles.append(
-                                    up_blocks[uidx].register_forward_hook(_make_corr_inj(k_name))
+                                    up_blocks[uidx].register_forward_hook(_make_corr_inj(k_name, layer_w))
                                 )
 
                 try:
@@ -455,13 +543,45 @@ class GenerativeDetailRefiner:
                         hat_z_0 = hat_z_0 + (0.75 * lock) * (lp_z0 - lp_hat)
                     t_next = timesteps[idx + 1]
                     abar_n = abar_table[t_next].float()
-                    eps_cur = _get_eps(idx + 1)
-                    z_t = (
-                        torch.sqrt(abar_n.clamp(min=1e-6)) * hat_z_0
-                        + torch.sqrt((1.0 - abar_n).clamp(min=0.0)) * eps_cur
-                    )
+                    if sampler_mode in ("ddim", "ddim_hybrid"):
+                        abar_cur = abar_table[t_val].float()
+                        one_minus_c = (1.0 - abar_cur).clamp(min=1e-6)
+                        one_minus_n = (1.0 - abar_n).clamp(min=0.0)
+                        eps_hat = (z_t.float() - torch.sqrt(abar_cur.clamp(min=1e-6)) * hat_z_0) / torch.sqrt(one_minus_c)
+                        eta = (
+                            (0.0 if sampler_mode == "ddim" else 0.35)
+                            if ddim_eta is None
+                            else min(1.0, max(0.0, float(ddim_eta)))
+                        )
+                        ratio = (1.0 - abar_cur / abar_n.clamp(min=1e-6)).clamp(min=0.0)
+                        sigma_sq = torch.minimum((eta * eta) * (one_minus_n / one_minus_c) * ratio, one_minus_n)
+                        sigma = torch.sqrt(sigma_sq.clamp(min=0.0))
+                        dir_scale = torch.sqrt((one_minus_n - sigma_sq).clamp(min=0.0))
+                        if eta > 1e-5:
+                            eps_fresh = _get_eps(idx + 1)
+                            noise_term = dir_scale * eps_hat + sigma * eps_fresh
+                        else:
+                            noise_term = dir_scale * eps_hat
+                        z_t = torch.sqrt(abar_n.clamp(min=1e-6)) * hat_z_0 + noise_term
+                        eps_cur = noise_term / torch.sqrt(one_minus_n.clamp(min=1e-6))
+                    else:
+                        eps_cur = _get_eps(idx + 1)
+                        z_t = (
+                            torch.sqrt(abar_n.clamp(min=1e-6)) * hat_z_0
+                            + torch.sqrt((1.0 - abar_n).clamp(min=0.0)) * eps_cur
+                        )
 
-            gen_rgb = self.restorer.skip_vae.decode_latents(hat_z_0)[:, :, :th, :tw]
+            if enc_skips is not None and skip_w > 1e-4:
+                gen_rgb = self.restorer.skip_vae.decode_latents_with_edge_skips(
+                    hat_z_0,
+                    enc_skips,
+                    skip_strength=skip_w,
+                    edge_mask_01=edge_mask,
+                    high_res_only=True,
+                    release_skips=True,
+                )[:, :, :th, :tw]
+            else:
+                gen_rgb = self.restorer.skip_vae.decode_latents(hat_z_0)[:, :, :th, :tw]
         return gen_rgb.clamp_(0.0, 1.0)
 
     @torch.no_grad()
@@ -481,6 +601,13 @@ class GenerativeDetailRefiner:
         adaptive_strength: bool = True,
         pnp_lock: float = 0.0,
         corrector_strength: float = 0.85,
+        corrector_up1_scale: float = 1.0,
+        corrector_up2_scale: float = 1.0,
+        corrector_schedule: str = "constant",
+        sampler: str = "ancestral",
+        ddim_eta: Optional[float] = None,
+        skip_vae_strength: float = 0.0,
+        skip_vae_edge_mask: bool = True,
     ) -> torch.Tensor:
         """Apply tiled SD-Turbo generative refinement with score steering, in-loop anchoring & adaptive masking."""
         s = min(1.0, max(0.0, float(strength)))
@@ -508,6 +635,13 @@ class GenerativeDetailRefiner:
                 seed=seed,
                 pnp_lock=pnp_lock,
                 corrector_strength=corrector_strength,
+                corrector_up1_scale=corrector_up1_scale,
+                corrector_up2_scale=corrector_up2_scale,
+                corrector_schedule=corrector_schedule,
+                sampler=sampler,
+                ddim_eta=ddim_eta,
+                skip_vae_strength=skip_vae_strength,
+                skip_vae_edge_mask=skip_vae_edge_mask,
             )
         else:
             tile_h = min(h, int(tile_size))
@@ -552,6 +686,13 @@ class GenerativeDetailRefiner:
                         pnp_lock=pnp_lock,
                         corrector_strength=corrector_strength,
                         tile_noise_slice=tile_slice,
+                        corrector_up1_scale=corrector_up1_scale,
+                        corrector_up2_scale=corrector_up2_scale,
+                        corrector_schedule=corrector_schedule,
+                        sampler=sampler,
+                        ddim_eta=ddim_eta,
+                        skip_vae_strength=skip_vae_strength,
+                        skip_vae_edge_mask=skip_vae_edge_mask,
                     )
                     win = ControllableRestorer._build_tile_feather_window(
                         y0, y1, x0, x1, h, w, overlap, device=dev
