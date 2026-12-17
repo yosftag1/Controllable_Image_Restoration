@@ -23,6 +23,7 @@ Outputs:
 
 import argparse
 import gc
+import inspect
 import json
 import os
 from pathlib import Path
@@ -85,7 +86,7 @@ ALL_MODALITIES: Tuple[str, ...] = (
 
 _CATEGORY_KEYWORDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("people", ("people", "person", "portrait", "face", "human", "pedestrian", "crowd", "woman", "man", "child", "hide")),
-    ("animals", ("animal", "wildlife", "bird", "macaw", "dog", "cat", "fox", "deer", "horse", "lion", "tiger", "fish", "pet", "insect")),
+    ("animals", ("animal", "wildlife", "bird", "macaw", "dog", "cat", "fox", "deer", "horse", "lion", "tiger", "fish", "pet", "insect", "monkey", "macaque")),
     ("night", ("night", "dark", "neon", "lowlight", "low_light", "realblur", "dusk", "twilight", "midnight")),
     ("text", ("text", "sign", "ocr", "book", "doc", "storefront", "billboard", "poster", "street_sign")),
     ("cities", ("city", "cities", "urban", "building", "street", "arch", "architecture", "bridge", "tower", "downtown", "village", "gopro")),
@@ -653,6 +654,11 @@ class ShowcaseRunner:
         guidance_scale: float = 0.25,
         corrector_strength: float = 0.85,
         bypass_trained: bool = False,
+        steps: int = 1,
+        step_mode: str = "legacy",
+        skip_preserve: float = 0.0,
+        supersample_2x: bool = False,
+        unsharp_amount: float = 0.0,
     ) -> Tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         if self.custom_fn is not None:
@@ -660,16 +666,28 @@ class ShowcaseRunner:
             if int(upscale) > 1:
                 h0, w0 = rgb_u8.shape[:2]
                 src_in = cv2.resize(rgb_u8, (w0 * int(upscale), h0 * int(upscale)), interpolation=cv2.INTER_CUBIC)
-            out = self.custom_fn(
-                src_in,
-                action=action,
-                bg_action=bg_action,
-                mask_2d=mask_2d,
-                detail_scale=detail_scale,
-                gen_refine_strength=gen_refine_strength,
-                corrector_strength=corrector_strength,
-                bypass_trained=bypass_trained,
-            )
+            cb_kwargs: Dict[str, Any] = {
+                "action": action,
+                "bg_action": bg_action,
+                "mask_2d": mask_2d,
+                "detail_scale": detail_scale,
+                "gen_refine_strength": gen_refine_strength,
+                "corrector_strength": corrector_strength,
+                "bypass_trained": bypass_trained,
+            }
+            extra_kwargs = {
+                "steps": int(steps),
+                "step_mode": str(step_mode),
+                "skip_preserve": float(skip_preserve),
+                "supersample_2x": bool(supersample_2x),
+                "unsharp_amount": float(unsharp_amount),
+            }
+            sig = inspect.signature(self.custom_fn)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            for ek, ev in extra_kwargs.items():
+                if has_var_kw or ek in sig.parameters:
+                    cb_kwargs[ek] = ev
+            out = self.custom_fn(src_in, **cb_kwargs)
             return out, (time.perf_counter() - t0) * 1000.0
 
         assert self.inferencer is not None
@@ -678,7 +696,7 @@ class ShowcaseRunner:
             action=action,
             bg_action=bg_action,
             mask_2d=mask_2d,
-            steps=1,
+            steps=int(steps),
             fidelity_scale=1.0,
             detail_scale=float(detail_scale),
             tile_size=self.tile_size,
@@ -694,6 +712,10 @@ class ShowcaseRunner:
             gen_adaptive_strength=True,
             gen_pnp_lock=float(pnp_lock),
             gen_corrector_strength=float(corrector_strength if self.has_feature_corrector else 0.0),
+            step_mode=str(step_mode),
+            skip_preserve=float(skip_preserve),
+            supersample_2x=bool(supersample_2x),
+            unsharp_amount=float(unsharp_amount),
         )
         return out, (time.perf_counter() - t0) * 1000.0
 
