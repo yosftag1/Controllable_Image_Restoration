@@ -652,6 +652,37 @@ def test_phased_training_helpers():
     print("[PASS] Phased (fidelity -> detail) training helpers, optimizer groups & d=0 invariance verified.")
 
 
+def test_speed_optimizations_mock():
+    import torch
+    from config import DebugConfig
+    from models.controllable_restorer import ControllableRestorer
+    from models.lora_layers import _route_is_active, generator_lora_context
+
+    cfg = DebugConfig()
+    cfg.GENERATOR_BACKBONE = "mock_tiny"
+    cfg.SEMANTIC_ENCODER_TYPE = "mock_tiny"
+    cfg.PATCH_SIZE = 64
+    assert cfg.FP16_FROZEN_BASE is True and cfg.LPIPS_FP16 is True
+
+    # Cached per-forward expert activity check replaces per-layer `.item()` syncs
+    amap = torch.zeros(1, cfg.NUM_ACTIONS, 16, 16)
+    amap[:, 3, 4:8, 4:8] = 0.5
+    with generator_lora_context(1.0, 0.0, device=torch.device("cpu"), spatial_action_map=amap):
+        assert _route_is_active(amap, (3,), torch.device("cpu")) is True
+        assert _route_is_active(amap, (0, 2), torch.device("cpu")) is False
+        assert _route_is_active(None, (0,), torch.device("cpu")) is True
+
+    model = ControllableRestorer(cfg)
+    assert model.optimize_for_cuda(cfg) == "cpu (no-op)"
+    groups = model.get_stage_parameter_groups()
+    n_cast = model.cast_frozen_base_to_half(include_vae=True)
+    assert n_cast > 0
+    assert all(p.dtype == torch.float32 for g in groups.values() for p in g), "Trainable adapters must stay FP32"
+    half_frozen = [p for p in model.unet.parameters() if p.dtype == torch.float16]
+    assert half_frozen, "Frozen UNet weights should be FP16 after casting"
+    print("[PASS] Speed optimizations (cached route activity, FP16 frozen base casting) verified.")
+
+
 def test_lora_fusion_equivalence():
     import copy
     import torch
@@ -1495,6 +1526,7 @@ if __name__ == "__main__":
         test_lora_fusion_equivalence()
         test_model_and_stages_mock()
         test_phased_training_helpers()
+        test_speed_optimizations_mock()
         test_generative_refiner_mock()
         test_comprehensive_eval_torch_mock()
         test_profile_model_torch_mock()

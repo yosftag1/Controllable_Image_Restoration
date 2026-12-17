@@ -264,6 +264,14 @@ class Config:
     CROPS_PER_DECODE = 8
     DEVICE = "cuda"
     USE_AMP = True
+    # Store frozen SD-Turbo UNet + VAE weights in FP16 on CUDA (identical math under AMP autocast,
+    # ~1.8 GB less VRAM, no per-op weight casts). Trainable adapters stay FP32.
+    FP16_FROZEN_BASE = True
+    # Opt-in NHWC memory layout for UNet / VAE convs (often 10-25% faster FP16 convs on tensor cores).
+    # Off by default until verified on your GPU with `profile_model.py` (custom `.view` ops may object).
+    CHANNELS_LAST = False
+    # Run the LPIPS-VGG loss network in FP16 autocast (was forced FP32; one of the heavier training ops)
+    LPIPS_FP16 = True
     CUDNN_BENCHMARK = True
     GRADIENT_CHECKPOINTING = True
     MULTI_GPU = True

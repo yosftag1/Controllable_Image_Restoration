@@ -81,17 +81,11 @@ def unwrap_model(model: torch.nn.Module) -> ControllableRestorer:
     return model
 
 
-def cast_frozen_base_to_fp16(raw_model: ControllableRestorer, force_unet_fp16: bool = False):
-    """Keep norm/custom Vision & VAE layers in FP32 so AMP autocast runs without Float/Half clashes."""
+def cast_frozen_base_to_fp16(raw_model: ControllableRestorer, force_unet_fp16: bool = False, include_vae: bool = False):
+    """Legacy helper (used by train_feature_corrector / probe_unet_space): FP16 frozen UNet (+VAE) weights."""
     if not force_unet_fp16:
         return
-    groups = raw_model.get_stage_parameter_groups()
-    trainable_ids = {id(p) for g in groups.values() for p in g}
-    for mod in raw_model.unet.modules():
-        if isinstance(mod, (torch.nn.Conv2d, torch.nn.Linear)):
-            for p in mod.parameters(recurse=False):
-                if id(p) not in trainable_ids and p.is_floating_point():
-                    p.data = p.data.half()
+    raw_model.cast_frozen_base_to_half(include_vae=include_vae)
 
 
 def format_gpu_postfix() -> str:
@@ -1199,6 +1193,11 @@ def train(
 
         if is_ddp:
             set_seed(config.SEED + rank * 1009)
+
+        if use_amp:
+            opt_tag = raw_model.optimize_for_cuda(config)
+            if is_main:
+                print(f"CUDA optimizations: {opt_tag}", flush=True)
 
         model = raw_model
         scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if device.type == "cuda" else None

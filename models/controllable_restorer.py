@@ -705,6 +705,50 @@ class ControllableRestorer(nn.Module):
             self.unet.up_blocks[idx] = wrapped_up
             self.spatial_mod_params.extend(list(wrapped_up.spatial_mod.parameters()))
 
+    @torch.no_grad()
+    def cast_frozen_base_to_half(self, include_vae: bool = True) -> int:
+        """Store FROZEN SD-Turbo UNet (+ VAE) Conv2d/Linear weights in FP16 (CUDA + AMP only).
+
+        Under `torch.autocast(fp16)` these weights are cast to FP16 on every op anyway (autocast only
+        caches casts for leaf tensors that require grad, so frozen weights are re-cast each call and
+        again during gradient-checkpoint recompute). Storing them in FP16 is numerically identical
+        under autocast, halves their VRAM (~1.8 GB) and removes that per-op cast traffic.
+        Trainable adapters stay FP32 (master weights); norms / DINOv2 / buffers stay FP32.
+        Requires every CUDA forward to run inside autocast (true for train / inference paths).
+        """
+        groups = self.get_stage_parameter_groups()
+        trainable_ids = {id(p) for g in groups.values() for p in g}
+        roots = [self.unet] + ([self.skip_vae.vae] if include_vae else [])
+        n_cast = 0
+        for root in roots:
+            for mod in root.modules():
+                if isinstance(mod, (nn.Conv2d, nn.Linear)):
+                    for p in mod.parameters(recurse=False):
+                        if id(p) not in trainable_ids and p.is_floating_point() and p.dtype == torch.float32:
+                            p.data = p.data.half()
+                            n_cast += p.numel()
+        return n_cast
+
+    def apply_channels_last(self) -> None:
+        """Convert UNet + VAE 4D weights to NHWC so cuDNN picks channels-last FP16 tensor-core kernels."""
+        self.unet.to(memory_format=torch.channels_last)
+        self.skip_vae.to(memory_format=torch.channels_last)
+
+    def optimize_for_cuda(self, config=None) -> str:
+        """Apply the configured CUDA speed-ups (FP16 frozen base, optional channels-last). Returns a log tag."""
+        cfg = config if config is not None else self.config
+        dev = next(self.parameters()).device
+        if dev.type != "cuda":
+            return "cpu (no-op)"
+        tags = []
+        if bool(getattr(cfg, "USE_AMP", True)) and bool(getattr(cfg, "FP16_FROZEN_BASE", True)):
+            n = self.cast_frozen_base_to_half(include_vae=True)
+            tags.append(f"fp16_frozen_base={n / 1e6:.0f}M")
+        if bool(getattr(cfg, "CHANNELS_LAST", False)):
+            self.apply_channels_last()
+            tags.append("channels_last")
+        return ", ".join(tags) if tags else "none"
+
     def get_stage_parameter_groups(self) -> Dict[str, List[nn.Parameter]]:
         pixel_params = (
             list(self.unet_pix_lora_params)

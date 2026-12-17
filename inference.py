@@ -32,19 +32,6 @@ from utils.semantic_mask import (
 )
 
 
-def _cast_frozen_base_to_fp16(raw_model: ControllableRestorer, force_unet_fp16: bool = False) -> None:
-    """Keep norm/custom Vision & VAE layers in FP32 so AMP autocast runs without Float/Half clashes."""
-    if not force_unet_fp16:
-        return
-    groups = raw_model.get_stage_parameter_groups()
-    trainable_ids = {id(p) for g in groups.values() for p in g}
-    for mod in raw_model.unet.modules():
-        if isinstance(mod, (torch.nn.Conv2d, torch.nn.Linear)):
-            for p in mod.parameters(recurse=False):
-                if id(p) not in trainable_ids and p.is_floating_point():
-                    p.data = p.data.half()
-
-
 def _apply_clamped_unsharp(
     rgb_u8: np.ndarray,
     amount: float,
@@ -116,13 +103,23 @@ class ControllableInferencer:
             del adapter_state
             gc.collect()
 
-        if self.device.type == "cuda" and self.config.USE_AMP:
-            _cast_frozen_base_to_fp16(self.model)
+        self._optimize_cuda()
 
         self.model.eval()
         self.refiner = GenerativeDetailRefiner(self.model)
         if feature_corrector_path and os.path.isfile(feature_corrector_path):
             self.load_feature_corrector(feature_corrector_path)
+
+    def _optimize_cuda(self) -> None:
+        """FP16 frozen UNet/VAE weights (+ optional channels-last) and cuDNN autotune on CUDA."""
+        if self.device.type != "cuda":
+            return
+        torch.backends.cudnn.benchmark = bool(getattr(self.config, "CUDNN_BENCHMARK", True))
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if self.config.USE_AMP:
+            tag = self.model.optimize_for_cuda(self.config)
+            print(f"[Inference] CUDA optimizations: {tag}", flush=True)
 
     def ensure_device(self, target_device: str = "cuda") -> torch.device:
         """Move model and optional feature corrector onto `target_device` (used inside ZeroGPU workers)."""
@@ -195,8 +192,7 @@ class ControllableInferencer:
             if self.device.type == "cuda" and not os.environ.get("SPACES_ZERO_GPU") and torch.cuda.is_available():
                 torch.cuda.empty_cache()
             self.model = ControllableRestorer(self.config).to(self.device)
-            if self.device.type == "cuda" and self.config.USE_AMP:
-                _cast_frozen_base_to_fp16(self.model)
+            self._optimize_cuda()
 
         if adapter_state is not None:
             self._apply_adapter_state(adapter_state)

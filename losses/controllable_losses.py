@@ -529,8 +529,10 @@ class ControllableRestorationLoss(nn.Module):
         """Real VGG-LPIPS spatial distance (falls back to built-in VGG perceptual when unavailable)."""
         if self.lpips_net is None:
             return self.perceptual(pred_01, target_01, spatial_weight=spatial_weight, use_dists_texture=False)
-        with torch.amp.autocast(device_type=pred_01.device.type, enabled=False):
-            d_map = self.lpips_net(pred_01.float() * 2.0 - 1.0, target_01.detach().float() * 2.0 - 1.0)
+        # FP16 VGG convs under autocast (feature normalisation `pow`/`sum` still auto-upcast to FP32)
+        use_fp16 = bool(getattr(self.config, "LPIPS_FP16", True)) and pred_01.device.type == "cuda"
+        with torch.amp.autocast(device_type=pred_01.device.type, enabled=use_fp16):
+            d_map = self.lpips_net(pred_01.float() * 2.0 - 1.0, target_01.detach().float() * 2.0 - 1.0).float()
             if spatial_weight is not None:
                 w = F.interpolate(spatial_weight.float(), size=d_map.shape[-2:], mode="bilinear", align_corners=False)
                 w = w / w.mean(dim=(2, 3), keepdim=True).clamp(min=1e-4)

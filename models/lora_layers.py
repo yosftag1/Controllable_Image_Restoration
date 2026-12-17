@@ -267,6 +267,31 @@ def _compute_conv_expert_route(
     return route
 
 
+def _route_is_active(
+    spatial_action_map: Optional[torch.Tensor],
+    indices: Tuple[int, ...],
+    device: torch.device,
+) -> bool:
+    """True if any slider in `indices` is non-zero anywhere in the map.
+
+    Cached per (map, indices) so inference pays ONE host<->GPU sync per expert per forward instead of a
+    blocking `.item()` on every wrapped layer (hundreds per UNet/VAE pass), which stalled the CUDA queue.
+    """
+    if spatial_action_map is None or not indices:
+        return True
+    dev_key = _resolve_device_key(device=device) or "default"
+    dev_cache = _ROUTE_PYRAMID_CACHE_BY_DEVICE.setdefault(dev_key, {})
+    act_key = ("active", int(spatial_action_map.data_ptr()), tuple(spatial_action_map.shape), tuple(indices))
+    cached = dev_cache.get(act_key)
+    if cached is not None:
+        return bool(cached)
+    a_map = spatial_action_map.detach()
+    idx_t = torch.as_tensor(list(indices), dtype=torch.long, device=a_map.device)
+    active = bool(float(a_map.index_select(1, idx_t).abs().amax().item()) >= 1e-6)
+    dev_cache[act_key] = active
+    return active
+
+
 def _compute_linear_expert_route(
     spatial_action_map: Optional[torch.Tensor],
     indices: Tuple[int, ...],
@@ -495,7 +520,7 @@ class DualLoRALinear(nn.Module):
                 route_w = _compute_linear_expert_route(
                     spatial_map, self.expert_indices[ename], tuple(x.shape), x.device
                 )
-                if skip_zero_branches and float(route_w.max().item()) < 1e-6:
+                if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
                     continue
                 exp_out = expert(x)
                 exp_term = exp_out * route_w.to(exp_out.dtype)
@@ -508,7 +533,7 @@ class DualLoRALinear(nn.Module):
                 sem_route = _compute_linear_expert_route(
                     spatial_map, self.sem_indices, tuple(x.shape), x.device
                 )
-                if not (skip_zero_branches and float(sem_route.max().item()) < 1e-6):
+                if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
                     sem_out = self.sem_branch(x)
                     sem_d = float(lam_sem) * sem_out * sem_route.to(sem_out.dtype)
                     delta = sem_d if delta is None else (delta + sem_d)
@@ -534,7 +559,7 @@ class DualLoRALinear(nn.Module):
                 route_w = _compute_linear_expert_route(
                     spatial_map, self.expert_indices[ename], tuple(x.shape), x.device
                 )
-                if skip_zero_branches and float(route_w.max().item()) < 1e-6:
+                if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
                     continue
                 branches.append((expert, route_w * (float(lam_pix) * expert.scaling)))
 
@@ -543,7 +568,7 @@ class DualLoRALinear(nn.Module):
                 sem_route = _compute_linear_expert_route(
                     spatial_map, self.sem_indices, tuple(x.shape), x.device
                 )
-                if not (skip_zero_branches and float(sem_route.max().item()) < 1e-6):
+                if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
                     branches.append((self.sem_branch, sem_route * (float(lam_sem) * self.sem_branch.scaling)))
             else:
                 branches.append((self.sem_branch, float(lam_sem) * self.sem_branch.scaling))
@@ -654,7 +679,7 @@ class DualLoRAConv2d(nn.Module):
                 route_2d = _compute_conv_expert_route(
                     spatial_map, self.expert_indices[ename], target_hw, bsz, out.device
                 )
-                if skip_zero_branches and float(route_2d.max().item()) < 1e-6:
+                if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
                     continue
                 exp_out = expert(x)
                 if exp_out.shape[-2:] != target_hw:
@@ -669,7 +694,7 @@ class DualLoRAConv2d(nn.Module):
                 sem_route = _compute_conv_expert_route(
                     spatial_map, self.sem_indices, target_hw, bsz, out.device
                 )
-                if not (skip_zero_branches and float(sem_route.max().item()) < 1e-6):
+                if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
                     sem_out = self.sem_branch(x)
                     if sem_out.shape[-2:] != target_hw:
                         sem_out = F.interpolate(sem_out, size=target_hw, mode="bilinear", align_corners=False)
@@ -699,7 +724,7 @@ class DualLoRAConv2d(nn.Module):
                 route_2d = _compute_conv_expert_route(
                     spatial_map, self.expert_indices[ename], target_hw, bsz, out.device
                 )
-                if skip_zero_branches and float(route_2d.max().item()) < 1e-6:
+                if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
                     continue
                 branches.append((expert, route_2d * (float(lam_pix) * expert.scaling)))
 
@@ -708,7 +733,7 @@ class DualLoRAConv2d(nn.Module):
                 sem_route = _compute_conv_expert_route(
                     spatial_map, self.sem_indices, target_hw, bsz, out.device
                 )
-                if not (skip_zero_branches and float(sem_route.max().item()) < 1e-6):
+                if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
                     branches.append((self.sem_branch, sem_route * (float(lam_sem) * self.sem_branch.scaling)))
             else:
                 branches.append((self.sem_branch, float(lam_sem) * self.sem_branch.scaling))
