@@ -138,6 +138,13 @@ def _build_lora_runtime_bundle(
     lam_sem_t = torch.tensor([ls_f], device=dev, dtype=torch.float32) if dev is not None else None
 
     if spatial_action_map is None:
+        reuse_cache = (
+            prev_state is not None
+            and prev_bundle is not None
+            and prev_state[2] is None
+            and prev_state[0] == lp_f
+            and prev_state[1] == ls_f
+        )
         return {
             "pix_active": pix_active,
             "sem_active": sem_active,
@@ -148,6 +155,7 @@ def _build_lora_runtime_bundle(
             "a_abs": None,
             "a_peak": None,
             "levels": None,
+            "rank_scale_cache": prev_bundle["rank_scale_cache"] if reuse_cache else {},
         }
 
     if (
@@ -157,6 +165,7 @@ def _build_lora_runtime_bundle(
         and prev_bundle.get("levels") is not None
         and (dev is None or prev_bundle["a_abs"].device == dev)
     ):
+        same_scales = (prev_state[0] == lp_f) and (prev_state[1] == ls_f)
         return {
             "pix_active": pix_active,
             "sem_active": sem_active,
@@ -167,6 +176,7 @@ def _build_lora_runtime_bundle(
             "a_abs": prev_bundle["a_abs"],
             "a_peak": prev_bundle["a_peak"],
             "levels": prev_bundle["levels"],
+            "rank_scale_cache": prev_bundle["rank_scale_cache"] if same_scales else {},
         }
 
     a_map = spatial_action_map.detach().float()
@@ -211,6 +221,7 @@ def _build_lora_runtime_bundle(
         "a_abs": a_abs,
         "a_peak": a_peak,
         "levels": levels,
+        "rank_scale_cache": {},
     }
 
 
@@ -645,6 +656,120 @@ class _LoRABranch(nn.Module):
         return self.up(self.down(x_in)) * self.scaling
 
 
+def _build_linear_rank_scale(
+    sig: Tuple[Tuple[int, float, Tuple[int, ...], bool], ...],
+    x_shape: Tuple[int, ...],
+    allow_2d: bool,
+    spatial_map: Optional[torch.Tensor],
+    lp_scale,
+    ls_scale,
+    device: torch.device,
+    target_dtype: torch.dtype,
+    bundle: Optional[Dict] = None,
+) -> torch.Tensor:
+    """Build ONE pre-normalized `[B, N_eff, R_tot]` (or `[B, R_tot]`) rank-scale tensor cached per resolution."""
+    bsz = x_shape[0]
+    ndim = len(x_shape)
+    pix_exp_slots = [i for i, (_r, _s, idx, is_sem) in enumerate(sig) if (not is_sem and idx)]
+    raw_routes = [
+        _compute_linear_expert_route(
+            spatial_map, sig[i][2], x_shape, device, allow_2d_spatial=allow_2d, bundle=bundle
+        )
+        for i in pix_exp_slots
+    ]
+    norm_routes = _normalize_multi_expert_routes(raw_routes)
+    pix_route_map = {slot_i: r for slot_i, r in zip(pix_exp_slots, norm_routes)}
+
+    branch_coefs = []
+    max_seq = 1
+    for i, (_r, scaling, idx, is_sem) in enumerate(sig):
+        base_s = ls_scale if is_sem else lp_scale
+        if not is_sem and idx:
+            c = pix_route_map[i] * (base_s * scaling)
+        elif is_sem and idx and spatial_map is not None:
+            sem_r = _compute_linear_expert_route(
+                spatial_map, idx, x_shape, device, allow_2d_spatial=allow_2d, bundle=bundle
+            )
+            c = sem_r * (base_s * scaling)
+        else:
+            if isinstance(base_s, torch.Tensor):
+                c = base_s * scaling
+            else:
+                c = torch.full((1,), float(base_s) * float(scaling), device=device, dtype=torch.float32)
+        if ndim == 3 and isinstance(c, torch.Tensor) and c.ndim == 3 and c.shape[1] > max_seq:
+            max_seq = int(c.shape[1])
+        branch_coefs.append(c)
+
+    parts = []
+    if ndim == 2:
+        for (rank, _s, _idx, _is_sem), c in zip(sig, branch_coefs):
+            if c.ndim == 1:
+                c = c.view(1, 1)
+            parts.append(c.expand(bsz, rank))
+        return torch.cat(parts, dim=-1).to(dtype=target_dtype)
+
+    for (rank, _s, _idx, _is_sem), c in zip(sig, branch_coefs):
+        if c.ndim == 1:
+            c = c.view(1, 1, 1)
+        elif c.ndim == 2:
+            c = c.unsqueeze(1)
+        parts.append(c.expand(bsz, max_seq, rank))
+    return torch.cat(parts, dim=-1).to(dtype=target_dtype)
+
+
+def _build_conv_rank_scale(
+    sig: Tuple[Tuple[int, float, Tuple[int, ...], bool], ...],
+    bsz: int,
+    target_hw: Tuple[int, int],
+    spatial_map: Optional[torch.Tensor],
+    lp_scale,
+    ls_scale,
+    device: torch.device,
+    target_dtype: torch.dtype,
+    channels_last: bool = False,
+    bundle: Optional[Dict] = None,
+) -> torch.Tensor:
+    """Build ONE pre-normalized `[B, R_tot, H_eff, W_eff]` rank-scale tensor cached per resolution."""
+    pix_exp_slots = [i for i, (_r, _s, idx, is_sem) in enumerate(sig) if (not is_sem and idx)]
+    raw_routes = [
+        _compute_conv_expert_route(spatial_map, sig[i][2], target_hw, bsz, device, bundle=bundle)
+        for i in pix_exp_slots
+    ]
+    norm_routes = _normalize_multi_expert_routes(raw_routes)
+    pix_route_map = {slot_i: r for slot_i, r in zip(pix_exp_slots, norm_routes)}
+
+    branch_coefs = []
+    eff_h, eff_w = 1, 1
+    for i, (_r, scaling, idx, is_sem) in enumerate(sig):
+        base_s = ls_scale if is_sem else lp_scale
+        if not is_sem and idx:
+            c = pix_route_map[i] * (base_s * scaling)
+        elif is_sem and idx and spatial_map is not None:
+            sem_r = _compute_conv_expert_route(spatial_map, idx, target_hw, bsz, device, bundle=bundle)
+            c = sem_r * (base_s * scaling)
+        else:
+            if isinstance(base_s, torch.Tensor):
+                c = base_s * scaling
+            else:
+                c = torch.full((1, 1, 1, 1), float(base_s) * float(scaling), device=device, dtype=torch.float32)
+        if c.ndim == 4:
+            if c.shape[2] > eff_h:
+                eff_h = int(c.shape[2])
+            if c.shape[3] > eff_w:
+                eff_w = int(c.shape[3])
+        branch_coefs.append(c)
+
+    parts = []
+    for (rank, _s, _idx, _is_sem), c in zip(sig, branch_coefs):
+        if c.ndim == 1:
+            c = c.view(1, 1, 1, 1)
+        parts.append(c.expand(bsz, rank, eff_h, eff_w))
+    scale_t = torch.cat(parts, dim=1).to(dtype=target_dtype)
+    if channels_last and eff_h > 1 and eff_w > 1:
+        scale_t = scale_t.to(memory_format=torch.channels_last)
+    return scale_t
+
+
 def _fused_linear_lora(x: torch.Tensor, branches) -> torch.Tensor:
     """Fused multi-branch linear LoRA: one down matmul, per-branch scaling, one up matmul."""
     if len(branches) == 1:
@@ -734,6 +859,9 @@ class DualLoRALinear(nn.Module):
             )
         else:
             self.sem_branch = None
+        self._expert_list: Tuple[Tuple[str, _LoRABranch, Tuple[int, ...]], ...] = tuple(
+            (ename, self.pix_experts[ename], self.expert_indices[ename]) for ename in self.pix_experts
+        )
 
     def pixel_parameters(self) -> List[nn.Parameter]:
         shared_p = list(self.shared_branch.parameters()) if self.shared_branch is not None else []
@@ -848,46 +976,67 @@ class DualLoRALinear(nn.Module):
             if (bundle is not None and bundle.get("lam_sem_t") is not None and bundle["lam_sem_t"].device == x.device)
             else float(lam_sem)
         )
-        branches = []
+
+        active_branches: List[_LoRABranch] = []
+        sig_list: List[Tuple[int, float, Tuple[int, ...], bool]] = []
         if pix_active:
             if self.shared_branch is not None:
-                branches.append((self.shared_branch, lp_scale * self.shared_branch.scaling))
-            active_exps = []
-            raw_routes = []
-            for ename, expert in self.pix_experts.items():
-                if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
+                active_branches.append(self.shared_branch)
+                sig_list.append((self.shared_branch.rank, self.shared_branch.scaling, (), False))
+            for _ename, expert, e_idx in self._expert_list:
+                if skip_zero_branches and not _route_is_active(spatial_map, e_idx, x.device):
                     continue
-                route_w = _compute_linear_expert_route(
-                    spatial_map,
-                    self.expert_indices[ename],
-                    tuple(x.shape),
-                    x.device,
-                    allow_2d_spatial=allow_2d,
-                    bundle=bundle,
-                )
-                active_exps.append(expert)
-                raw_routes.append(route_w)
-            for expert, route_w in zip(active_exps, _normalize_multi_expert_routes(raw_routes)):
-                branches.append((expert, route_w * (lp_scale * expert.scaling)))
+                active_branches.append(expert)
+                sig_list.append((expert.rank, expert.scaling, e_idx, False))
 
         if self.sem_branch is not None and (sem_active or sem_grad_active):
             if self.sem_indices and spatial_map is not None:
-                sem_route = _compute_linear_expert_route(
-                    spatial_map,
-                    self.sem_indices,
-                    tuple(x.shape),
-                    x.device,
-                    allow_2d_spatial=allow_2d,
-                    bundle=bundle,
-                )
                 if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
-                    branches.append((self.sem_branch, sem_route * (ls_scale * self.sem_branch.scaling)))
+                    active_branches.append(self.sem_branch)
+                    sig_list.append((self.sem_branch.rank, self.sem_branch.scaling, self.sem_indices, True))
             else:
-                branches.append((self.sem_branch, ls_scale * self.sem_branch.scaling))
+                active_branches.append(self.sem_branch)
+                sig_list.append((self.sem_branch.rank, self.sem_branch.scaling, (), True))
 
-        if not branches:
+        if not active_branches:
             return out
-        return out + _fused_linear_lora(x, branches).to(out.dtype)
+
+        if len(active_branches) == 1:
+            w_down = active_branches[0].down.weight
+            w_up = active_branches[0].up.weight
+        else:
+            w_down = torch.cat([b.down.weight for b in active_branches], dim=0)
+            w_up = torch.cat([b.up.weight for b in active_branches], dim=1)
+        x_in = x if torch.is_autocast_enabled() else x.to(w_down.dtype)
+        h = F.linear(x_in, w_down)
+
+        sig = tuple(sig_list)
+        rs_cache = bundle.get("rank_scale_cache") if (bundle is not None and not _is_compiling()) else None
+        cache_key = (
+            "lin",
+            x.shape[0],
+            x.ndim,
+            x.shape[1] if x.ndim == 3 else 0,
+            allow_2d,
+            h.dtype,
+            sig,
+        )
+        rank_scale = rs_cache.get(cache_key) if rs_cache is not None else None
+        if rank_scale is None:
+            rank_scale = _build_linear_rank_scale(
+                sig=sig,
+                x_shape=tuple(x.shape),
+                allow_2d=allow_2d,
+                spatial_map=spatial_map,
+                lp_scale=lp_scale,
+                ls_scale=ls_scale,
+                device=x.device,
+                target_dtype=h.dtype,
+                bundle=bundle,
+            )
+            if rs_cache is not None:
+                rs_cache[cache_key] = rank_scale
+        return out + F.linear(h * rank_scale, w_up).to(out.dtype)
 
 
 class DualLoRAConv2d(nn.Module):
@@ -949,6 +1098,9 @@ class DualLoRAConv2d(nn.Module):
             )
         else:
             self.sem_branch = None
+        self._expert_list: Tuple[Tuple[str, _LoRABranch, Tuple[int, ...]], ...] = tuple(
+            (ename, self.pix_experts[ename], self.expert_indices[ename]) for ename in self.pix_experts
+        )
 
     def pixel_parameters(self) -> List[nn.Parameter]:
         shared_p = list(self.shared_branch.parameters()) if self.shared_branch is not None else []
@@ -1058,36 +1210,64 @@ class DualLoRAConv2d(nn.Module):
             if (bundle is not None and bundle.get("lam_sem_t") is not None and bundle["lam_sem_t"].device == x.device)
             else float(lam_sem)
         )
-        branches = []
+
+        active_branches: List[_LoRABranch] = []
+        sig_list: List[Tuple[int, float, Tuple[int, ...], bool]] = []
         if pix_active:
             if self.shared_branch is not None:
-                branches.append((self.shared_branch, lp_scale * self.shared_branch.scaling))
-            active_exps = []
-            raw_routes = []
-            for ename, expert in self.pix_experts.items():
-                if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
+                active_branches.append(self.shared_branch)
+                sig_list.append((self.shared_branch.rank, self.shared_branch.scaling, (), False))
+            for _ename, expert, e_idx in self._expert_list:
+                if skip_zero_branches and not _route_is_active(spatial_map, e_idx, x.device):
                     continue
-                route_2d = _compute_conv_expert_route(
-                    spatial_map, self.expert_indices[ename], target_hw, bsz, out.device, bundle=bundle
-                )
-                active_exps.append(expert)
-                raw_routes.append(route_2d)
-            for expert, route_2d in zip(active_exps, _normalize_multi_expert_routes(raw_routes)):
-                branches.append((expert, route_2d * (lp_scale * expert.scaling)))
+                active_branches.append(expert)
+                sig_list.append((expert.rank, expert.scaling, e_idx, False))
 
         if self.sem_branch is not None and (sem_active or sem_grad_active):
             if self.sem_indices and spatial_map is not None:
-                sem_route = _compute_conv_expert_route(
-                    spatial_map, self.sem_indices, target_hw, bsz, out.device, bundle=bundle
-                )
                 if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
-                    branches.append((self.sem_branch, sem_route * (ls_scale * self.sem_branch.scaling)))
+                    active_branches.append(self.sem_branch)
+                    sig_list.append((self.sem_branch.rank, self.sem_branch.scaling, self.sem_indices, True))
             else:
-                branches.append((self.sem_branch, ls_scale * self.sem_branch.scaling))
+                active_branches.append(self.sem_branch)
+                sig_list.append((self.sem_branch.rank, self.sem_branch.scaling, (), True))
 
-        if not branches:
+        if not active_branches:
             return out
-        return out + _fused_conv_lora(x, branches, target_hw).to(out.dtype)
+
+        d0 = active_branches[0].down
+        if len(active_branches) == 1:
+            w_down = d0.weight
+            w_up = active_branches[0].up.weight
+        else:
+            w_down = torch.cat([b.down.weight for b in active_branches], dim=0)
+            w_up = torch.cat([b.up.weight for b in active_branches], dim=1)
+        x_in = x if torch.is_autocast_enabled() else x.to(w_down.dtype)
+        h = F.conv2d(x_in, w_down, None, d0.stride, d0.padding, d0.dilation)
+        if h.shape[-2:] != target_hw:
+            h = F.interpolate(h, size=target_hw, mode="bilinear", align_corners=False)
+
+        sig = tuple(sig_list)
+        is_cl = bool(h.is_contiguous(memory_format=torch.channels_last))
+        rs_cache = bundle.get("rank_scale_cache") if (bundle is not None and not _is_compiling()) else None
+        cache_key = ("conv", bsz, target_hw[0], target_hw[1], h.dtype, is_cl, sig)
+        rank_scale = rs_cache.get(cache_key) if rs_cache is not None else None
+        if rank_scale is None:
+            rank_scale = _build_conv_rank_scale(
+                sig=sig,
+                bsz=bsz,
+                target_hw=target_hw,
+                spatial_map=spatial_map,
+                lp_scale=lp_scale,
+                ls_scale=ls_scale,
+                device=out.device,
+                target_dtype=h.dtype,
+                channels_last=is_cl,
+                bundle=bundle,
+            )
+            if rs_cache is not None:
+                rs_cache[cache_key] = rank_scale
+        return out + F.conv2d(h * rank_scale, w_up).to(out.dtype)
 
 
 def _set_submodule(root: nn.Module, dotted_name: str, new_module: nn.Module):

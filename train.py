@@ -23,6 +23,12 @@ _torch_kcache = os.environ.get("PYTORCH_KERNEL_CACHE_PATH", "/tmp/torch_kernels"
 try:
     os.makedirs(_torch_kcache, exist_ok=True)
     os.environ.setdefault("PYTORCH_KERNEL_CACHE_PATH", _torch_kcache)
+    if os.environ.get("RANK", "0") == "0":
+        for _lf in Path(_torch_kcache).rglob("*.lock"):
+            try:
+                _lf.unlink()
+            except OSError:
+                pass
 except OSError:
     pass
 if os.environ.get("RANK", "0") != "0":
@@ -132,36 +138,19 @@ def compile_restorer_regional(raw_model: ControllableRestorer, loss_fn, config: 
 
     def _compile_inplace(mod: torch.nn.Module) -> bool:
         if mod is not None and hasattr(mod, "compile"):
-            mod.compile(mode="default", dynamic=True)
+            mod.compile(mode="default")
             return True
         return False
 
-    if not unet_ckpt_on:
-        for mod in raw_model.unet.modules():
-            if mod.__class__.__name__ in ("PointwiseSpatialModulator", "_DINOv2SpatialAdapter"):
-                if _compile_inplace(mod):
-                    n_unet_mods += 1
-
     for head_mod in (
         getattr(raw_model, "pixel_refiner", None),
-        getattr(raw_model, "action_overlay", None),
-        getattr(loss_fn, "edge_grad", None),
         getattr(loss_fn, "wavelet_hf", None),
     ):
         if _compile_inplace(head_mod):
             n_heads += 1
 
-    perc = getattr(loss_fn, "perceptual", None)
-    if perc is not None and hasattr(perc, "_true_dists_map"):
-        try:
-            perc._true_dists_map = torch.compile(perc._true_dists_map, mode="default", dynamic=True)
-            n_heads += 1
-        except Exception:
-            pass
-
     return (
-        f"fast Triton JIT fusion (unet_modulators={n_unet_mods}, fullres_heads={n_heads}, "
-        f"dynamic=True, ~8-12s warmup)"
+        f"fast Triton JIT fusion (fullres_heads={n_heads}, ~5s warmup)"
     )
 
 
@@ -1649,6 +1638,7 @@ def train(
             t_compute = 0.0
             t_prev_end = time.perf_counter()
             profile_on = bool(getattr(config, "PROFILE_PHASES", False)) and device.type == "cuda"
+            auto_prof_ep1 = (not profile_on) and (epoch == start_epoch) and is_main and (device.type == "cuda") and (not use_tqdm)
             raw_model.profile_phases = profile_on
             if profile_on:
                 log_interval = min(log_interval, 10)
@@ -1656,7 +1646,7 @@ def train(
             prof_cnt = {}
 
             def _ptick(name, t0):
-                if not profile_on:
+                if not (profile_on or raw_model.profile_phases):
                     return t0
                 torch.cuda.synchronize(device)
                 t1 = time.perf_counter()
@@ -1910,6 +1900,13 @@ def train(
 
                 if is_sync_step and post_warmup_t is None and opt_step_idx == 1:
                     post_warmup_t = time.perf_counter()
+                    if auto_prof_ep1:
+                        # Profile Steps 2..5 once (zero sync overhead after Step 5!)
+                        raw_model.profile_phases = True
+                        raw_model.phase_times.clear()
+                        raw_model.phase_counts.clear()
+                        prof.clear()
+                        prof_cnt.clear()
 
                 if is_sync_step and is_main and (
                     opt_step_idx in (1, 5) or opt_step_idx % log_interval == 0 or opt_step_idx == num_opt_steps
@@ -1935,7 +1932,7 @@ def train(
                         tot_t = max(1e-6, t_data_wait + t_compute)
                         timing_str = f"data_wait={100.0 * t_data_wait / tot_t:4.1f}% ({t_data_wait / max(1, micro_idx):.2f}s/mb)"
                         prof_part = ""
-                        if profile_on and prof:
+                        if (profile_on or (auto_prof_ep1 and opt_step_idx == 5)) and prof:
                             prof_str = " ".join(
                                 f"{k}={prof[k] / max(1, prof_cnt[k]):.2f}s"
                                 for k in ("h2d", "fwd", "loss", "g_gan", "bwd_nosync", "bwd_sync", "opt", "disc")
@@ -1950,6 +1947,8 @@ def train(
                                     if k in pt
                                 )
                                 prof_part += f" | fwd_parts[{fwd_parts}]"
+                            if auto_prof_ep1 and opt_step_idx == 5:
+                                raw_model.profile_phases = False
                         avg_l1 = running.get("l1", 0.0) / micro_idx
                         avg_lat = running.get("lat", 0.0) / micro_idx
                         avg_perc = running.get("perc", 0.0) / micro_idx
