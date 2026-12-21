@@ -308,16 +308,33 @@ def profile_parameters_and_weights(inferencer: Any) -> Dict[str, Any]:
     stage1_buckets = [
         ("UNet Pixel + Specialist LoRA-MoE", list(model.unet_pix_lora_params), "trainable_stage1"),
         ("UNet Stage-2 Detail LoRA (sem_branch)", list(model.unet_sem_lora_params), "trainable_stage1"),
-        ("Action-Gated SkipVAE Bridges", list(model.skip_vae.skip_bridge_parameters()), "trainable_stage1"),
-        ("VAE Decoder Detail LoRA", list(model.skip_vae.vae_sem_lora_params), "trainable_stage1"),
         (
-            "Action Overlay + Spatial Modulators",
+            "Action-Gated SkipVAE Bridges + Learned Fade",
+            list(model.skip_vae.skip_bridge_parameters()) + list(model.skip_vae.skip_fade_parameters()),
+            "trainable_stage1",
+        ),
+        (
+            "VAE Decoder LoRA (dec_fid + sem_branch)",
+            list(getattr(model.skip_vae, "vae_dec_pix_lora_params", [])) + list(model.skip_vae.vae_sem_lora_params),
+            "trainable_stage1",
+        ),
+        (
+            "Action Overlay + Spatial & DINOv2 Modulators",
             list(model.action_overlay.parameters()) + list(model.spatial_mod_params),
             "trainable_stage1",
         ),
         (
-            "Radiometric Tone Head + Velocity Scale",
-            list(model.pixel_refiner.pixel_stage_parameters()) + [model.velocity_scale],
+            "Radiometric Tone Head + Signal/Velocity Scales",
+            list(model.pixel_refiner.pixel_stage_parameters())
+            + [model.velocity_scale]
+            + [
+                p
+                for p in (
+                    getattr(model, "latent_in_log_scale", None),
+                    getattr(model, "latent_in_bias", None),
+                )
+                if p is not None
+            ],
             "trainable_stage1",
         ),
     ]
