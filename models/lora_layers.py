@@ -244,6 +244,18 @@ def _get_cached_resized_action_map(
     return a_local
 
 
+def _dynamo_disable(fn):
+    """Exclude O(1) Python dict route-cache lookups from TorchDynamo tracing/recompilation."""
+    compiler = getattr(torch, "compiler", None)
+    if compiler is not None and hasattr(compiler, "disable"):
+        return compiler.disable(fn)
+    dynamo = getattr(torch, "_dynamo", None)
+    if dynamo is not None and hasattr(dynamo, "disable"):
+        return dynamo.disable(fn)
+    return fn
+
+
+@_dynamo_disable
 def _compute_conv_expert_route(
     spatial_action_map: Optional[torch.Tensor],
     indices: Tuple[int, ...],
@@ -276,6 +288,7 @@ def _compute_conv_expert_route(
     return route
 
 
+@_dynamo_disable
 def _route_is_active(
     spatial_action_map: Optional[torch.Tensor],
     indices: Tuple[int, ...],
@@ -365,6 +378,7 @@ def _normalize_multi_expert_routes(routes: List[torch.Tensor]) -> List[torch.Ten
     return [r * gain for r in routes]
 
 
+@_dynamo_disable
 def _compute_linear_expert_route(
     spatial_action_map: Optional[torch.Tensor],
     indices: Tuple[int, ...],

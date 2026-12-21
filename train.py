@@ -1315,9 +1315,13 @@ def train(
 
         if bool(getattr(config, "USE_TORCH_COMPILE", False)) and device.type == "cuda" and hasattr(torch, "compile"):
             try:
-                raw_model.unet = torch.compile(raw_model.unet, mode="reduce-overhead", dynamic=False)
+                if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+                    cur_lim = int(getattr(torch._dynamo.config, "cache_size_limit", 8))
+                    torch._dynamo.config.cache_size_limit = max(64, cur_lim)
+                # Always use mode='default' (Triton kernel fusion without CUDAGraph buffer overwrites on grad_accum / 2-step)
+                raw_model.unet = torch.compile(raw_model.unet, mode="default")
                 if is_main:
-                    print("[Compile] Enabled torch.compile(mode='reduce-overhead') on SD-Turbo UNet.", flush=True)
+                    print("[Compile] Enabled torch.compile(mode='default', cache_limit>=64) on SD-Turbo UNet.", flush=True)
             except Exception as c_exc:
                 if is_main:
                     print(f"[Compile] Skipped torch.compile ({c_exc}).", flush=True)
@@ -2127,9 +2131,9 @@ def main():
     parser.add_argument(
         "--gpu-profile",
         type=str,
-        choices=["auto", "g4", "l4", "t4"],
+        choices=["auto", "g4", "a100", "l4", "t4"],
         default="auto",
-        help="Hardware preset for G4 (96GB Blackwell), L4 (24GB Ada), or T4 (15GB Turing)",
+        help="Hardware preset for G4/A100-80GB, A100-40GB, L4 (24GB Ada), or T4 (15GB Turing)",
     )
     parser.add_argument(
         "--amp-dtype",

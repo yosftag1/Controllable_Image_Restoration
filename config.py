@@ -288,7 +288,7 @@ class Config:
     LPIPS_FP16 = True
     CUDNN_BENCHMARK = True
     GRADIENT_CHECKPOINTING = True
-    AUTO_DISABLE_GRAD_CKPT_VRAM_GB = 40.0  # Auto-turns GRADIENT_CHECKPOINTING=False on 96 GB Blackwell G4 (-30% time)
+    AUTO_DISABLE_GRAD_CKPT_VRAM_GB = 38.0  # Auto-turns GRADIENT_CHECKPOINTING=False on A100-40GB (39.5 GiB) & 96 GB G4 (-35% time)
     USE_TORCH_COMPILE = False           # Enable via --compile on L4 / G4
     FUSED_ADAMW = True                  # Single-kernel multi-tensor fused AdamW on CUDA
     MULTI_GPU = True
@@ -445,11 +445,13 @@ class DebugConfig(Config):
 
 
 def apply_gpu_hardware_profile(config: Config, profile: str = "auto", vram_gb: float = 0.0, cc_major: int = 0) -> str:
-    """Tune batch size, grad accum, checkpointing, BF16, channels-last & workers for G4 (Blackwell), L4 (Ada), or T4."""
+    """Tune batch size, grad accum, checkpointing, BF16, channels-last & workers for G4, A100-40GB, L4, or T4."""
     prof = (profile or "auto").strip().lower()
     if prof == "auto":
         if vram_gb >= 60.0 or cc_major >= 10:
             prof = "g4"
+        elif vram_gb >= 38.0:
+            prof = "a100"
         elif vram_gb >= 20.0 or cc_major >= 8:
             prof = "l4"
         elif vram_gb > 0.0:
@@ -458,13 +460,22 @@ def apply_gpu_hardware_profile(config: Config, profile: str = "auto", vram_gb: f
             return "cpu/default"
 
     if prof == "g4":
-        # Google Cloud G4 (RTX PRO 6000 Blackwell 96 GB GDDR7): full 512px, zero GradCkpt, BF16, NHWC, batch=16
+        # Google Cloud G4 (RTX PRO 6000 Blackwell 96 GB) / A100-80GB / H100: 512px, zero GradCkpt, BF16, NHWC, batch=16
         config.AMP_DTYPE = "bf16"
         config.CHANNELS_LAST = True
         config.GRADIENT_CHECKPOINTING = False
         config.BATCH_SIZE = 16
         config.GRAD_ACCUM_STEPS = 1
         config.NUM_WORKERS = max(int(getattr(config, "NUM_WORKERS", 8)), 12)
+        config.FUSED_ADAMW = True
+    elif prof == "a100":
+        # NVIDIA A100-SXM4-40GB (39.5 GiB): 512px, zero GradCkpt (~35% faster!), BF16, NHWC, batch=8 x 2 accum = 16
+        config.AMP_DTYPE = "bf16"
+        config.CHANNELS_LAST = True
+        config.GRADIENT_CHECKPOINTING = False
+        config.BATCH_SIZE = 8
+        config.GRAD_ACCUM_STEPS = 2
+        config.NUM_WORKERS = max(int(getattr(config, "NUM_WORKERS", 8)), 8)
         config.FUSED_ADAMW = True
     elif prof == "l4":
         # NVIDIA L4 (Ada 24 GB GDDR6): 512px, BF16, NHWC, batch=4 x 4 accum = 16, UNet GradCkpt ON
