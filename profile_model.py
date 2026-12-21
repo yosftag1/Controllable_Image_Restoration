@@ -127,6 +127,9 @@ def get_system_hardware_info(device_str: str = "cuda") -> Dict[str, Any]:
             info["active_device"] = str(dev)
             info["gpu_name"] = str(props.name)
             info["gpu_vram_total_gb"] = round(float(props.total_memory) / (1024.0 ** 3), 2)
+        elif str(device_str).startswith("xla") or str(device_str).lower() == "tpu":
+            info["active_device"] = str(device_str)
+            info["gpu_name"] = "Google Cloud / Kaggle TPU (PyTorch/XLA BF16)"
     except ImportError:
         pass
     return info
@@ -410,6 +413,10 @@ def _sync_device(device_type: str) -> None:
 
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+    elif device_type == "xla":
+        from utils.xla_utils import xla_sync
+
+        xla_sync()
 
 
 def _measure_call(

@@ -93,11 +93,21 @@ def _is_compiling() -> bool:
     return False
 
 
+def _is_autocast_active(device_type: str) -> bool:
+    """True when torch.amp.autocast is active for `cuda`, `xla` (TPU), or `cpu`."""
+    if device_type in ("cuda", "xla", "cpu"):
+        try:
+            return bool(torch.is_autocast_enabled(device_type))
+        except TypeError:
+            pass
+    return bool(torch.is_autocast_enabled())
+
+
 def _resolve_device_key(
     device: Optional[torch.device] = None,
     tensor: Optional[torch.Tensor] = None,
 ) -> Optional[str]:
-    """Normalize a torch.device (e.g. 'cuda' -> 'cuda:0') so forward and autograd threads match."""
+    """Normalize a torch.device (e.g. 'cuda' -> 'cuda:0', 'xla:0') so forward and autograd threads match."""
     dev = device if device is not None else (tensor.device if tensor is not None else None)
     if dev is None:
         return None
@@ -106,6 +116,8 @@ def _resolve_device_key(
     if dev.type == "cuda":
         idx = torch.cuda.current_device() if dev.index is None else dev.index
         return f"cuda:{idx}"
+    if dev.type == "xla":
+        return f"xla:{dev.index}" if dev.index is not None else "xla"
     return dev.type
 
 
@@ -652,7 +664,7 @@ class _LoRABranch(nn.Module):
         nn.init.zeros_(self.up.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_in = x if torch.is_autocast_enabled() else x.to(self.down.weight.dtype)
+        x_in = x if _is_autocast_active(x.device.type) else x.to(self.down.weight.dtype)
         return self.up(self.down(x_in)) * self.scaling
 
 
@@ -778,7 +790,7 @@ def _fused_linear_lora(x: torch.Tensor, branches) -> torch.Tensor:
     else:
         w_down = torch.cat([b.down.weight for b, _ in branches], dim=0)
         w_up = torch.cat([b.up.weight for b, _ in branches], dim=1)
-    x_in = x if torch.is_autocast_enabled() else x.to(w_down.dtype)
+    x_in = x if _is_autocast_active(x.device.type) else x.to(w_down.dtype)
     h = F.linear(x_in, w_down)
     ranks = [b.rank for b, _ in branches]
     chunks = h.split(ranks, dim=-1)
@@ -799,7 +811,7 @@ def _fused_conv_lora(x: torch.Tensor, branches, target_hw) -> torch.Tensor:
     else:
         w_down = torch.cat([b.down.weight for b, _ in branches], dim=0)
         w_up = torch.cat([b.up.weight for b, _ in branches], dim=1)
-    x_in = x if torch.is_autocast_enabled() else x.to(w_down.dtype)
+    x_in = x if _is_autocast_active(x.device.type) else x.to(w_down.dtype)
     h = F.conv2d(x_in, w_down, None, d0.stride, d0.padding, d0.dilation)
     if h.shape[-2:] != tuple(target_hw):
         h = F.interpolate(h, size=target_hw, mode="bilinear", align_corners=False)
@@ -895,7 +907,11 @@ class DualLoRALinear(nn.Module):
         spatial_map: Optional[torch.Tensor],
         bundle: Optional[Dict] = None,
     ) -> torch.Tensor:
-        skip_zero_branches = (not (self.training and torch.is_grad_enabled())) and (not _is_compiling())
+        skip_zero_branches = (
+            (not (self.training and torch.is_grad_enabled()))
+            and (not _is_compiling())
+            and (x.device.type != "xla")
+        )
         delta = None
         allow_2d = not self.is_cross_kv
         if abs(lam_pix) >= 1e-6 and (self.shared_branch is not None or len(self.pix_experts) > 0):
@@ -964,7 +980,11 @@ class DualLoRALinear(nn.Module):
         if not _LORA_FUSED:
             return self._forward_unfused(x, out, lam_pix, lam_sem, spatial_map, bundle=bundle)
 
-        skip_zero_branches = (not (self.training and torch.is_grad_enabled())) and (not _is_compiling())
+        skip_zero_branches = (
+            (not (self.training and torch.is_grad_enabled()))
+            and (not _is_compiling())
+            and (x.device.type != "xla")
+        )
         allow_2d = not self.is_cross_kv
         lp_scale = (
             bundle["lam_pix_t"]
@@ -1007,7 +1027,7 @@ class DualLoRALinear(nn.Module):
         else:
             w_down = torch.cat([b.down.weight for b in active_branches], dim=0)
             w_up = torch.cat([b.up.weight for b in active_branches], dim=1)
-        x_in = x if torch.is_autocast_enabled() else x.to(w_down.dtype)
+        x_in = x if _is_autocast_active(x.device.type) else x.to(w_down.dtype)
         h = F.linear(x_in, w_down)
 
         sig = tuple(sig_list)
@@ -1134,7 +1154,11 @@ class DualLoRAConv2d(nn.Module):
         spatial_map: Optional[torch.Tensor],
         bundle: Optional[Dict] = None,
     ) -> torch.Tensor:
-        skip_zero_branches = (not (self.training and torch.is_grad_enabled())) and (not _is_compiling())
+        skip_zero_branches = (
+            (not (self.training and torch.is_grad_enabled()))
+            and (not _is_compiling())
+            and (x.device.type != "xla")
+        )
         target_hw = (out.shape[-2], out.shape[-1])
         bsz = out.shape[0]
         delta = None
@@ -1197,7 +1221,11 @@ class DualLoRAConv2d(nn.Module):
         if not _LORA_FUSED:
             return self._forward_unfused(x, out, lam_pix, lam_sem, spatial_map, bundle=bundle)
 
-        skip_zero_branches = (not (self.training and torch.is_grad_enabled())) and (not _is_compiling())
+        skip_zero_branches = (
+            (not (self.training and torch.is_grad_enabled()))
+            and (not _is_compiling())
+            and (x.device.type != "xla")
+        )
         target_hw = (out.shape[-2], out.shape[-1])
         bsz = out.shape[0]
         lp_scale = (
@@ -1242,7 +1270,7 @@ class DualLoRAConv2d(nn.Module):
         else:
             w_down = torch.cat([b.down.weight for b in active_branches], dim=0)
             w_up = torch.cat([b.up.weight for b in active_branches], dim=1)
-        x_in = x if torch.is_autocast_enabled() else x.to(w_down.dtype)
+        x_in = x if _is_autocast_active(x.device.type) else x.to(w_down.dtype)
         h = F.conv2d(x_in, w_down, None, d0.stride, d0.padding, d0.dilation)
         if h.shape[-2:] != target_hw:
             h = F.interpolate(h, size=target_hw, mode="bilinear", align_corners=False)

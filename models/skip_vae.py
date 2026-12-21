@@ -107,7 +107,8 @@ class _DiscrepancyCFWSkipBridge(nn.Module):
         self.enc_norm = nn.GroupNorm(num_groups=enc_groups, num_channels=enc_channels, affine=False)
         self.dec_norm = nn.GroupNorm(num_groups=dec_groups, num_channels=dec_channels, affine=False)
 
-        mid_ch = min(96, max(32, min(enc_channels, dec_channels) // 2))
+        # Lean high-res mid_ch (32 at 512px, 64 at 256px/128px/64px) cuts 512px bridge HBM bandwidth by ~2x
+        mid_ch = min(64, max(24, min(enc_channels, dec_channels) // 4))
         self.enc_proj = nn.Conv2d(enc_channels, mid_ch, kernel_size=1, bias=False)
         self.dec_proj = nn.Conv2d(dec_channels, mid_ch, kernel_size=1, bias=False)
 
@@ -150,32 +151,56 @@ class _DiscrepancyCFWSkipBridge(nn.Module):
         detail_scale: float = 0.0,
     ) -> torch.Tensor:
         target_hw = dec_feat.shape[-2:]
-        if enc_skip.shape[-2:] != target_hw:
-            enc_skip_f = F.interpolate(enc_skip.float(), size=target_hw, mode="bilinear", align_corners=False)
+        dev_type = dec_feat.device.type
+        if dev_type in ("cuda", "xla", "cpu"):
+            try:
+                ac_on = bool(torch.is_autocast_enabled(dev_type))
+            except TypeError:
+                ac_on = bool(torch.is_autocast_enabled())
         else:
-            enc_skip_f = enc_skip.float()
+            ac_on = bool(torch.is_autocast_enabled())
+        if ac_on and dev_type == "xla":
+            use_bf16 = True
+        elif ac_on:
+            ac_dt = (
+                torch.get_autocast_dtype(dev_type)
+                if hasattr(torch, "get_autocast_dtype")
+                else dec_feat.dtype
+            )
+            use_bf16 = ac_dt == torch.bfloat16
+        else:
+            use_bf16 = False
+        # Stay in native BF16 under CUDA/XLA BF16 autocast (cuts 512x512 HBM traffic 2x vs forced FP32)
+        work_dt = torch.bfloat16 if use_bf16 else torch.float32
+
+        if enc_skip.shape[-2:] != target_hw:
+            enc_skip_w = F.interpolate(enc_skip.to(work_dt), size=target_hw, mode="bilinear", align_corners=False)
+        else:
+            enc_skip_w = enc_skip.to(work_dt)
 
         if action_map.shape[-2:] != target_hw:
-            a_local = F.interpolate(action_map.float(), size=target_hw, mode="area")
+            a_local = F.interpolate(action_map.to(work_dt), size=target_hw, mode="area")
         else:
-            a_local = action_map.float()
+            a_local = action_map.to(work_dt)
 
-        enc_p = self.enc_proj(self.enc_norm(enc_skip_f))
+        enc_p = self.enc_proj(self.enc_norm(enc_skip_w))
         c_gamma, c_beta = self.act_clean_mlp(a_local).chunk(2, dim=1)
         h_enc = F.silu(enc_p * (1.0 + 0.5 * torch.tanh(c_gamma)) + c_beta)
         h_enc = h_enc + self.clean_pw(F.silu(self.clean_dw(h_enc)))
 
-        h_dec = F.silu(self.dec_proj(self.dec_norm(dec_feat.float())))
+        h_dec = F.silu(self.dec_proj(self.dec_norm(dec_feat.to(work_dt))))
         discrepancy = (h_enc - h_dec).abs()
         d_chan = torch.full(
             (dec_feat.shape[0], 1, target_hw[0], target_hw[1]),
             float(detail_scale),
             device=dec_feat.device,
-            dtype=torch.float32,
+            dtype=h_enc.dtype,
         )
 
-        gate = torch.sigmoid(self.gate_net(torch.cat([h_enc, h_dec, discrepancy, a_local, d_chan], dim=1)))
-        bridge = self.zero_proj(gate * h_enc) * keep_mask.to(dtype=torch.float32, device=dec_feat.device)
+        gate = torch.sigmoid(
+            self.gate_net(torch.cat([h_enc, h_dec, discrepancy, a_local.to(h_enc.dtype), d_chan], dim=1))
+        )
+        bridge = self.zero_proj(gate * h_enc) * keep_mask.to(dtype=h_enc.dtype, device=dec_feat.device)
         return dec_feat + bridge.to(dec_feat.dtype)
 
 
@@ -446,11 +471,13 @@ class SkipConnectedVAE(nn.Module):
             has_resnets = num_down > 0 and hasattr(enc.down_blocks[0], "resnets")
             if has_resnets:
                 # diffusers AutoencoderKL: tap pre-downsample features at [1x, 1/2x, 1/4x, 1/8x]
+                # Only checkpoint high-res stages (1x & 1/2x); 1/4x & 1/8x are tiny in VRAM so skipping recompute is free speed
                 for idx, down_block in enumerate(enc.down_blocks):
+                    ckpt_blk = use_ckpt and (idx <= 1)
                     for resnet in down_block.resnets:
                         h = (
                             grad_checkpoint(_run_vae_resnet, resnet, h, use_reentrant=False)
-                            if use_ckpt
+                            if ckpt_blk
                             else _run_vae_resnet(resnet, h)
                         )
                     if collect_skips and idx < 4:
@@ -460,7 +487,7 @@ class SkipConnectedVAE(nn.Module):
                         for downsampler in downsamplers:
                             h = (
                                 grad_checkpoint(downsampler, h, use_reentrant=False)
-                                if use_ckpt
+                                if ckpt_blk
                                 else downsampler(h)
                             )
             else:
@@ -550,16 +577,18 @@ class SkipConnectedVAE(nn.Module):
         h = dec.conv_in(h)
         if use_ckpt and not h.requires_grad:
             h = h.requires_grad_(True)
-        h = grad_checkpoint(dec.mid_block, h, use_reentrant=False) if use_ckpt else dec.mid_block(h)
+        # dec.mid_block & up_blocks[0..1] (64px / 128px) are tiny in VRAM; only checkpoint high-res 256px/512px stages!
+        h = dec.mid_block(h)
 
         detail_env = min(1.0, max(0.0, float(detail_scale)))
         preserve_env = min(1.0, max(0.0, float(skip_preserve)))
         skip_indices = self.skip_order
         for idx, up_block in enumerate(dec.up_blocks):
+            ckpt_lvl = use_ckpt and (idx >= max(0, len(dec.up_blocks) - 2))
             if idx < self.num_skip_levels and len(enc_skips) > skip_indices[idx]:
                 s_idx = skip_indices[idx]
                 enc_skip = enc_skips[s_idx]
-                if release_skips and not use_ckpt:
+                if release_skips and not ckpt_lvl:
                     enc_skips[s_idx] = None
                 if enc_skip is not None:
                     if (1.0 - preserve_env) > 1e-4 and self.destructive_action_indices.numel() > 0:
@@ -587,11 +616,11 @@ class SkipConnectedVAE(nn.Module):
                             detail_env,
                             use_reentrant=False,
                         )
-                        if use_ckpt
+                        if ckpt_lvl
                         else self.up_skip_bridges[idx](h, enc_skip, action_map, eff_keep, detail_env)
                     )
                     del enc_skip
-            h = _run_vae_up_block(up_block, h, use_ckpt)
+            h = _run_vae_up_block(up_block, h, ckpt_lvl)
 
         h = dec.conv_norm_out(h)
         h = dec.conv_act(h)

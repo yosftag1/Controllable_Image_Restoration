@@ -411,6 +411,8 @@ def _format_ckpt_banner(inferencer: ControllableInferencer) -> str:
         dev_str = "Hugging Face ZeroGPU (On-Demand CUDA)"
     elif inferencer.device.type == "cuda" and torch.cuda.is_available():
         dev_str = f"{torch.cuda.get_device_name(inferencer.device)} ({inferencer.device})"
+    elif inferencer.device.type == "xla":
+        dev_str = f"XLA TPU BF16 ({inferencer.device})"
     corr_str = (
         f"Loaded ({', '.join(inferencer.refiner.feature_corrector.target_keys)})"
         if getattr(inferencer, "refiner", None) is not None and inferencer.refiner.feature_corrector is not None

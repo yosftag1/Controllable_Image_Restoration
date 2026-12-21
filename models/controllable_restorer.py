@@ -975,14 +975,23 @@ class ControllableRestorer(nn.Module):
         return n_cast
 
     def apply_channels_last(self) -> None:
-        """Convert UNet + VAE 4D weights to NHWC so cuDNN picks channels-last Tensor-Core kernels."""
+        """Convert UNet 4D weights to NHWC (leaves SkipVAE in contiguous NCHW where GroupNorm is 22-50% faster)."""
         self.unet.to(memory_format=torch.channels_last)
-        self.skip_vae.to(memory_format=torch.channels_last)
 
     def optimize_for_cuda(self, config=None) -> str:
-        """Apply configured CUDA speed-ups (BF16/FP16 frozen base + NHWC channels-last on Ada/Blackwell)."""
+        """Apply accelerator speed-ups (BF16/FP16 frozen base on CUDA & XLA TPU + optional NHWC)."""
         cfg = config if config is not None else self.config
         dev = next(self.parameters()).device
+        if dev.type == "xla":
+            tags = []
+            if bool(getattr(cfg, "USE_AMP", True)) and bool(getattr(cfg, "FP16_FROZEN_BASE", True)):
+                n = self.cast_frozen_base_to_half(
+                    include_vae=True,
+                    dtype=torch.bfloat16,
+                    include_semantic=True,
+                )
+                tags.append(f"tpu_bf16_frozen_base={n / 1e6:.0f}M")
+            return ", ".join(tags) if tags else "xla_default"
         if dev.type != "cuda":
             return "cpu (no-op)"
         cc_major = 0
@@ -1334,6 +1343,7 @@ class ControllableRestorer(nn.Module):
             len(t_list) == 1
             and two_step_prob > 0.0
             and self.training
+            and src_01.device.type != "xla"
             and self.motion_action_idx >= 0
             and random.random() < two_step_prob
             and float(action_map[:, self.motion_action_idx].abs().max().item()) >= 0.45
@@ -1508,7 +1518,7 @@ class ControllableRestorer(nn.Module):
         _, _, h, w = src_01.shape
         action_map = self.action_overlay.ensure_spatial_map(action_input, h, w)
 
-        if float(action_map.abs().max().item()) <= 1e-5:
+        if action_map.device.type != "xla" and float(action_map.abs().max().item()) <= 1e-5:
             if return_trajectory:
                 return src_01.clone(), [src_01.clone() for _ in range(max(1, int(steps)) + 1)]
             return src_01.clone()
@@ -1818,7 +1828,7 @@ class ControllableRestorer(nn.Module):
             tile_overlap = int(tile_overlap)
 
         _, _, h, w = src_01.shape
-        if float(action_input.abs().max().item()) <= 1e-5:
+        if action_input.device.type != "xla" and float(action_input.abs().max().item()) <= 1e-5:
             if return_trajectory:
                 return src_01.clone(), [src_01.clone() for _ in range(steps + 1)]
             return src_01.clone()

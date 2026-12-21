@@ -30,10 +30,13 @@ from utils.semantic_mask import (
     parse_action_spec,
     render_mask_overlay_preview,
 )
+from utils.xla_utils import amp_autocast, empty_device_cache, resolve_accelerator_device, xla_sync
 
 
 def _resolve_inference_amp_dtype(config: Config, device: torch.device) -> torch.dtype:
-    """Resolve BF16 on Ada L4 / Blackwell G4 (`sm_80+`) or FP16 on older CUDA GPUs."""
+    """Resolve BF16 on TPU/Ada L4/Blackwell G4 (`sm_80+`) or FP16 on older CUDA GPUs."""
+    if device.type == "xla":
+        return torch.bfloat16
     if device.type != "cuda":
         return torch.float32
     raw = str(getattr(config, "AMP_DTYPE", "auto") or "auto").strip().lower()
@@ -85,14 +88,12 @@ class ControllableInferencer:
         sys.last_value = None
         gc.collect()
         is_zerogpu = bool(os.environ.get("SPACES_ZERO_GPU"))
-        req_dev = str(device or "cuda").lower()
+        req_dev = str(device or "auto").lower()
         if req_dev == "cpu" or is_zerogpu:
             self.device = torch.device("cpu")
-        elif torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            self.device = torch.device(device)
         else:
-            self.device = torch.device("cpu")
+            self.device = resolve_accelerator_device(req_dev)
+            empty_device_cache(self.device)
         self.config = config or Config()
 
         self.checkpoint_path: Optional[str] = None
@@ -129,23 +130,21 @@ class ControllableInferencer:
             self.load_feature_corrector(feature_corrector_path)
 
     def _optimize_cuda(self) -> None:
-        """FP16 frozen UNet/VAE weights (+ optional channels-last) and cuDNN autotune on CUDA."""
-        if self.device.type != "cuda":
+        """Cast frozen UNet/VAE/DINOv2 weights to active AMP dtype (BF16 on TPU/A100/L4/G4, FP16 on T4)."""
+        if self.device.type not in ("cuda", "xla"):
             return
-        torch.backends.cudnn.benchmark = bool(getattr(self.config, "CUDNN_BENCHMARK", True))
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        if self.device.type == "cuda":
+            torch.backends.cudnn.benchmark = bool(getattr(self.config, "CUDNN_BENCHMARK", True))
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         if self.config.USE_AMP:
             tag = self.model.optimize_for_cuda(self.config)
-            print(f"[Inference] CUDA optimizations: {tag}", flush=True)
+            lbl = "TPU/XLA" if self.device.type == "xla" else "CUDA"
+            print(f"[Inference] {lbl} optimizations: {tag}", flush=True)
 
     def ensure_device(self, target_device: str = "cuda") -> torch.device:
-        """Move model and optional feature corrector onto `target_device` (used inside ZeroGPU workers)."""
-        req = torch.device(
-            target_device
-            if (str(target_device).lower().startswith("cuda") and torch.cuda.is_available())
-            else "cpu"
-        )
+        """Move model and optional feature corrector onto `target_device` (CUDA, XLA TPU, or CPU)."""
+        req = resolve_accelerator_device(target_device)
         if self.device != req:
             self.device = req
             self.model = self.model.to(self.device)
@@ -423,7 +422,7 @@ class ControllableInferencer:
         ):
             eff_tile = max(eff_tile, 768)
             eff_overlap = max(eff_overlap, 128)
-        use_amp = (self.device.type == "cuda") and self.config.USE_AMP
+        use_amp = (self.device.type in ("cuda", "xla")) and self.config.USE_AMP
         amp_dtype = _resolve_inference_amp_dtype(self.config, self.device)
 
         target_h, target_w = image_rgb_u8.shape[:2]
@@ -485,7 +484,7 @@ class ControllableInferencer:
                         mask_2d=pre_mask,
                         device=self.device,
                     )
-                with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+                with amp_autocast(self.device, enabled=use_amp, dtype=amp_dtype):
                     pre_out_t = self.model.sample(
                         src_01=pre_src_t,
                         action_input=pre_overlay,
@@ -498,6 +497,8 @@ class ControllableInferencer:
                         step_mode="legacy",
                         skip_preserve=0.0,
                     )
+                if self.device.type == "xla":
+                    xla_sync()
                 image_rgb_u8 = np.clip(
                     np.round(pre_out_t[0].permute(1, 2, 0).cpu().numpy() * 255.0), 0.0, 255.0
                 ).astype(np.uint8)
@@ -567,7 +568,7 @@ class ControllableInferencer:
             pred_t = src_t
             traj_tensors = [src_t] if return_trajectory else None
         else:
-            with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+            with amp_autocast(self.device, enabled=use_amp, dtype=amp_dtype):
                 out = self.model.sample(
                     src_01=src_t,
                     action_input=overlay,
@@ -600,7 +601,7 @@ class ControllableInferencer:
                     if resolved_mask is not None
                     else None
                 )
-                with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+                with amp_autocast(self.device, enabled=use_amp, dtype=amp_dtype):
                     pred_t = self.refiner.refine(
                         restored_01=pred_t,
                         strength=gated_gen_strength,
@@ -626,6 +627,8 @@ class ControllableInferencer:
                 if return_trajectory and traj_tensors is not None:
                     traj_tensors = list(traj_tensors) + [pred_t]
 
+        if self.device.type == "xla":
+            xla_sync()
         if return_trajectory and traj_tensors is not None:
             traj_u8 = [
                 np.clip(np.round(frame[0].permute(1, 2, 0).cpu().numpy() * 255.0), 0.0, 255.0).astype(np.uint8)
@@ -858,6 +861,7 @@ def main():
     parser.add_argument("--benchmark-size", type=int, default=512, help="Max side in px for benchmark panels (default: 512)")
     parser.add_argument("--benchmark-seed", type=int, default=1234, help="Deterministic seed for synthetic benchmark")
     parser.add_argument("--save-trajectory", action="store_true", help="Save intermediate frames")
+    parser.add_argument("--device", type=str, default="auto", help="Device: auto, cuda, tpu, xla, or cpu")
     parser.add_argument("--mock", action="store_true", help="Run with offline mock_tiny backbones")
     args = parser.parse_args()
 
@@ -873,6 +877,7 @@ def main():
     inferencer = ControllableInferencer(
         checkpoint_path=args.model,
         config=cfg,
+        device=args.device,
         feature_corrector_path=args.feature_corrector,
     )
 

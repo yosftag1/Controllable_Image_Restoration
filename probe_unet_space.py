@@ -35,8 +35,9 @@ from config import Config, DebugConfig
 from data.selective_dataset import create_controllable_dataset
 from models.controllable_restorer import ControllableRestorer, _spatial_action_context
 from models.lora_layers import generator_lora_context, infer_module_dtype
-from train import cast_frozen_base_to_fp16, set_seed
+from train import resolve_amp_dtype, set_seed
 from utils.semantic_mask import parse_action_spec
+from utils.xla_utils import amp_autocast, resolve_accelerator_device, xla_sync
 
 
 def _hf_energy(feat: torch.Tensor) -> float:
@@ -105,8 +106,9 @@ def run_probe(args) -> dict:
         cfg.PATCH_SIZE = max(64, (int(args.patch_size) // 8) * 8)
 
     set_seed(cfg.SEED)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = (device.type == "cuda") and bool(cfg.USE_AMP)
+    device = resolve_accelerator_device(getattr(args, "device", "auto"))
+    use_amp = (device.type in ("cuda", "xla")) and bool(cfg.USE_AMP)
+    amp_dtype = resolve_amp_dtype(cfg, device)
 
     ckpt_state = None
     if args.model and os.path.isfile(args.model):
@@ -125,7 +127,7 @@ def run_probe(args) -> dict:
     if ckpt_state is not None:
         model.load_trainable_state_dict(ckpt_state)
     if use_amp:
-        cast_frozen_base_to_fp16(model)
+        model.optimize_for_cuda(cfg)
     model.eval()
 
     ds = create_controllable_dataset(cfg, is_train=False, align_only=True, verbose=True)
@@ -154,7 +156,7 @@ def run_probe(args) -> dict:
         deg = batch["source"].to(device)
 
         if ckpt_state is not None:
-            with torch.amp.autocast("cuda", enabled=use_amp):
+            with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
                 rest = model.sample(
                     src_01=deg,
                     action_input=all_act,
@@ -162,6 +164,8 @@ def run_probe(args) -> dict:
                     fidelity_scale=1.0,
                     detail_scale=float(args.detail_scale),
                 )
+            if device.type == "xla":
+                xla_sync()
         else:
             rest = deg
 
@@ -272,6 +276,7 @@ def main():
     parser.add_argument("--timesteps", type=str, default="249,499,749")
     parser.add_argument("--detail-scale", type=float, default=0.5)
     parser.add_argument("--output", type=str, default="./outputs/unet_space_probe.json")
+    parser.add_argument("--device", type=str, default="auto", help="Device: auto, cuda, tpu, xla, or cpu")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--mock", action="store_true")
     args = parser.parse_args()

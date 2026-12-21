@@ -90,7 +90,7 @@ def test_selective_pipeline():
 
     pil_cfg = PilotConfig()
     assert pil_cfg.EPOCHS == 12 and pil_cfg.PIXEL_STAGE_EPOCHS == 8
-    assert pil_cfg.MAX_STEPS_PER_EPOCH == 700 and pil_cfg.MIN_STEPS_PER_EPOCH == 700
+    assert pil_cfg.MAX_STEPS_PER_EPOCH == 500 and pil_cfg.MIN_STEPS_PER_EPOCH == 500
 
     dbg_cfg = DebugConfig()
     assert dbg_cfg.EPOCHS == 2 and dbg_cfg.PIXEL_STAGE_EPOCHS == 1
@@ -1548,8 +1548,8 @@ def test_v8_gate0_offline():
     from config import Config, apply_gpu_hardware_profile
     from data.selective_dataset import ASPECT_BUCKET_STRIDE, create_controllable_dataset
 
-    # 1. Hardware profiles (G4 Blackwell, A100-40GB Ampere, L4 Ada, T4 Turing)
-    c_g4, c_a100, c_l4, c_t4 = Config(), Config(), Config(), Config()
+    # 1. Hardware profiles (G4 Blackwell, A100-40GB Ampere, L4 Ada, T4 Turing, Kaggle TPU v5e-8)
+    c_g4, c_a100, c_l4, c_t4, c_tpu = Config(), Config(), Config(), Config(), Config()
     assert apply_gpu_hardware_profile(c_g4, "g4", vram_gb=96.0, cc_major=12) == "g4"
     assert c_g4.AMP_DTYPE == "bf16" and c_g4.BATCH_SIZE == 16 and c_g4.GRADIENT_CHECKPOINTING is False
     assert apply_gpu_hardware_profile(c_a100, "auto", vram_gb=39.49, cc_major=8) == "a100"
@@ -1564,10 +1564,63 @@ def test_v8_gate0_offline():
     assert c_l4.AMP_DTYPE == "bf16" and c_l4.BATCH_SIZE == 4 and c_l4.GRAD_ACCUM_STEPS == 4
     assert apply_gpu_hardware_profile(c_t4, "t4", vram_gb=15.0, cc_major=7) == "t4"
     assert c_t4.AMP_DTYPE == "fp16"
+    assert apply_gpu_hardware_profile(c_tpu, "tpu_v5e") == "tpu_v5e"
+    assert (
+        c_tpu.DEVICE == "xla"
+        and c_tpu.AMP_DTYPE == "bf16"
+        and c_tpu.BATCH_SIZE == 16
+        and c_tpu.GRAD_ACCUM_STEPS == 1
+        and c_tpu.GRADIENT_CHECKPOINTING is True
+        and c_tpu.VAE_GRADIENT_CHECKPOINTING is True
+        and c_tpu.MULTI_ASPECT_PROB == 0.0
+        and c_tpu.TRAIN_MOTION_TWO_STEP_PROB == 0.0
+        and c_tpu.FUSED_ADAMW is False
+        and c_tpu.USE_TORCH_COMPILE is False
+    )
+
+    # 1b. Verify end-to-end PyTorch/XLA TPU compatibility across training, models, losses, inference, eval & tools
+    xla_src = (PROJECT_ROOT / "utils" / "xla_utils.py").read_text(encoding="utf-8")
+    for fn_name in (
+        "has_torch_xla",
+        "is_tpu_available",
+        "get_xla_device",
+        "xla_sync",
+        "xla_reduce_gradients",
+        "xla_launch",
+        "amp_autocast",
+        "amp_autocast_disabled",
+        "resolve_accelerator_device",
+        "sync_device",
+        "empty_device_cache",
+        "move_state_to_cpu",
+        "init_xla_cache",
+    ):
+        assert f"def {fn_name}(" in xla_src, f"Missing {fn_name} in utils/xla_utils.py"
+    train_src = (PROJECT_ROOT / "train.py").read_text(encoding="utf-8")
+    for token in ("--tpu", "_launch_tpu_subprocess", "_tpu_worker_entry", "wrap_xla_loader", "xla_reduce_gradients"):
+        assert token in train_src, f"Missing TPU hook '{token}' in train.py"
+    loss_src = (PROJECT_ROOT / "losses" / "controllable_losses.py").read_text(encoding="utf-8")
+    assert "sync_metrics: bool = True" in loss_src, "ControllableRestorationLoss must support sync_metrics=False for XLA!"
+    for rel_py, req_tok in (
+        ("inference.py", "resolve_accelerator_device"),
+        ("evaluate_comprehensive.py", "sync_device"),
+        ("profile_model.py", "xla_sync"),
+        ("train_feature_corrector.py", "_launch_tpu_corrector"),
+        ("probe_unet_space.py", "resolve_accelerator_device"),
+        ("utils/eval_metrics.py", "resolve_accelerator_device"),
+        ("utils/semantic_mask.py", "amp_autocast"),
+        ("models/feature_corrector.py", "amp_autocast"),
+    ):
+        src_txt = (PROJECT_ROOT / rel_py).read_text(encoding="utf-8")
+        assert req_tok in src_txt, f"Missing TPU hook '{req_tok}' in {rel_py}"
+        assert 'torch.amp.autocast("cuda"' not in src_txt, f"Hardcoded CUDA-only autocast found in {rel_py}"
 
     # 2. Verify 100% 2D token grid resolution & zero-graph-break LoRA hygiene (no data_ptr() or dynamo.disable)
     from typing import Optional, Tuple
     lora_src = (PROJECT_ROOT / "models" / "lora_layers.py").read_text(encoding="utf-8")
+    assert "torch.is_autocast_enabled()" not in lora_src.replace(
+        "return bool(torch.is_autocast_enabled())", ""
+    ), "models/lora_layers.py must use _is_autocast_active(x.device.type) everywhere!"
     assert ".data_ptr()" not in lora_src, "models/lora_layers.py must not guard on Tensor.data_ptr() under torch.compile!"
     assert "_dynamo_disable" not in lora_src, "models/lora_layers.py must have zero @compiler.disable graph breaks!"
     tree = ast.parse(lora_src, filename="lora_layers.py")

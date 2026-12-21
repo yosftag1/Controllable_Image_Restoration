@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchvision.models as models
+from utils.xla_utils import amp_autocast, amp_autocast_disabled
 
 
 class MultiLayerVGGPerceptual(nn.Module):
@@ -125,13 +126,22 @@ class MultiLayerVGGPerceptual(nn.Module):
     ) -> torch.Tensor:
         # Always full-res un-blurred RGB (never pre-blurring Stage-1 perceptual features!)
         dev_type = pred_01.device.type
-        ac_on = torch.is_autocast_enabled(dev_type) if dev_type in ("cuda", "cpu") else torch.is_autocast_enabled()
-        ac_dt = (
-            torch.get_autocast_dtype(dev_type)
-            if hasattr(torch, "get_autocast_dtype")
-            else torch.get_autocast_gpu_dtype()
-        )
-        use_bf16 = (pred_01.dtype == torch.bfloat16) or bool(ac_on and ac_dt == torch.bfloat16)
+        if dev_type in ("cuda", "xla", "cpu"):
+            try:
+                ac_on = bool(torch.is_autocast_enabled(dev_type))
+            except TypeError:
+                ac_on = bool(torch.is_autocast_enabled())
+        else:
+            ac_on = bool(torch.is_autocast_enabled())
+        if ac_on and dev_type == "xla":
+            use_bf16 = True
+        else:
+            ac_dt = (
+                torch.get_autocast_dtype(dev_type)
+                if hasattr(torch, "get_autocast_dtype")
+                else torch.get_autocast_gpu_dtype()
+            )
+            use_bf16 = (pred_01.dtype == torch.bfloat16) or bool(ac_on and ac_dt == torch.bfloat16)
         in_dtype = torch.bfloat16 if use_bf16 else torch.float32
         mean = self.mean.to(device=pred_01.device, dtype=in_dtype)
         std = self.std.to(device=pred_01.device, dtype=in_dtype)
@@ -315,7 +325,7 @@ class DINOv2FeatureDiscriminator(nn.Module):
         outs: List[torch.Tensor] = []
         for idx, head in enumerate(self.heads):
             g = grids[min(idx, len(grids) - 1)]
-            with torch.amp.autocast(device_type=g.device.type, enabled=False):
+            with amp_autocast_disabled(g.device):
                 outs.append(head(g.float()))
         return outs
 
@@ -355,10 +365,9 @@ class DINOv2FeatureDiscriminator(nn.Module):
         for logits in logits_list:
             m = self._combine_masks(logits.shape[-2:], detail_mask, clean_sample_mask, bsz, logits.device)
             m_sum = m.sum()
-            if float(m_sum.item()) > 1e-4:
-                total = total + (-(logits * m).sum() / m_sum.clamp(min=1.0))
-            else:
-                total = total + (logits * 0.0).mean()
+            has_m = (m_sum > 1e-4).to(logits.dtype)
+            term = -(logits * m).sum() / m_sum.clamp(min=1.0)
+            total = total + term * has_m + (logits * 0.0).mean() * (1.0 - has_m)
         return total / float(len(logits_list))
 
     @classmethod
@@ -386,15 +395,14 @@ class DINOv2FeatureDiscriminator(nn.Module):
             d_real, d_fake = cat_logits.chunk(2, dim=0)
             m = cls._combine_masks(d_real.shape[-2:], detail_mask, clean_sample_mask, bsz, d_real.device)
             m_sum = m.sum()
-            if float(m_sum.item()) > 1e-4:
-                loss_real = (F.relu(1.0 - d_real) * m).sum() / m_sum.clamp(min=1.0)
-                loss_fake = (F.relu(1.0 + d_fake) * m).sum() / m_sum.clamp(min=1.0)
-                loss_d_total = loss_d_total + 0.5 * (loss_real + loss_fake)
-            else:
-                # Zero-weight touch keeps all DDP discriminator heads synchronized without corrupting weights!
-                loss_d_total = loss_d_total + (d_real * 0.0 + d_fake * 0.0).mean()
-            real_mean_acc += float(d_real.detach().mean().item())
-            fake_mean_acc += float(d_fake.detach().mean().item())
+            has_m = (m_sum > 1e-4).to(d_real.dtype)
+            loss_real = (F.relu(1.0 - d_real) * m).sum() / m_sum.clamp(min=1.0)
+            loss_fake = (F.relu(1.0 + d_fake) * m).sum() / m_sum.clamp(min=1.0)
+            zero_touch = (d_real * 0.0 + d_fake * 0.0).mean()
+            loss_d_total = loss_d_total + 0.5 * (loss_real + loss_fake) * has_m + zero_touch * (1.0 - has_m)
+            if d_real.device.type != "xla":
+                real_mean_acc += float(d_real.detach().mean().item())
+                fake_mean_acc += float(d_fake.detach().mean().item())
 
         n_sc = float(len(cat_logits_list))
         return loss_d_total / n_sc, real_mean_acc / n_sc, fake_mean_acc / n_sc
@@ -424,13 +432,22 @@ class UNetPixelDiscriminatorSN(nn.Module):
 
     def forward(self, x_01: torch.Tensor) -> torch.Tensor:
         dev_type = x_01.device.type
-        ac_on = torch.is_autocast_enabled(dev_type) if dev_type in ("cuda", "cpu") else torch.is_autocast_enabled()
-        ac_dt = (
-            torch.get_autocast_dtype(dev_type)
-            if hasattr(torch, "get_autocast_dtype")
-            else torch.get_autocast_gpu_dtype()
-        )
-        use_bf16 = bool(ac_on and ac_dt == torch.bfloat16)
+        if dev_type in ("cuda", "xla", "cpu"):
+            try:
+                ac_on = bool(torch.is_autocast_enabled(dev_type))
+            except TypeError:
+                ac_on = bool(torch.is_autocast_enabled())
+        else:
+            ac_on = bool(torch.is_autocast_enabled())
+        if ac_on and dev_type == "xla":
+            use_bf16 = True
+        else:
+            ac_dt = (
+                torch.get_autocast_dtype(dev_type)
+                if hasattr(torch, "get_autocast_dtype")
+                else torch.get_autocast_gpu_dtype()
+            )
+            use_bf16 = bool(ac_on and ac_dt == torch.bfloat16)
         with torch.amp.autocast(device_type=dev_type, enabled=use_bf16, dtype=torch.bfloat16):
             x = (x_01.to(torch.bfloat16) if use_bf16 else x_01.float()) * 2.0 - 1.0
             x0 = F.leaky_relu(self.conv0(x), 0.2)
@@ -470,9 +487,9 @@ class UNetPixelDiscriminatorSN(nn.Module):
             logits.shape[-2:], detail_mask, clean_sample_mask, bsz, logits.device
         )
         m_sum = m.sum()
-        if float(m_sum.item()) > 1e-4:
-            return -(logits * m).sum() / m_sum.clamp(min=1.0)
-        return (logits * 0.0).mean()
+        has_m = (m_sum > 1e-4).to(logits.dtype)
+        loss_val = -(logits * m).sum() / m_sum.clamp(min=1.0)
+        return loss_val * has_m + (logits * 0.0).mean() * (1.0 - has_m)
 
     @classmethod
     def compute_d_loss_with_module(
@@ -483,7 +500,7 @@ class UNetPixelDiscriminatorSN(nn.Module):
         detail_mask: Optional[torch.Tensor] = None,
         clean_sample_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, float, float]:
-        """Single-pass DDP-safe Hinge D loss at full resolution."""
+        """Single-pass DDP/XLA-safe branchless Hinge D loss at full resolution."""
         bsz = real_01.shape[0]
         cat_x = torch.cat([real_01.detach(), fake_01_detached.detach()], dim=0)
         cat_logits = disc_module(cat_x)
@@ -492,12 +509,13 @@ class UNetPixelDiscriminatorSN(nn.Module):
             d_real.shape[-2:], detail_mask, clean_sample_mask, bsz, d_real.device
         )
         m_sum = m.sum()
-        if float(m_sum.item()) > 1e-4:
-            loss_real = (F.relu(1.0 - d_real) * m).sum() / m_sum.clamp(min=1.0)
-            loss_fake = (F.relu(1.0 + d_fake) * m).sum() / m_sum.clamp(min=1.0)
-            loss_d = 0.5 * (loss_real + loss_fake)
-        else:
-            loss_d = (d_real * 0.0 + d_fake * 0.0).mean()
+        has_m = (m_sum > 1e-4).to(d_real.dtype)
+        loss_real = (F.relu(1.0 - d_real) * m).sum() / m_sum.clamp(min=1.0)
+        loss_fake = (F.relu(1.0 + d_fake) * m).sum() / m_sum.clamp(min=1.0)
+        zero_touch = (d_real * 0.0 + d_fake * 0.0).mean()
+        loss_d = 0.5 * (loss_real + loss_fake) * has_m + zero_touch * (1.0 - has_m)
+        if d_real.device.type == "xla":
+            return loss_d, 0.0, 0.0
         return loss_d, float(d_real.detach().mean().item()), float(d_fake.detach().mean().item())
 
     @classmethod
@@ -508,7 +526,7 @@ class UNetPixelDiscriminatorSN(nn.Module):
         clean_sample_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Lazy R1 gradient penalty `E[||grad_x D(x_real)||^2]` on clean ground-truth samples."""
-        with torch.amp.autocast(device_type=real_01.device.type, enabled=False):
+        with amp_autocast_disabled(real_01.device):
             x_real = real_01.detach().float().requires_grad_(True)
             logits = disc_module(x_real).float()
             grad_real = torch.autograd.grad(
@@ -522,9 +540,9 @@ class UNetPixelDiscriminatorSN(nn.Module):
             if clean_sample_mask is not None:
                 cm = clean_sample_mask.to(device=real_01.device, dtype=torch.float32).view(-1).clamp(0.0, 1.0)
                 cm_sum = cm.sum()
-                if float(cm_sum.item()) > 1e-4:
-                    return (r1_per_sample * cm).sum() / cm_sum.clamp(min=1.0)
-                return (r1_per_sample * 0.0).mean()
+                has_cm = (cm_sum > 1e-4).to(r1_per_sample.dtype)
+                r1_masked = (r1_per_sample * cm).sum() / cm_sum.clamp(min=1.0)
+                return r1_masked * has_cm + (r1_per_sample * 0.0).mean() * (1.0 - has_cm)
             return r1_per_sample.mean()
 
 
@@ -622,16 +640,19 @@ class ControllableRestorationLoss(nn.Module):
         """Real VGG-LPIPS spatial distance (falls back to built-in VGG perceptual when unavailable)."""
         if self.lpips_net is None:
             return self.perceptual(pred_01, target_01, spatial_weight=spatial_weight, use_dists_texture=False)
-        # Match active AMP dtype (BF16 on A100/L4/G4, FP16 on T4) without switching cuDNN dtypes mid-step
+        # Match active AMP dtype (BF16 on A100/L4/G4/TPU, FP16 on T4) without switching dtypes mid-step
         dev_type = pred_01.device.type
-        use_half = bool(getattr(self.config, "LPIPS_FP16", True)) and dev_type == "cuda"
-        ac_on = torch.is_autocast_enabled(dev_type) if dev_type in ("cuda", "cpu") else torch.is_autocast_enabled()
-        ac_dt = (
-            torch.get_autocast_dtype(dev_type)
-            if (ac_on and hasattr(torch, "get_autocast_dtype"))
-            else (torch.bfloat16 if (dev_type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16)
-        )
-        with torch.amp.autocast(device_type=dev_type, enabled=use_half, dtype=ac_dt):
+        use_half = bool(getattr(self.config, "LPIPS_FP16", True)) and dev_type in ("cuda", "xla")
+        if dev_type == "xla":
+            ac_dt = torch.bfloat16
+        else:
+            ac_on = torch.is_autocast_enabled(dev_type) if dev_type in ("cuda", "xla", "cpu") else torch.is_autocast_enabled()
+            ac_dt = (
+                torch.get_autocast_dtype(dev_type)
+                if (ac_on and hasattr(torch, "get_autocast_dtype"))
+                else (torch.bfloat16 if (dev_type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16)
+            )
+        with amp_autocast(pred_01.device, enabled=use_half, dtype=ac_dt):
             d_map = self.lpips_net(pred_01.float() * 2.0 - 1.0, target_01.detach().float() * 2.0 - 1.0).float()
             if spatial_weight is not None:
                 w = F.interpolate(spatial_weight.float(), size=d_map.shape[-2:], mode="bilinear", align_corners=False)
@@ -651,7 +672,8 @@ class ControllableRestorationLoss(nn.Module):
         restorer_model: Optional[nn.Module] = None,
         run_csd: bool = True,
         detail_scale: float = 0.0,
-    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        sync_metrics: bool = True,
+    ) -> Tuple[torch.Tensor, Dict]:
         d = min(1.0, max(0.0, float(detail_scale)))
 
         def _mix(fid_key: str, det_key: str, fid_def: float, det_def: float) -> float:
@@ -768,6 +790,21 @@ class ControllableRestorationLoss(nn.Module):
             loss_csd = restorer_model.compute_target_anchored_csd_loss(hat_z_0, z_tgt, action_map)
             total = total + (csd_w * d) * loss_csd
 
+        if not sync_metrics:
+            metrics = {
+                "l1": loss_l1.detach().float(),
+                "lat": loss_latent.detach().float(),
+                "perc": loss_perc.detach().float(),
+                "edge": loss_edge.detach().float(),
+                "wav": loss_wav.detach().float(),
+                "freq": loss_edge.detach().float(),
+                "pres": loss_preserve.detach().float(),
+                "csd": loss_csd.detach().float(),
+                "d": float(d),
+                "total": total.detach().float(),
+            }
+            return total, metrics
+
         m_vals = torch.stack(
             [
                 loss_l1.detach().float(),
@@ -807,7 +844,8 @@ class ControllableRestorationLoss(nn.Module):
         restorer_model: Optional[nn.Module] = None,
         run_csd: bool = True,
         detail_scale: float = 0.0,
-    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        sync_metrics: bool = True,
+    ) -> Tuple[torch.Tensor, Dict]:
         stage = stage.lower()
         if stage == "joint":
             return self._forward_joint(
@@ -821,6 +859,7 @@ class ControllableRestorationLoss(nn.Module):
                 restorer_model=restorer_model,
                 run_csd=run_csd,
                 detail_scale=float(detail_scale),
+                sync_metrics=sync_metrics,
             )
         is_detail_stage = stage == "semantic_stage"
         spatial_w = self._build_spatial_focus_weight(action_map)
@@ -926,6 +965,20 @@ class ControllableRestorationLoss(nn.Module):
         ):
             loss_csd = restorer_model.compute_target_anchored_csd_loss(hat_z_0, z_tgt, action_map)
             total = total + csd_w * loss_csd
+
+        if not sync_metrics:
+            metrics = {
+                "l1": loss_l1.detach().float(),
+                "lat": loss_latent.detach().float(),
+                "perc": loss_perc.detach().float(),
+                "edge": loss_edge.detach().float(),
+                "wav": loss_wav.detach().float(),
+                "freq": loss_edge.detach().float(),
+                "pres": loss_preserve.detach().float(),
+                "csd": loss_csd.detach().float(),
+                "total": total.detach().float(),
+            }
+            return total, metrics
 
         m_vals = torch.stack(
             [

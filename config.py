@@ -284,7 +284,7 @@ class Config:
     USE_AMP = True
     AMP_DTYPE = "auto"                  # "auto" -> bfloat16 (no GradScaler) on Ada L4 / Blackwell G4; float16 on T4
     FP16_FROZEN_BASE = True             # Casts frozen UNet/VAE/DINOv2 to active AMP dtype (BF16 on L4/G4, FP16 on T4)
-    CHANNELS_LAST = "auto"              # Auto-enables NHWC Tensor-Core layout on sm_80+ (L4 / G4)
+    CHANNELS_LAST = False               # Contiguous NCHW is 22-50% faster on AutoencoderKL GroupNorm on A100/Ada!
     LPIPS_FP16 = True
     CUDNN_BENCHMARK = False             # Avoids 30-65s per-aspect-bucket cuDNN autotune stalls & 1.5 GB probe workspaces
     GRADIENT_CHECKPOINTING = True       # UNet gradient checkpointing (disabled automatically on A100-40GB / G4-96GB)
@@ -413,12 +413,12 @@ class PilotConfig(Config):
     PIXEL_STAGE_EPOCHS = 8
     CURRICULUM_WARMUP_EPOCHS = 3
     LEARNING_RATE = 1.15e-4
-    MAX_STEPS_PER_EPOCH = 700
-    MIN_STEPS_PER_EPOCH = 700
+    MAX_STEPS_PER_EPOCH = 500
+    MIN_STEPS_PER_EPOCH = 500
     VAL_IMAGES_COUNT = 60
     STRATIFIED_VAL_SIZE = 60
     LOG_INTERVAL = 25
-    SAMPLE_EVERY_N_STEPS = 350
+    SAMPLE_EVERY_N_STEPS = 250
     CHECKPOINT_EVERY_N_EPOCHS = 3
 
 
@@ -461,9 +461,9 @@ def apply_gpu_hardware_profile(config: Config, profile: str = "auto", vram_gb: f
             return "cpu/default"
 
     if prof == "g4":
-        # Google Cloud G4 (RTX PRO 6000 Blackwell 96 GB) / A100-80GB / H100: 512px, UNet GradCkpt OFF, BF16, NHWC, batch=16
+        # Google Cloud G4 (RTX PRO 6000 Blackwell 96 GB) / A100-80GB / H100: 512px, UNet GradCkpt OFF, BF16, batch=16
         config.AMP_DTYPE = "bf16"
-        config.CHANNELS_LAST = True
+        config.CHANNELS_LAST = False
         config.GRADIENT_CHECKPOINTING = False
         config.VAE_GRADIENT_CHECKPOINTING = True
         config.BATCH_SIZE = 16
@@ -471,10 +471,10 @@ def apply_gpu_hardware_profile(config: Config, profile: str = "auto", vram_gb: f
         config.NUM_WORKERS = max(int(getattr(config, "NUM_WORKERS", 8)), 12)
         config.FUSED_ADAMW = True
     elif prof == "a100":
-        # NVIDIA A100-SXM4-40GB (39.5 GiB): UNet GradCkpt OFF (fast monolithic torch.compile) + per-ResNet VAE ckpt,
-        # batch=4 x 4 accum = 16 (~20 GB / 39.5 GB VRAM across Phase A, 2-step motion unroll & Phase-B Disc+R1+CSD)
+        # NVIDIA A100-SXM4-40GB (39.5 GiB): UNet GradCkpt OFF + selective high-res VAE ckpt, contiguous NCHW BF16,
+        # batch=4 x 4 accum = 16 (~22-25 GB / 39.5 GB VRAM across Phase A, 2-step motion unroll & Phase-B Disc+R1+CSD)
         config.AMP_DTYPE = "bf16"
-        config.CHANNELS_LAST = True
+        config.CHANNELS_LAST = False
         config.GRADIENT_CHECKPOINTING = False
         config.VAE_GRADIENT_CHECKPOINTING = True
         config.BATCH_SIZE = 4
@@ -482,9 +482,9 @@ def apply_gpu_hardware_profile(config: Config, profile: str = "auto", vram_gb: f
         config.NUM_WORKERS = max(int(getattr(config, "NUM_WORKERS", 8)), 8)
         config.FUSED_ADAMW = True
     elif prof == "l4":
-        # NVIDIA L4 (Ada 24 GB GDDR6): 512px, BF16, NHWC, batch=4 x 4 accum = 16, UNet + per-ResNet VAE GradCkpt ON
+        # NVIDIA L4 (Ada 24 GB GDDR6): 512px, BF16, contiguous NCHW, batch=4 x 4 accum = 16, UNet + high-res VAE GradCkpt ON
         config.AMP_DTYPE = "bf16"
-        config.CHANNELS_LAST = True
+        config.CHANNELS_LAST = False
         config.GRADIENT_CHECKPOINTING = True
         config.VAE_GRADIENT_CHECKPOINTING = True
         config.BATCH_SIZE = 4
@@ -499,6 +499,22 @@ def apply_gpu_hardware_profile(config: Config, profile: str = "auto", vram_gb: f
         config.VAE_GRADIENT_CHECKPOINTING = True
         config.BATCH_SIZE = 4
         config.GRAD_ACCUM_STEPS = 2
+    elif prof in ("tpu", "tpu_v5e", "tpu_v3"):
+        # Kaggle TPU VM v5e-8 / v3-8 (8 chips x 16 GB HBM = 128 GB): static 512px XLA graph, native BF16 MXUs,
+        # 2/chip x 8 chips = Eff Batch 16 in 1 step (zero grad accum!), zero dynamic aspect/2-step recompiles!
+        config.DEVICE = "xla"
+        config.AMP_DTYPE = "bf16"
+        config.CHANNELS_LAST = False
+        config.GRADIENT_CHECKPOINTING = True
+        config.VAE_GRADIENT_CHECKPOINTING = True
+        config.BATCH_SIZE = 16
+        config.GRAD_ACCUM_STEPS = 1
+        config.MULTI_ASPECT_PROB = 0.0
+        config.TRAIN_MOTION_TWO_STEP_PROB = 0.0
+        config.USE_GPU_DEGRADATION = False
+        config.USE_TORCH_COMPILE = False
+        config.FUSED_ADAMW = False
+        config.NUM_WORKERS = 32
     return prof
 
 

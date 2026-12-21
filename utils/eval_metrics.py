@@ -299,10 +299,15 @@ class MetricSuite:
                 print("[Metrics] PyTorch unavailable; running NumPy/OpenCV metrics only.", flush=True)
             return
 
-        req_dev = str(device or "cuda")
-        if req_dev.startswith("cuda") and not self._torch.cuda.is_available():
-            req_dev = "cpu"
-        self.device = self._torch.device(req_dev)
+        req_dev = str(device or "auto")
+        try:
+            from utils.xla_utils import resolve_accelerator_device
+
+            self.device = resolve_accelerator_device(req_dev)
+        except Exception:
+            if req_dev.startswith("cuda") and not self._torch.cuda.is_available():
+                req_dev = "cpu"
+            self.device = self._torch.device(req_dev)
 
         # 1. Real VGG-LPIPS
         if use_lpips:
@@ -331,8 +336,8 @@ class MetricSuite:
                         flush=True,
                     )
 
-        # Choose safe device for pyiqa models (avoid crowding T4 VRAM if <3GB free)
-        pyiqa_dev = str(self.device)
+        # Choose safe device for pyiqa models (avoid crowding T4 VRAM if <3GB free; keep CPU on XLA TPU)
+        pyiqa_dev = "cpu" if self.device.type == "xla" else str(self.device)
         if pyiqa_dev.startswith("cuda"):
             try:
                 free_bytes, _total_bytes = self._torch.cuda.mem_get_info(self.device)

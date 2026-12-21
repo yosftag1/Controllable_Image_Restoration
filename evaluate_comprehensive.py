@@ -587,10 +587,13 @@ class CachedEvalRunner:
             return pred_u8, dt_ms, eff_g
 
         import torch
+        from inference import _resolve_inference_amp_dtype
+        from utils.xla_utils import amp_autocast, sync_device
 
         inf = self.inferencer
         dev = inf.device
-        use_amp = (dev.type == "cuda") and bool(inf.config.USE_AMP)
+        use_amp = (dev.type in ("cuda", "xla")) and bool(inf.config.USE_AMP)
+        amp_dtype = _resolve_inference_amp_dtype(inf.config, dev)
         h, w = rgb_u8.shape[:2]
         eff_tile = int(getattr(inf.config, "INFERENCE_TILE_SIZE", 512) or 0) if self.tile_size is None else int(self.tile_size)
         eff_ov = int(getattr(inf.config, "INFERENCE_TILE_OVERLAP", 96) or 0) if self.tile_overlap is None else int(self.tile_overlap)
@@ -623,13 +626,12 @@ class CachedEvalRunner:
             else:
                 overlay = build_spatial_action_overlay(h, w, fg_vec, bg_vec, mask_2d=mask_2d, device=dev)
 
-            if dev.type == "cuda":
-                torch.cuda.synchronize(dev)
+            sync_device(dev)
             t0 = time.perf_counter()
             if preset.bypass_trained:
                 pred_t = src_t
             else:
-                with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
+                with torch.no_grad(), amp_autocast(dev, enabled=use_amp, dtype=amp_dtype):
                     pred_t = inf.model.sample(
                         src_01=src_t,
                         action_input=overlay,
@@ -639,8 +641,7 @@ class CachedEvalRunner:
                         tile_size=eff_tile,
                         tile_overlap=eff_ov,
                     )
-            if dev.type == "cuda":
-                torch.cuda.synchronize(dev)
+            sync_device(dev)
             s1_ms = (time.perf_counter() - t0) * 1000.0
             self._s1_cache[s1_key] = (pred_t, s1_ms, overlay, src_t)
 
@@ -660,10 +661,9 @@ class CachedEvalRunner:
                 mask_t = (
                     torch.from_numpy(mask_2d).to(device=dev, dtype=torch.float32) if mask_2d is not None else None
                 )
-                if dev.type == "cuda":
-                    torch.cuda.synchronize(dev)
+                sync_device(dev)
                 t1 = time.perf_counter()
-                with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
+                with torch.no_grad(), amp_autocast(dev, enabled=use_amp, dtype=amp_dtype):
                     final_t = inf.refiner.refine(
                         restored_01=pred_t,
                         strength=gated_strength,
@@ -680,8 +680,7 @@ class CachedEvalRunner:
                         pnp_lock=float(preset.pnp_lock),
                         corrector_strength=float(preset.corrector_strength),
                     )
-                if dev.type == "cuda":
-                    torch.cuda.synchronize(dev)
+                sync_device(dev)
                 s2_ms = (time.perf_counter() - t1) * 1000.0
 
         pred_u8 = np.clip(
