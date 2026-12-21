@@ -108,6 +108,63 @@ def unwrap_model(model: torch.nn.Module) -> ControllableRestorer:
     return model
 
 
+def compile_restorer_regional(raw_model: ControllableRestorer, loss_fn, config: Config) -> str:
+    """Fast (~5-10s warmup) Triton fusion on 512x512 HBM-bandwidth-bound pixel/loss heads (`dynamic=True`).
+
+    Avoids compiling the 252-layer, 4,200-parameter multi-branch LoRA UNet (whose 64x64 latent tensors
+    already fit inside A100/L4 L2 SRAM and run on cuBLAS/cuDNN/FlashAttention-2, whereas AOTAutograd
+    min-cut partitioning over 4,200 LoRA inputs stalls Python for 5-10 min per aspect/stage shape).
+    """
+    if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+        dcfg = torch._dynamo.config
+        for attr_lim, min_val in (
+            ("cache_size_limit", 128),
+            ("recompile_limit", 128),
+            ("accumulated_cache_size_limit", 512),
+            ("accumulated_recompile_limit", 512),
+        ):
+            if hasattr(dcfg, attr_lim):
+                setattr(dcfg, attr_lim, max(min_val, int(getattr(dcfg, attr_lim))))
+
+    unet_ckpt_on = bool(getattr(config, "GRADIENT_CHECKPOINTING", True))
+    n_unet_mods = 0
+    n_heads = 0
+
+    def _compile_inplace(mod: torch.nn.Module) -> bool:
+        if mod is not None and hasattr(mod, "compile"):
+            mod.compile(mode="default", dynamic=True)
+            return True
+        return False
+
+    if not unet_ckpt_on:
+        for mod in raw_model.unet.modules():
+            if mod.__class__.__name__ in ("PointwiseSpatialModulator", "_DINOv2SpatialAdapter"):
+                if _compile_inplace(mod):
+                    n_unet_mods += 1
+
+    for head_mod in (
+        getattr(raw_model, "pixel_refiner", None),
+        getattr(raw_model, "action_overlay", None),
+        getattr(loss_fn, "edge_grad", None),
+        getattr(loss_fn, "wavelet_hf", None),
+    ):
+        if _compile_inplace(head_mod):
+            n_heads += 1
+
+    perc = getattr(loss_fn, "perceptual", None)
+    if perc is not None and hasattr(perc, "_true_dists_map"):
+        try:
+            perc._true_dists_map = torch.compile(perc._true_dists_map, mode="default", dynamic=True)
+            n_heads += 1
+        except Exception:
+            pass
+
+    return (
+        f"fast Triton JIT fusion (unet_modulators={n_unet_mods}, fullres_heads={n_heads}, "
+        f"dynamic=True, ~8-12s warmup)"
+    )
+
+
 def cast_frozen_base_to_fp16(raw_model: ControllableRestorer, force_unet_fp16: bool = False, include_vae: bool = False):
     """Legacy helper (used by train_feature_corrector / probe_unet_space): FP16 frozen UNet (+VAE) weights."""
     if not force_unet_fp16:
@@ -975,10 +1032,21 @@ def _build_train_loader(
     per_gpu_bsz = max(1, global_bsz // max(1, world_size))
     total_nw = int(config.NUM_WORKERS)
     nw = max(1, total_nw // max(1, world_size)) if total_nw > 0 else 0
+    prefetch_fac = int(getattr(config, "DATALOADER_PREFETCH_FACTOR", 4))
+    train_path_str = str(getattr(config, "TRAIN_DATASET_PATH", "") or "")
+    if (
+        os.path.isdir("/content")
+        and not os.path.isdir("/kaggle/working")
+        and "/kaggle/input" in train_path_str
+        and nw > 4
+    ):
+        # Avoid 8-worker GCS FUSE lock contention on Colab's remote /kaggle/input mount
+        nw = 4
+        prefetch_fac = min(prefetch_fac, 2)
     if rank == 0:
         print(
             f"[DataLoader] os.cpu_count()={os.cpu_count()} | workers/rank={nw} | "
-            f"per_gpu_bsz={per_gpu_bsz} | prefetch={getattr(config, 'DATALOADER_PREFETCH_FACTOR', 4)}",
+            f"per_gpu_bsz={per_gpu_bsz} | prefetch={prefetch_fac}",
             flush=True,
         )
 
@@ -1039,7 +1107,7 @@ def _build_train_loader(
     if nw > 0:
         loader_kwargs["worker_init_fn"] = dataloader_worker_init_fn
         loader_kwargs["persistent_workers"] = True
-        loader_kwargs["prefetch_factor"] = int(getattr(config, "DATALOADER_PREFETCH_FACTOR", 4))
+        loader_kwargs["prefetch_factor"] = prefetch_fac
     return DataLoader(train_dataset, **loader_kwargs), sampler
 
 
@@ -1325,26 +1393,13 @@ def train(
             if is_main:
                 print(f"CUDA optimizations: {opt_tag}", flush=True)
 
+        compile_active = False
         if bool(getattr(config, "USE_TORCH_COMPILE", False)) and device.type == "cuda" and hasattr(torch, "compile"):
             try:
-                if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
-                    dcfg = torch._dynamo.config
-                    for attr_lim, min_val in (
-                        ("cache_size_limit", 256),
-                        ("recompile_limit", 256),
-                        ("accumulated_cache_size_limit", 1024),
-                        ("accumulated_recompile_limit", 1024),
-                    ):
-                        if hasattr(dcfg, attr_lim):
-                            setattr(dcfg, attr_lim, max(min_val, int(getattr(dcfg, attr_lim))))
-                # mode='default' + dynamic=False fuses Triton kernels across discrete aspect buckets without
-                # CUDAGraph .grad overwrites on gradient accumulation or static->dynamic checkpoint transitions.
-                raw_model.unet = torch.compile(raw_model.unet, mode="default", dynamic=False)
+                comp_desc = compile_restorer_regional(raw_model, loss_fn, config)
+                compile_active = True
                 if is_main:
-                    print(
-                        "[Compile] Enabled torch.compile(mode='default', dynamic=False, cache_limit>=256) on SD-Turbo UNet.",
-                        flush=True,
-                    )
+                    print(f"[Compile] Enabled {comp_desc}.", flush=True)
             except Exception as c_exc:
                 if is_main:
                     print(f"[Compile] Skipped torch.compile ({c_exc}).", flush=True)
@@ -1633,10 +1688,27 @@ def train(
             if disc_opt is not None:
                 disc_opt.zero_grad(set_to_none=True)
             opt_step_idx = 0
+            if is_main and epoch == start_epoch and not use_tqdm:
+                comp_hint = (
+                    " (compiling full-res Triton heads ~5-10s)"
+                    if compile_active
+                    else ""
+                )
+                print(
+                    f"  [Step 1 Warmup] Fetching first batch ({grad_accum} micro-batches/step){comp_hint}...",
+                    flush=True,
+                )
 
             for micro_idx, batch in enumerate(pbar, start=1):
                 t_batch_ready = time.perf_counter()
-                t_data_wait += t_batch_ready - t_prev_end
+                mb_data_dt = t_batch_ready - t_prev_end
+                t_data_wait += mb_data_dt
+                if is_main and epoch == start_epoch and micro_idx == 1 and not use_tqdm:
+                    print(
+                        f"  [Step 1 Warmup] Micro-batch 1/{grad_accum} loaded in {mb_data_dt:.2f}s "
+                        f"(shape={tuple(batch['source'].shape)}); running forward+backward...",
+                        flush=True,
+                    )
                 is_sync_step = (micro_idx % grad_accum == 0) or (micro_idx == num_micro)
                 cur_accum_div = (
                     grad_accum
@@ -1827,7 +1899,14 @@ def train(
                 del out, pred_detached
                 for k, v in metrics.items():
                     running[k] = running.get(k, 0.0) + v
-                t_compute += time.perf_counter() - t_batch_ready
+                mb_gpu_dt = time.perf_counter() - t_batch_ready
+                t_compute += mb_gpu_dt
+                if is_main and epoch == start_epoch and micro_idx <= grad_accum and not use_tqdm:
+                    print(
+                        f"  [Step 1 Warmup] Micro-batch {micro_idx}/{grad_accum} done "
+                        f"(data={mb_data_dt:.2f}s, compute={mb_gpu_dt:.2f}s)",
+                        flush=True,
+                    )
 
                 if is_sync_step and post_warmup_t is None and opt_step_idx == 1:
                     post_warmup_t = time.perf_counter()
@@ -1852,7 +1931,7 @@ def train(
                             rate_str = f"{sec_per_it:.2f}s/step" if sec_per_it >= 1.0 else f"{1.0 / sec_per_it:.2f}step/s"
                             eta_str = _format_duration(sec_per_it * (num_opt_steps - opt_step_idx))
                         pct = 100.0 * opt_step_idx / max(1, num_opt_steps)
-                        cur_lr = optimizer.param_groups[-1]["lr"]
+                        cur_lr = optimizer.param_groups[0]["lr"]
                         tot_t = max(1e-6, t_data_wait + t_compute)
                         timing_str = f"data_wait={100.0 * t_data_wait / tot_t:4.1f}% ({t_data_wait / max(1, micro_idx):.2f}s/mb)"
                         prof_part = ""
