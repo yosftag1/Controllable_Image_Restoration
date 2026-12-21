@@ -21,12 +21,21 @@ import torch.nn.functional as F
 
 
 _LORA_FUSED = os.environ.get("LORA_FUSED", "1") != "0"
+_LORA_MULTI_EXPERT_NORM = True
+_LORA_MULTI_EXPERT_BETA = 0.35
 
 
 def set_lora_fusion(enabled: bool) -> None:
     """Toggle fused (concatenated) LoRA-MoE branch execution (identical math, far fewer kernels)."""
     global _LORA_FUSED
     _LORA_FUSED = bool(enabled)
+
+
+def set_lora_multi_expert_norm(enabled: bool, beta: float = 0.35) -> None:
+    """Toggle sub-linear multi-expert gain normalization (1 + beta * ln(sum_r)) / sum_r for sum_r > 1."""
+    global _LORA_MULTI_EXPERT_NORM, _LORA_MULTI_EXPERT_BETA
+    _LORA_MULTI_EXPERT_NORM = bool(enabled)
+    _LORA_MULTI_EXPERT_BETA = max(0.0, float(beta))
 
 
 def infer_module_dtype(mod: nn.Module, fallback: torch.dtype = torch.float32) -> torch.dtype:
@@ -292,13 +301,78 @@ def _route_is_active(
     return active
 
 
+def resolve_2d_token_grid(h_img: int, w_img: int, seq_len: int) -> Optional[Tuple[int, int]]:
+    """Resolve exact 2D (H_tok, W_tok) spatial grid for UNet/VAE self-attention & FFN sequences.
+
+    Traces exact ceil-halving (`Downsample2D(stride=2)`) and floor-halving spatial pyramids
+    from both `(H_img, W_img)` and `(H_img // 8, W_img // 8)` across square and non-square
+    aspect ratios. Returns `None` when `seq_len` does not belong to the image's 2D pyramid.
+    """
+    if seq_len <= 1 or h_img <= 0 or w_img <= 0:
+        return None
+
+    # 1. Exact ceil-halving & floor-halving pyramids from image (H, W) and f8 latent base (H//8, W//8)
+    starts = [(h_img, w_img)]
+    if h_img >= 8 and w_img >= 8:
+        starts.append((h_img // 8, w_img // 8))
+        starts.append(((h_img + 7) // 8, (w_img + 7) // 8))
+
+    for sh, sw in starts:
+        ch, cw = sh, sw
+        for _ in range(8):
+            if ch * cw == seq_len:
+                return (ch, cw)
+            if ch <= 1 and cw <= 1:
+                break
+            ch = (ch + 1) // 2
+            cw = (cw + 1) // 2
+
+        fh, fw = sh, sw
+        for _ in range(8):
+            if fh * fw == seq_len:
+                return (fh, fw)
+            if fh <= 1 and fw <= 1:
+                break
+            fh = max(1, fh // 2)
+            fw = max(1, fw // 2)
+
+    # 2. Exact uniform integer downsampling ratio
+    if (h_img * w_img) % seq_len == 0:
+        ratio = int(round(math.sqrt((h_img * w_img) / float(seq_len))))
+        if ratio >= 1 and (h_img // ratio) * (w_img // ratio) == seq_len:
+            return (h_img // ratio, w_img // ratio)
+
+    return None
+
+
+def _normalize_multi_expert_routes(routes: List[torch.Tensor]) -> List[torch.Tensor]:
+    """Apply smooth sub-linear gain normalization when >1 specialist sliders fire simultaneously.
+
+    Preserves exact 1.0x gain whenever `sum_r <= 1.0` (all single-slider & non-overlapping spatial masks),
+    and scales total gain to `1 + beta * ln(sum_r)` when `sum_r > 1.0` so compound/blind-'all' combos
+    never blow up UNet activation norms.
+    """
+    if (not _LORA_MULTI_EXPERT_NORM) or len(routes) <= 1:
+        return routes
+    sum_r = routes[0]
+    for r in routes[1:]:
+        sum_r = sum_r + r
+    gain = torch.where(
+        sum_r > 1.0,
+        (1.0 + _LORA_MULTI_EXPERT_BETA * torch.log(sum_r.clamp(min=1.0))) / sum_r.clamp(min=1e-6),
+        torch.ones_like(sum_r),
+    )
+    return [r * gain for r in routes]
+
+
 def _compute_linear_expert_route(
     spatial_action_map: Optional[torch.Tensor],
     indices: Tuple[int, ...],
     x_shape: Tuple[int, ...],
     device: torch.device,
+    allow_2d_spatial: bool = True,
 ) -> torch.Tensor:
-    """Compute spatial token [B, N, 1] or batch [B, 1, 1] slider routing weight for Linear layers."""
+    """Compute spatial token [B, N, 1] or non-spatial peak [B, 1, 1] slider routing weight for Linear layers."""
     bsz = x_shape[0]
     ndim = len(x_shape)
     ones_shape = (bsz, 1) if ndim == 2 else (bsz, 1, 1)
@@ -308,21 +382,21 @@ def _compute_linear_expert_route(
     seq_len = x_shape[1] if ndim == 3 else 0
     dev_key = _resolve_device_key(device=device) or "default"
     dev_cache = _ROUTE_PYRAMID_CACHE_BY_DEVICE.setdefault(dev_key, {})
-    lin_key = ("lin_route", int(spatial_action_map.data_ptr()), bsz, ndim, seq_len, indices)
+    lin_key = ("lin_route", int(spatial_action_map.data_ptr()), bsz, ndim, seq_len, bool(allow_2d_spatial), indices)
     cached_l = dev_cache.get(lin_key)
     if cached_l is not None:
         return cached_l
 
     h_img, w_img = spatial_action_map.shape[-2], spatial_action_map.shape[-1]
-    if ndim == 3 and seq_len > 1 and (h_img * w_img) % seq_len == 0:
-        ratio = int(round(math.sqrt((h_img * w_img) / float(seq_len))))
-        if ratio >= 1 and (h_img // ratio) * (w_img // ratio) == seq_len:
-            h_tok, w_tok = h_img // ratio, w_img // ratio
-            r_2d = _compute_conv_expert_route(spatial_action_map, indices, (h_tok, w_tok), bsz, device)
+    if allow_2d_spatial and ndim == 3 and seq_len > 1:
+        grid_hw = resolve_2d_token_grid(h_img, w_img, seq_len)
+        if grid_hw is not None:
+            r_2d = _compute_conv_expert_route(spatial_action_map, indices, grid_hw, bsz, device)
             tok_w = r_2d.flatten(2).transpose(1, 2).contiguous()
             dev_cache[lin_key] = tok_w
             return tok_w
 
+    # Non-spatial sequences (e.g. 77-token cross-attention to_k / to_v): use spatial peak without mask-area dilution
     a_full = _get_cached_resized_action_map(spatial_action_map, (h_img, w_img), bsz, device)
     if a_full is None:
         return torch.ones(ones_shape, device=device, dtype=torch.float32)
@@ -332,9 +406,7 @@ def _compute_linear_expert_route(
     else:
         idx_t = torch.as_tensor(indices, dtype=torch.long, device=device)
         act_ch = a_full.index_select(1, idx_t).amax(dim=1, keepdim=True)
-    peak = act_ch.amax(dim=(2, 3))
-    mean = act_ch.mean(dim=(2, 3))
-    glob_w = (0.70 * peak + 0.30 * mean).clamp(0.0, 1.0)
+    glob_w = act_ch.amax(dim=(2, 3)).clamp(0.0, 1.0)
     res = glob_w if ndim == 2 else glob_w.unsqueeze(1)
     dev_cache[lin_key] = res
     return res
@@ -448,9 +520,11 @@ class DualLoRALinear(nn.Module):
         sem_rank: int = 0,
         sem_alpha: float = 0.0,
         sem_indices: Optional[Sequence[int]] = None,
+        is_cross_kv: bool = False,
     ):
         super().__init__()
         self.base = base_linear
+        self.is_cross_kv = bool(is_cross_kv)
         for p in self.base.parameters():
             p.requires_grad = False
 
@@ -514,14 +588,21 @@ class DualLoRALinear(nn.Module):
     ) -> torch.Tensor:
         skip_zero_branches = not (self.training and torch.is_grad_enabled())
         delta = None
+        allow_2d = not self.is_cross_kv
         if abs(lam_pix) >= 1e-6 and (self.shared_branch is not None or len(self.pix_experts) > 0):
             pix_sum = self.shared_branch(x) if self.shared_branch is not None else None
+            active_exps = []
+            raw_routes = []
             for ename, expert in self.pix_experts.items():
-                route_w = _compute_linear_expert_route(
-                    spatial_map, self.expert_indices[ename], tuple(x.shape), x.device
-                )
                 if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
                     continue
+                route_w = _compute_linear_expert_route(
+                    spatial_map, self.expert_indices[ename], tuple(x.shape), x.device, allow_2d_spatial=allow_2d
+                )
+                active_exps.append(expert)
+                raw_routes.append(route_w)
+            norm_routes = _normalize_multi_expert_routes(raw_routes)
+            for expert, route_w in zip(active_exps, norm_routes):
                 exp_out = expert(x)
                 exp_term = exp_out * route_w.to(exp_out.dtype)
                 pix_sum = exp_term if pix_sum is None else (pix_sum + exp_term)
@@ -531,7 +612,7 @@ class DualLoRALinear(nn.Module):
         if self.sem_branch is not None and abs(lam_sem) >= 1e-6:
             if self.sem_indices and spatial_map is not None:
                 sem_route = _compute_linear_expert_route(
-                    spatial_map, self.sem_indices, tuple(x.shape), x.device
+                    spatial_map, self.sem_indices, tuple(x.shape), x.device, allow_2d_spatial=allow_2d
                 )
                 if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
                     sem_out = self.sem_branch(x)
@@ -551,22 +632,28 @@ class DualLoRALinear(nn.Module):
             return self._forward_unfused(x, out, lam_pix, lam_sem, spatial_map)
 
         skip_zero_branches = not (self.training and torch.is_grad_enabled())
+        allow_2d = not self.is_cross_kv
         branches = []
         if abs(lam_pix) >= 1e-6:
             if self.shared_branch is not None:
                 branches.append((self.shared_branch, float(lam_pix) * self.shared_branch.scaling))
+            active_exps = []
+            raw_routes = []
             for ename, expert in self.pix_experts.items():
-                route_w = _compute_linear_expert_route(
-                    spatial_map, self.expert_indices[ename], tuple(x.shape), x.device
-                )
                 if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
                     continue
+                route_w = _compute_linear_expert_route(
+                    spatial_map, self.expert_indices[ename], tuple(x.shape), x.device, allow_2d_spatial=allow_2d
+                )
+                active_exps.append(expert)
+                raw_routes.append(route_w)
+            for expert, route_w in zip(active_exps, _normalize_multi_expert_routes(raw_routes)):
                 branches.append((expert, route_w * (float(lam_pix) * expert.scaling)))
 
         if self.sem_branch is not None and abs(lam_sem) >= 1e-6:
             if self.sem_indices and spatial_map is not None:
                 sem_route = _compute_linear_expert_route(
-                    spatial_map, self.sem_indices, tuple(x.shape), x.device
+                    spatial_map, self.sem_indices, tuple(x.shape), x.device, allow_2d_spatial=allow_2d
                 )
                 if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
                     branches.append((self.sem_branch, sem_route * (float(lam_sem) * self.sem_branch.scaling)))
@@ -675,12 +762,17 @@ class DualLoRAConv2d(nn.Module):
         delta = None
         if abs(lam_pix) >= 1e-6 and (self.shared_branch is not None or len(self.pix_experts) > 0):
             pix_sum = self.shared_branch(x) if self.shared_branch is not None else None
+            active_exps = []
+            raw_routes = []
             for ename, expert in self.pix_experts.items():
+                if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
+                    continue
                 route_2d = _compute_conv_expert_route(
                     spatial_map, self.expert_indices[ename], target_hw, bsz, out.device
                 )
-                if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
-                    continue
+                active_exps.append(expert)
+                raw_routes.append(route_2d)
+            for expert, route_2d in zip(active_exps, _normalize_multi_expert_routes(raw_routes)):
                 exp_out = expert(x)
                 if exp_out.shape[-2:] != target_hw:
                     exp_out = F.interpolate(exp_out, size=target_hw, mode="bilinear", align_corners=False)
@@ -720,12 +812,17 @@ class DualLoRAConv2d(nn.Module):
         if abs(lam_pix) >= 1e-6:
             if self.shared_branch is not None:
                 branches.append((self.shared_branch, float(lam_pix) * self.shared_branch.scaling))
+            active_exps = []
+            raw_routes = []
             for ename, expert in self.pix_experts.items():
+                if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
+                    continue
                 route_2d = _compute_conv_expert_route(
                     spatial_map, self.expert_indices[ename], target_hw, bsz, out.device
                 )
-                if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
-                    continue
+                active_exps.append(expert)
+                raw_routes.append(route_2d)
+            for expert, route_2d in zip(active_exps, _normalize_multi_expert_routes(raw_routes)):
                 branches.append((expert, route_2d * (float(lam_pix) * expert.scaling)))
 
         if self.sem_branch is not None and abs(lam_sem) >= 1e-6:
@@ -809,6 +906,9 @@ def inject_generator_dual_lora(
     sem_params: List[nn.Parameter] = []
 
     for name, mod in linear_targets:
+        is_cross_kv = ("attn2.to_k" in name) or ("attn2.to_v" in name) or (
+            name.endswith((".to_k", ".to_v")) and ("attn1." not in name) and (mod.in_features != mod.out_features)
+        )
         wrapped = DualLoRALinear(
             mod,
             rank=rank,
@@ -817,6 +917,7 @@ def inject_generator_dual_lora(
             sem_rank=sem_rank,
             sem_alpha=sem_alpha,
             sem_indices=sem_indices,
+            is_cross_kv=is_cross_kv,
         )
         _set_submodule(model, name, wrapped)
         pix_params.extend(wrapped.pixel_parameters())

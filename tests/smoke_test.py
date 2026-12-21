@@ -63,24 +63,30 @@ def test_selective_pipeline():
         + cfg.ACTION_DIST_IDENTITY
     )
     assert abs(dist_sum - 1.0) < 1e-6, f"Action distribution must sum to 1.0, got {dist_sum}"
+    assert cfg.MODEL_VERSION == "v8_sdturbo_cfw"
     assert cfg.NUM_ACTIONS == 7, f"Expected 7 streamlined controls, got {cfg.NUM_ACTIONS}"
     assert "super_resolution" in cfg.DEGRADATION_TYPES and "sharpen_focus" not in cfg.DEGRADATION_TYPES
     assert cfg.SEMANTIC_ENCODER_TYPE == "dinov2_reg", "Default vision encoder must be dinov2_reg!"
     assert cfg.GENERATOR_BACKBONE == "sd-turbo", "Default backbone must be sd-turbo!"
     assert cfg.GENERATOR_REPO_MAP["sd-turbo"] == "stabilityai/sd-turbo"
-    assert tuple(cfg.RESTORATION_TIMESTEPS) == (499,)
-    assert len(cfg.LORA_EXPERT_SPECS) == 3
-    assert cfg.VAE_ENC_LORA_RANK == 0 and cfg.VAE_DEC_LORA_RANK == 8
+    assert tuple(cfg.RESTORATION_TIMESTEPS) == (249,)
+    assert tuple(cfg.MOTION_TWO_STEP_TIMESTEPS) == (499, 249)
+    assert len(cfg.LORA_EXPERT_SPECS) == 5 and cfg.LORA_MULTI_EXPERT_NORM is True
+    assert cfg.VAE_ENC_LORA_RANK == 12 and cfg.VAE_DEC_LORA_RANK == 8
+    assert cfg.SKIP_BRIDGE_MODE == "cfw_4scale"
     assert cfg.REUSE_PAIRED_CLEAN_FOR_SYNTH is False
-    assert cfg.PATCH_SIZE == 320 and cfg.GRAD_ACCUM_STEPS == 2
+    assert cfg.PATCH_SIZE == 512 and cfg.PAD_MULTIPLE == 64 and cfg.GRAD_ACCUM_STEPS == 2
     assert cfg.FUSED_LORA is True
+    assert cfg.DINO_CROSS_TOKENS == 64 and cfg.USE_DINO_SPATIAL_ADAPTERS is True
     assert "denoise" not in cfg.DETAIL_ACTION_TYPES and "super_resolution" in cfg.DETAIL_ACTION_TYPES
     assert "deblur_motion" in cfg.DESTRUCTIVE_SKIP_ACTIONS and "super_resolution" in cfg.DESTRUCTIVE_SKIP_ACTIONS
-    assert cfg.LOSS_PIXEL_STAGE_PERCEPTUAL_WEIGHT >= 0.30 and cfg.LOSS_PIXEL_STAGE_EDGE_WEIGHT > 0.0
+    assert cfg.LOSS_PIXEL_STAGE_PERCEPTUAL_WEIGHT >= 0.20 and cfg.LOSS_PIXEL_STAGE_EDGE_WEIGHT > 0.0
+    assert cfg.LOSS_WAVELET_HF_WEIGHT > 0.0 and cfg.LOSS_CSD_WEIGHT > 0.0
     assert cfg.LOSS_EDGE_GRAD_WEIGHT > 0.0 and cfg.LOSS_GAN_WEIGHT > 0.0
     assert cfg.TRAINING_MODE == "phased" and cfg.DISC_TYPE == "unet_pixel"
     assert cfg.SKIP_FADE_MODE == "learned" and cfg.VAE_DEC_PIX_LORA_RANK > 0
-    assert 0.0 <= cfg.SCALE_AUG_PROB < 1.0 and cfg.SCALE_AUG_MAX >= 1.0
+    assert cfg.JOINT_DET_L1_LOWPASS is True and cfg.JOINT_USE_COVARIANCE_DISTS is True
+    assert cfg.SCALE_AUG_PROB == 0.0 and cfg.SCALE_AUG_MAX == 1.0
 
     pil_cfg = PilotConfig()
     assert pil_cfg.EPOCHS == 12 and pil_cfg.PIXEL_STAGE_EPOCHS == 8
@@ -326,7 +332,7 @@ def test_model_and_stages_mock():
     model = ControllableRestorer(cfg)
     loss_fn = ControllableRestorationLoss(cfg, use_pretrained_vgg=False)
 
-    assert len(model.skip_vae.vae_pix_lora_params) == 0, "Blind VAE encoder LoRA must be disabled by default!"
+    assert len(model.skip_vae.vae_pix_lora_params) > 0, "Action-routed VAE encoder LoRA (enc_fid) must be active in V8!"
     assert len(model.skip_vae.vae_sem_lora_params) > 0, "Stage-2 detail-gated VAE Decoder LoRA must be active!"
     assert all(not p.requires_grad for p in model.semantic_encoder.parameters()), (
         "Semantic encoder must remain frozen!"
@@ -538,7 +544,7 @@ def test_model_and_stages_mock():
     assert tiled_out.shape == (1, 3, 100, 110) and len(tiled_traj) == 3
     assert torch.allclose(tiled_out[:, :, :, 50:], big_src[:, :, :, 50:], atol=1e-6)
 
-    for m_name in ("latent_fractional", "latent_damped", "rgb_fractional", "rgb_progressive"):
+    for m_name in ("latent_two_step", "latent_fractional", "latent_damped", "rgb_fractional", "rgb_progressive"):
         ms_out = model.sample(
             src[:1],
             neg_act,
@@ -553,10 +559,10 @@ def test_model_and_stages_mock():
     mask_2d = extract_one_click_semantic_mask(model.semantic_encoder, src[:1], point_xy=(0.5, 0.5))
     assert mask_2d.shape == (64, 64) and 0.0 <= float(mask_2d.min()) and float(mask_2d.max()) <= 1.0
 
-    # Learned skip fade: initialised at the legacy fixed 90/95/98% values -> identical outputs to "fixed" mode
+    # Learned 4-scale CFW skip fade: initialised at (0.55, 0.65, 0.72, 0.78) -> identical outputs to "fixed" mode
     sv = model.skip_vae
-    assert sv.skip_fade_logit is not None and tuple(sv.skip_fade_logit.shape) == (3, 3)
-    for lvl, ref in enumerate((0.90, 0.95, 0.98)):
+    assert sv.skip_fade_logit is not None and tuple(sv.skip_fade_logit.shape) == (4, 3)
+    for lvl, ref in enumerate((0.55, 0.65, 0.72, 0.78)):
         assert torch.allclose(sv.level_fade_vector(lvl), torch.full((3,), ref), atol=1e-4)
     assert any(p is sv.skip_fade_logit for p in groups["pixel_stage"]), "skip fade must train with the pixel group"
     assert len(sv.vae_dec_pix_lora_params) > 0, "Fidelity decoder LoRA (dec_fid) must exist"
@@ -570,31 +576,32 @@ def test_model_and_stages_mock():
             br.zero_proj.weight.normal_(0.0, 0.05)  # make skips actually matter
         out_learned = model.sample(src[:1], sr_act, steps=1, detail_scale=0.0)
         saved_logit = sv.skip_fade_logit
-        sv.skip_fade_logit = None  # legacy fixed path
+        sv.skip_fade_logit = None  # fixed path
         out_fixed = model.sample(src[:1], sr_act, steps=1, detail_scale=0.0)
         sv.skip_fade_logit = saved_logit
-        assert torch.allclose(out_learned, out_fixed, atol=1e-5), "Learned fade at init must equal legacy fixed fade"
+        assert torch.allclose(out_learned, out_fixed, atol=1e-5), "Learned fade at init must equal fixed fade"
         sv.skip_fade_logit.data[:, 1] = -4.0  # open super_resolution skips fully
         out_open = model.sample(src[:1], sr_act, steps=1, detail_scale=0.0)
         assert not torch.allclose(out_open, out_fixed, atol=1e-5), "Learned fade must change the skip path"
         sv.skip_fade_logit.data.copy_(saved_logit.data)
-        # dec_fid expert: no effect on tone-only / identity regions, active on structural sliders
+        # enc_fid & dec_fid experts: exact 0.0 delta on tone-only / identity regions, active on structural sliders
+        enc_fid_ups = [m.pix_experts["enc_fid"].up for m in sv.vae.encoder.modules() if hasattr(m, "pix_experts") and "enc_fid" in m.pix_experts]
         dec_fid_ups = [m.pix_experts["dec_fid"].up for m in sv.vae.decoder.modules() if hasattr(m, "pix_experts") and "dec_fid" in m.pix_experts]
-        assert dec_fid_ups, "dec_fid expert not injected into decoder layers"
+        assert enc_fid_ups and dec_fid_ups, "enc_fid / dec_fid experts not injected into VAE layers"
         base_sr = model.sample(src[:1], sr_act, steps=1, detail_scale=0.0)
         base_neg = model.sample(src[:1], neg_act, steps=1, detail_scale=0.0)
-        for up in dec_fid_ups:
+        for up in enc_fid_ups + dec_fid_ups:
             up.weight.normal_(0.0, 0.05)
         assert not torch.allclose(model.sample(src[:1], sr_act, steps=1, detail_scale=0.0), base_sr, atol=1e-5)
         assert torch.allclose(model.sample(src[:1], neg_act, steps=1, detail_scale=0.0), base_neg, atol=1e-6), (
-            "dec_fid must be inert on tone-only actions"
+            "enc_fid & dec_fid must be inert on tone-only actions"
         )
-        for up in dec_fid_ups:
+        for up in enc_fid_ups + dec_fid_ups:
             up.weight.zero_()
         for br in sv.up_skip_bridges:
             br.zero_proj.weight.zero_()
     model.train()
-    print("[PASS] 1-Step SD-Turbo, Routed LoRA-MoE, VAE-Dec LoRA, DINOv2-Disc & DDP gradients verified.")
+    print("[PASS] V8 1-Step/2-Step SD-Turbo, 5-Expert LoRA-MoE, 4-Scale CFW SkipVAE, DINOv2-Disc & DDP gradients verified.")
 
 
 def test_phased_training_helpers():
@@ -1505,6 +1512,99 @@ def test_hf_space_deployment_offline():
     print("[PASS] Hugging Face Spaces ZeroGPU import hygiene, calibrated profiles, 8 examples & bundle staging verified.")
 
 
+def test_v8_gate0_offline():
+    """Verify V8 Gate-0 invariants offline: 0% GT upscaling, discrete HR downscale, 5-bucket val & 100% 2D routing math."""
+    import math
+    import tempfile
+    import cv2
+    import numpy as np
+    from config import Config, apply_gpu_hardware_profile
+    from data.selective_dataset import ASPECT_BUCKET_STRIDE, create_controllable_dataset
+
+    # 1. Hardware profiles (G4 Blackwell, L4 Ada, T4 Turing)
+    c_g4, c_l4, c_t4 = Config(), Config(), Config()
+    assert apply_gpu_hardware_profile(c_g4, "g4", vram_gb=96.0, cc_major=12) == "g4"
+    assert c_g4.AMP_DTYPE == "bf16" and c_g4.BATCH_SIZE == 16 and c_g4.GRADIENT_CHECKPOINTING is False
+    assert apply_gpu_hardware_profile(c_l4, "l4", vram_gb=24.0, cc_major=8) == "l4"
+    assert c_l4.AMP_DTYPE == "bf16" and c_l4.BATCH_SIZE == 4 and c_l4.GRAD_ACCUM_STEPS == 4
+    assert apply_gpu_hardware_profile(c_t4, "t4", vram_gb=15.0, cc_major=7) == "t4"
+    assert c_t4.AMP_DTYPE == "fp16"
+
+    # 2. Verify 100% 2D token grid resolution across 64-padded & non-square aspect ratios (and None on 77-tok K/V)
+    from typing import Optional, Tuple
+    lora_src = (PROJECT_ROOT / "models" / "lora_layers.py").read_text(encoding="utf-8")
+    tree = ast.parse(lora_src, filename="lora_layers.py")
+    fn_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "resolve_2d_token_grid"]
+    assert len(fn_nodes) == 1, "resolve_2d_token_grid missing from models/lora_layers.py"
+    ns = {"math": math, "Optional": Optional, "Tuple": Tuple}
+    mod_ast = ast.Module(body=fn_nodes, type_ignores=[])
+    exec(compile(mod_ast, "lora_layers.py", "exec"), ns)
+    resolve_2d_token_grid = ns["resolve_2d_token_grid"]
+
+    test_dims = [(512, 512), (512, 384), (384, 512), (384, 384), (512, 296), (344, 512), (448, 640)]
+    for h_raw, w_raw in test_dims:
+        pad_h = (64 - h_raw % 64) % 64
+        pad_w = (64 - w_raw % 64) % 64
+        hp, wp = h_raw + pad_h, w_raw + pad_w
+        ch, cw = hp // 8, wp // 8
+        for lvl in range(4):
+            resolved = resolve_2d_token_grid(hp, wp, ch * cw)
+            assert resolved == (ch, cw), f"Failed 64-padded 2D routing at {(hp, wp)} lvl={lvl}: got {resolved}"
+            ch, cw = (ch + 1) // 2, (cw + 1) // 2
+        # Even unpadded 8x-aligned non-square images resolve 100% of UNet stages via ceil-halving!
+        uh, uw = (h_raw // 8) * 8, (w_raw // 8) * 8
+        ch, cw = uh // 8, uw // 8
+        for lvl in range(4):
+            resolved = resolve_2d_token_grid(uh, uw, ch * cw)
+            assert resolved == (ch, cw), f"Failed unpadded non-square 2D routing at {(uh, uw)} lvl={lvl}: got {resolved}"
+            ch, cw = (ch + 1) // 2, (cw + 1) // 2
+        assert resolve_2d_token_grid(hp, wp, 77) is None, "77-token cross-attn K/V must not match 2D grid!"
+
+    # 3. Verify 0% GT bicubic upscaling on small images, multi-aspect buckets, and 5-bucket stratified validation
+    with tempfile.TemporaryDirectory() as tmp:
+        tr_dir = Path(tmp) / "train"
+        va_dir = Path(tmp) / "val"
+        tr_dir.mkdir(parents=True, exist_ok=True)
+        va_dir.mkdir(parents=True, exist_ok=True)
+        rng = np.random.default_rng(2026)
+        small_img = rng.integers(20, 235, size=(300, 340, 3), dtype=np.uint8)
+        large_img = rng.integers(20, 235, size=(1080, 1280, 3), dtype=np.uint8)
+        cv2.imwrite(str(tr_dir / "small.png"), small_img)
+        for k in range(5):
+            cv2.imwrite(str(tr_dir / f"large_{k}.png"), large_img)
+            cv2.imwrite(str(va_dir / f"val_{k}.png"), large_img)
+
+        cfg = Config()
+        cfg.TRAIN_DATASET_PATH = str(tr_dir)
+        cfg.VAL_DATASET_PATH = str(va_dir)
+        ds_tr = create_controllable_dataset(cfg, is_train=True, verbose=False)
+        ds_va = create_controllable_dataset(cfg, is_train=False, verbose=False)
+
+        # Reflect-pad check on <512px image (zero bicubic upscaling blur!)
+        padded_crop = ds_tr._crop_and_augment(small_img, allow_geom=False, target_hw=(512, 512), rng=rng, allow_downscale=True)
+        assert padded_crop.shape == (512, 512, 3)
+        assert np.array_equal(padded_crop[:300, :340], small_img), "Small image must be reflect-padded without bicubic upscaling!"
+
+        # Discrete {1.0, 1.5, 2.0} downscale tiers only
+        seen_tiers = set()
+        for _ in range(30):
+            _ = ds_tr._crop_and_augment(large_img, target_hw=(512, 512), rng=rng, allow_downscale=True)
+            seen_tiers.add(round(ds_tr._last_downscale_factor, 2))
+        assert seen_tiers.issubset({1.0, 1.5, 2.0}) and len(seen_tiers) >= 2, f"Unexpected downscale tiers: {seen_tiers}"
+
+        # Multi-aspect shapes via ASPECT_BUCKET_STRIDE
+        assert tuple(ds_tr[0]["source"].shape) == (3, 512, 512)
+        assert tuple(ds_tr[1 * ASPECT_BUCKET_STRIDE]["source"].shape) == (3, 512, 384)
+        assert tuple(ds_tr[2 * ASPECT_BUCKET_STRIDE]["source"].shape) == (3, 384, 512)
+        assert tuple(ds_tr[3 * ASPECT_BUCKET_STRIDE]["source"].shape) == (3, 384, 384)
+
+        # 5-bucket stratified validation
+        val_buckets = {ds_va[i]["val_bucket"] for i in range(len(ds_va))}
+        assert val_buckets == {"synthetic", "real_motion", "scene_text", "lr_upscaled", "clean_fp"}, val_buckets
+
+    print("[PASS] V8 Gate-0 invariants (G4/L4 profiles, 100% non-square 2D routing, 0% GT upscale & 5-bucket val) verified.")
+
+
 if __name__ == "__main__":
     test_syntax_all_files()
     try:
@@ -1517,6 +1617,7 @@ if __name__ == "__main__":
         test_showcase_exporter_offline()
         test_profile_model_offline()
         test_hf_space_deployment_offline()
+        test_v8_gate0_offline()
     except ImportError as exc:
         print(f"[SKIP] NumPy/OpenCV check skipped in current env ({exc}).")
 

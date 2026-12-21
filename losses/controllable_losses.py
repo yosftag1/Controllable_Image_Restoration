@@ -124,9 +124,12 @@ class MultiLayerVGGPerceptual(nn.Module):
         use_dists_texture: bool = False,
     ) -> torch.Tensor:
         # Always full-res un-blurred RGB (never pre-blurring Stage-1 perceptual features!)
-        x = (pred_01.float() - self.mean) / self.std
+        in_dtype = pred_01.dtype if (pred_01.dtype == torch.bfloat16) else torch.float32
+        mean = self.mean.to(device=pred_01.device, dtype=in_dtype)
+        std = self.std.to(device=pred_01.device, dtype=in_dtype)
+        x = (pred_01.to(dtype=in_dtype) - mean) / std
         with torch.no_grad():
-            y_in = (target_01.float() - self.mean) / self.std
+            y_in = (target_01.to(dtype=in_dtype) - mean) / std
 
         total_pos = pred_01.new_zeros((), dtype=torch.float32)
 
@@ -135,36 +138,36 @@ class MultiLayerVGGPerceptual(nn.Module):
             with torch.no_grad():
                 y_in = block(y_in)
 
-            with torch.amp.autocast(device_type=x.device.type, enabled=False):
-                x_f = x.float()
-                y_f = y_in.detach().float()
+            # Upcast normalization & covariance divisions to FP32 while letting VGG convs run in BF16/AMP
+            x_f = x.float()
+            y_f = y_in.detach().float()
 
-                if spatial_weight is not None:
-                    w_l = F.adaptive_avg_pool2d(spatial_weight.float(), output_size=x_f.shape[-2:])
-                    w_l = w_l / w_l.mean(dim=(2, 3), keepdim=True).clamp(min=1e-4)
-                else:
-                    w_l = None
+            if spatial_weight is not None:
+                w_l = F.adaptive_avg_pool2d(spatial_weight.float(), output_size=x_f.shape[-2:])
+                w_l = w_l / w_l.mean(dim=(2, 3), keepdim=True).clamp(min=1e-4)
+            else:
+                w_l = None
 
-                x_unit = x_f / torch.sqrt(torch.sum(x_f * x_f, dim=1, keepdim=True) + 1e-8)
-                y_unit = y_f / torch.sqrt(torch.sum(y_f * y_f, dim=1, keepdim=True) + 1e-8)
-                lpips_map = 0.5 * ((x_unit - y_unit) ** 2).sum(dim=1, keepdim=True)
+            x_unit = x_f / torch.sqrt(torch.sum(x_f * x_f, dim=1, keepdim=True) + 1e-8)
+            y_unit = y_f / torch.sqrt(torch.sum(y_f * y_f, dim=1, keepdim=True) + 1e-8)
+            lpips_map = 0.5 * ((x_unit - y_unit) ** 2).sum(dim=1, keepdim=True)
 
-                if use_dists_texture:
-                    dists_map = self._true_dists_map(x_f, y_f)
-                    if dists_map.shape[-2:] != lpips_map.shape[-2:]:
-                        dists_map = F.interpolate(
-                            dists_map, size=lpips_map.shape[-2:], mode="bilinear", align_corners=False
-                        )
-                    comb_map = 0.40 * lpips_map + 0.60 * dists_map
-                else:
-                    comb_map = lpips_map
+            if use_dists_texture:
+                dists_map = self._true_dists_map(x_f, y_f)
+                if dists_map.shape[-2:] != lpips_map.shape[-2:]:
+                    dists_map = F.interpolate(
+                        dists_map, size=lpips_map.shape[-2:], mode="bilinear", align_corners=False
+                    )
+                comb_map = 0.40 * lpips_map + 0.60 * dists_map
+            else:
+                comb_map = lpips_map
 
-                if w_l is not None:
-                    pos_dist = (comb_map * w_l).mean(dim=(1, 2, 3))
-                else:
-                    pos_dist = comb_map.mean(dim=(1, 2, 3))
+            if w_l is not None:
+                pos_dist = (comb_map * w_l).mean(dim=(1, 2, 3))
+            else:
+                pos_dist = comb_map.mean(dim=(1, 2, 3))
 
-                total_pos = total_pos + sw * pos_dist.mean()
+            total_pos = total_pos + sw * pos_dist.mean()
 
         return total_pos
 
@@ -204,23 +207,69 @@ class MultiScaleEdgeGradientLoss(nn.Module):
         target_01: torch.Tensor,
         spatial_weight: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        with torch.amp.autocast(device_type=pred_01.device.type, enabled=False):
-            p_y = (pred_01.float() * self.luma_w).sum(dim=1, keepdim=True)
-            t_y = (target_01.detach().float() * self.luma_w).sum(dim=1, keepdim=True)
+        p_y = (pred_01.float() * self.luma_w).sum(dim=1, keepdim=True)
+        t_y = (target_01.detach().float() * self.luma_w).sum(dim=1, keepdim=True)
 
-            if spatial_weight is not None:
-                w1 = F.adaptive_avg_pool2d(spatial_weight.float(), output_size=p_y.shape[-2:])
-                w1 = w1 / w1.mean(dim=(2, 3), keepdim=True).clamp(min=1e-4)
-            else:
-                w1 = None
+        if spatial_weight is not None:
+            w1 = F.adaptive_avg_pool2d(spatial_weight.float(), output_size=p_y.shape[-2:])
+            w1 = w1 / w1.mean(dim=(2, 3), keepdim=True).clamp(min=1e-4)
+        else:
+            w1 = None
 
-            loss = self._edge_loss_single_scale(p_y, t_y, w1)
-            if p_y.shape[-2] >= 32 and p_y.shape[-1] >= 32:
-                p_half = F.avg_pool2d(p_y, kernel_size=2, stride=2)
-                t_half = F.avg_pool2d(t_y, kernel_size=2, stride=2)
-                w2 = F.avg_pool2d(w1, kernel_size=2, stride=2) if w1 is not None else None
-                loss = 0.65 * loss + 0.35 * self._edge_loss_single_scale(p_half, t_half, w2)
-            return loss
+        loss_1x = self._edge_loss_single_scale(p_y, t_y, w1)
+        if p_y.shape[-2] < 32 or p_y.shape[-1] < 32:
+            return loss_1x
+
+        p_half = F.avg_pool2d(p_y, kernel_size=2, stride=2)
+        t_half = F.avg_pool2d(t_y, kernel_size=2, stride=2)
+        w2 = F.avg_pool2d(w1, kernel_size=2, stride=2) if w1 is not None else None
+        loss_2x = self._edge_loss_single_scale(p_half, t_half, w2)
+
+        if p_y.shape[-2] >= 64 and p_y.shape[-1] >= 64:
+            p_qtr = F.avg_pool2d(p_half, kernel_size=2, stride=2)
+            t_qtr = F.avg_pool2d(t_half, kernel_size=2, stride=2)
+            w4 = F.avg_pool2d(w2, kernel_size=2, stride=2) if w2 is not None else None
+            loss_4x = self._edge_loss_single_scale(p_qtr, t_qtr, w4)
+            return 0.55 * loss_1x + 0.30 * loss_2x + 0.15 * loss_4x
+        return 0.65 * loss_1x + 0.35 * loss_2x
+
+
+class HaarWaveletHighFreqLoss(nn.Module):
+    """Exact 1-level 2D orthogonal Haar wavelet (`LH, HL, HH`) high-frequency Charbonnier loss.
+
+    Supervises 1-2px horizontal, vertical, and diagonal stroke energy directly without FFT ringing.
+    """
+
+    def __init__(self, eps: float = 1e-3):
+        super().__init__()
+        self.eps_sq = float(eps) * float(eps)
+        lh = torch.tensor([[0.5, 0.5], [-0.5, -0.5]], dtype=torch.float32)
+        hl = torch.tensor([[0.5, -0.5], [0.5, -0.5]], dtype=torch.float32)
+        hh = torch.tensor([[0.5, -0.5], [-0.5, 0.5]], dtype=torch.float32)
+        bank_1ch = torch.stack([lh, hl, hh], dim=0).unsqueeze(1)  # [3, 1, 2, 2]
+        self.register_buffer("haar_hf_rgb", bank_1ch.repeat(3, 1, 1, 1), persistent=False)  # [9, 1, 2, 2]
+
+    def forward(
+        self,
+        pred_01: torch.Tensor,
+        target_01: torch.Tensor,
+        spatial_weight: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        p = pred_01.float()
+        t = target_01.detach().float()
+        pad_h = p.shape[-2] % 2
+        pad_w = p.shape[-1] % 2
+        if pad_h or pad_w:
+            p = F.pad(p, (0, pad_w, 0, pad_h), mode="replicate")
+            t = F.pad(t, (0, pad_w, 0, pad_h), mode="replicate")
+        wp = F.conv2d(p, self.haar_hf_rgb, stride=2, groups=3)
+        wt = F.conv2d(t, self.haar_hf_rgb, stride=2, groups=3)
+        diff = torch.sqrt((wp - wt) ** 2 + self.eps_sq)
+        if spatial_weight is not None:
+            w_sub = F.adaptive_avg_pool2d(spatial_weight.float(), output_size=wp.shape[-2:])
+            w_sub = w_sub / w_sub.mean(dim=(2, 3), keepdim=True).clamp(min=1e-4)
+            return (diff * w_sub).mean()
+        return diff.mean()
 
 
 # Backward-compatible symbol alias
@@ -366,8 +415,9 @@ class UNetPixelDiscriminatorSN(nn.Module):
         self.conv9 = nn.Conv2d(num_feat, 1, 3, 1, 1)
 
     def forward(self, x_01: torch.Tensor) -> torch.Tensor:
-        with torch.amp.autocast(device_type=x_01.device.type, enabled=False):
-            x = x_01.float() * 2.0 - 1.0
+        use_bf16 = torch.is_autocast_enabled() and torch.get_autocast_gpu_dtype() == torch.bfloat16
+        with torch.amp.autocast(device_type=x_01.device.type, enabled=use_bf16, dtype=torch.bfloat16):
+            x = (x_01.to(torch.bfloat16) if use_bf16 else x_01.float()) * 2.0 - 1.0
             x0 = F.leaky_relu(self.conv0(x), 0.2)
             x1 = F.leaky_relu(self.conv1(x0), 0.2)
             x2 = F.leaky_relu(self.conv2(x1), 0.2)
@@ -390,7 +440,7 @@ class UNetPixelDiscriminatorSN(nn.Module):
 
             out = F.leaky_relu(self.conv7(x6), 0.2)
             out = F.leaky_relu(self.conv8(out), 0.2)
-            return self.conv9(out)  # [B, 1, H, W]
+            return self.conv9(out).float()  # [B, 1, H, W]
 
     def compute_g_loss(
         self,
@@ -435,6 +485,33 @@ class UNetPixelDiscriminatorSN(nn.Module):
             loss_d = (d_real * 0.0 + d_fake * 0.0).mean()
         return loss_d, float(d_real.detach().mean().item()), float(d_fake.detach().mean().item())
 
+    @classmethod
+    def compute_r1_penalty(
+        cls,
+        disc_module: nn.Module,
+        real_01: torch.Tensor,
+        clean_sample_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Lazy R1 gradient penalty `E[||grad_x D(x_real)||^2]` on clean ground-truth samples."""
+        with torch.amp.autocast(device_type=real_01.device.type, enabled=False):
+            x_real = real_01.detach().float().requires_grad_(True)
+            logits = disc_module(x_real).float()
+            grad_real = torch.autograd.grad(
+                outputs=logits.sum(),
+                inputs=x_real,
+                create_graph=True,
+                retain_graph=True,
+                only_inputs=True,
+            )[0]
+            r1_per_sample = grad_real.square().mean(dim=(1, 2, 3))
+            if clean_sample_mask is not None:
+                cm = clean_sample_mask.to(device=real_01.device, dtype=torch.float32).view(-1).clamp(0.0, 1.0)
+                cm_sum = cm.sum()
+                if float(cm_sum.item()) > 1e-4:
+                    return (r1_per_sample * cm).sum() / cm_sum.clamp(min=1.0)
+                return (r1_per_sample * 0.0).mean()
+            return r1_per_sample.mean()
+
 
 class ControllableRestorationLoss(nn.Module):
     """Crisp phase-aligned 2-stage objective (Charbonnier, Latent, Un-blurred VGG/True-DISTS, Edge Grad, Idle)."""
@@ -463,6 +540,7 @@ class ControllableRestorationLoss(nn.Module):
                 )
         self.edge_grad = MultiScaleEdgeGradientLoss()
         self.freq_edge = self.edge_grad  # Backward-compatible attribute alias
+        self.wavelet_hf = HaarWaveletHighFreqLoss()
 
         b1d = torch.tensor([1.0, 4.0, 6.0, 4.0, 1.0], dtype=torch.float32) / 16.0
         b2d = (b1d[:, None] * b1d[None, :]).view(1, 1, 5, 5).repeat(3, 1, 1, 1)
@@ -546,7 +624,10 @@ class ControllableRestorationLoss(nn.Module):
         action_map: torch.Tensor,
         src_01: Optional[torch.Tensor] = None,
         hat_z_0: Optional[torch.Tensor] = None,
+        hat_z_1: Optional[torch.Tensor] = None,
         z_tgt: Optional[torch.Tensor] = None,
+        restorer_model: Optional[nn.Module] = None,
+        run_csd: bool = True,
         detail_scale: float = 0.0,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         d = min(1.0, max(0.0, float(detail_scale)))
@@ -558,9 +639,11 @@ class ControllableRestorationLoss(nn.Module):
 
         spatial_w = self._build_spatial_focus_weight(action_map)
         l1_full = self.charbonnier_loss(pred_01, target_01, spatial_w)
+        fid_l1_w = float(getattr(self.config, "JOINT_FID_L1_WEIGHT", 1.0))
+
+        # Active in BOTH phased Phase B and joint/finetune modes whenever JOINT_DET_L1_LOWPASS=True!
         if (
-            getattr(self.config, "FINETUNE_DETAIL", False)
-            and getattr(self.config, "JOINT_DET_L1_LOWPASS", False)
+            bool(getattr(self.config, "JOINT_DET_L1_LOWPASS", True))
             and d > 0.0
             and pred_01.shape[-2] >= 16
             and pred_01.shape[-1] >= 16
@@ -570,22 +653,39 @@ class ControllableRestorationLoss(nn.Module):
             w_lp = F.adaptive_avg_pool2d(spatial_w, output_size=pred_lp.shape[-2:])
             w_lp = w_lp / w_lp.mean(dim=(2, 3), keepdim=True).clamp(min=1e-4)
             l1_lp = self.charbonnier_loss(pred_lp, tgt_lp, w_lp)
-            loss_l1 = (1.0 - d) * l1_full + d * l1_lp
+            det_lp_w = float(getattr(self.config, "JOINT_DET_LP_L1_WEIGHT", 0.40))
+            det_full_w = float(
+                getattr(self.config, "JOINT_DET_FULL_L1_WEIGHT", 0.0 if getattr(self.config, "FINETUNE_DETAIL", False) else 0.12)
+            )
+            det_l1_term = det_lp_w * l1_lp + det_full_w * l1_full
+            l1_term = (1.0 - d) * (fid_l1_w * l1_full) + d * det_l1_term
+            loss_l1 = (1.0 - d) * l1_full + d * (det_l1_term / max(1e-6, det_lp_w + det_full_w))
         else:
+            w_l1 = _mix("JOINT_FID_L1_WEIGHT", "JOINT_DET_L1_WEIGHT", 1.0, 0.5)
             loss_l1 = l1_full
-        w_l1 = _mix("JOINT_FID_L1_WEIGHT", "JOINT_DET_L1_WEIGHT", 1.0, 0.5)
+            l1_term = w_l1 * loss_l1
 
         if hat_z_0 is not None and z_tgt is not None:
             loss_lat_full = self.latent_reconstruction_loss(
                 hat_z_0, z_tgt, spatial_weight=spatial_w, lowpass_only=False
             )
+            if (
+                d <= 1e-4
+                and hat_z_1 is not None
+                and hat_z_1 is not hat_z_0
+                and hat_z_1.requires_grad
+            ):
+                loss_z1 = self.latent_reconstruction_loss(
+                    hat_z_1, z_tgt, spatial_weight=spatial_w, lowpass_only=False
+                )
+                loss_lat_full = 0.35 * loss_z1 + 0.65 * loss_lat_full
             loss_lat_lp = self.latent_reconstruction_loss(
                 hat_z_0, z_tgt, spatial_weight=spatial_w, lowpass_only=True
             )
             loss_latent = (1.0 - d) * loss_lat_full + d * loss_lat_lp
         else:
             loss_latent = pred_01.new_zeros((), dtype=torch.float32)
-        w_lat = _mix("JOINT_FID_LATENT_WEIGHT", "JOINT_DET_LATENT_WEIGHT", 0.25, 0.05)
+        w_lat = _mix("JOINT_FID_LATENT_WEIGHT", "JOINT_DET_LATENT_WEIGHT", 0.20, 0.08)
 
         loss_preserve = (
             self.idle_preservation_loss(pred_01, src_01, action_map)
@@ -594,29 +694,67 @@ class ControllableRestorationLoss(nn.Module):
         )
         w_pres = float(getattr(self.config, "LOSS_PRESERVE_WEIGHT", 0.50))
 
-        w_perc = _mix("JOINT_FID_LPIPS_WEIGHT", "JOINT_DET_LPIPS_WEIGHT", 0.5, 1.0)
-        loss_perc = (
-            self.lpips_loss(pred_01, target_01, spatial_weight=spatial_w)
-            if w_perc > 0.0
-            else pred_01.new_zeros((), dtype=torch.float32)
-        )
+        use_cov_dists = bool(getattr(self.config, "JOINT_USE_COVARIANCE_DISTS", True))
+        det_perc_key = "JOINT_DET_DISTS_WEIGHT" if use_cov_dists else "JOINT_DET_LPIPS_WEIGHT"
+        w_perc = _mix("JOINT_FID_LPIPS_WEIGHT", det_perc_key, 0.25, 0.65)
+        if w_perc > 0.0:
+            if use_cov_dists:
+                loss_perc = self.perceptual(
+                    pred_01,
+                    target_01,
+                    spatial_weight=spatial_w,
+                    use_dists_texture=(d > 0.05),
+                )
+            else:
+                loss_perc = self.lpips_loss(pred_01, target_01, spatial_weight=spatial_w)
+        else:
+            loss_perc = pred_01.new_zeros((), dtype=torch.float32)
 
-        w_edge = _mix("JOINT_FID_EDGE_WEIGHT", "JOINT_DET_EDGE_WEIGHT", 0.25, 0.10)
+        w_edge = _mix("JOINT_FID_EDGE_WEIGHT", "JOINT_DET_EDGE_WEIGHT", 0.30, 0.30)
         loss_edge = (
             self.edge_grad(pred_01, target_01, spatial_weight=spatial_w)
             if w_edge > 0.0
             else pred_01.new_zeros((), dtype=torch.float32)
         )
 
-        total = w_l1 * loss_l1 + w_lat * loss_latent + w_pres * loss_preserve + w_perc * loss_perc + w_edge * loss_edge
+        w_wav = _mix("JOINT_FID_WAVELET_WEIGHT", "JOINT_DET_WAVELET_WEIGHT", 0.15, 0.05)
+        loss_wav = (
+            self.wavelet_hf(pred_01, target_01, spatial_weight=spatial_w)
+            if w_wav > 0.0
+            else pred_01.new_zeros((), dtype=torch.float32)
+        )
+
+        total = (
+            l1_term
+            + w_lat * loss_latent
+            + w_pres * loss_preserve
+            + w_perc * loss_perc
+            + w_edge * loss_edge
+            + w_wav * loss_wav
+        )
+
+        loss_csd = pred_01.new_zeros((), dtype=torch.float32)
+        csd_w = float(getattr(self.config, "LOSS_CSD_WEIGHT", 0.0))
+        if (
+            run_csd
+            and d >= 0.25
+            and csd_w > 0.0
+            and restorer_model is not None
+            and hat_z_0 is not None
+            and z_tgt is not None
+        ):
+            loss_csd = restorer_model.compute_target_anchored_csd_loss(hat_z_0, z_tgt, action_map)
+            total = total + (csd_w * d) * loss_csd
+
         metrics = {
             "l1": float(loss_l1.detach().item()),
             "lat": float(loss_latent.detach().item()),
             "perc": float(loss_perc.detach().item()),
             "edge": float(loss_edge.detach().item()),
+            "wav": float(loss_wav.detach().item()),
             "freq": float(loss_edge.detach().item()),
             "pres": float(loss_preserve.detach().item()),
-            "csd": 0.0,
+            "csd": float(loss_csd.detach().item()),
             "d": d,
             "total": float(total.detach().item()),
         }
@@ -644,7 +782,10 @@ class ControllableRestorationLoss(nn.Module):
                 action_map,
                 src_01=src_01,
                 hat_z_0=hat_z_0,
+                hat_z_1=hat_z_1,
                 z_tgt=z_tgt,
+                restorer_model=restorer_model,
+                run_csd=run_csd,
                 detail_scale=float(detail_scale),
             )
         is_detail_stage = stage == "semantic_stage"
@@ -729,6 +870,16 @@ class ControllableRestorationLoss(nn.Module):
             loss_edge = self.edge_grad(pred_01, target_01, spatial_weight=spatial_w)
             total = total + edge_w * loss_edge
 
+        wav_w = (
+            float(getattr(self.config, "LOSS_WAVELET_HF_WEIGHT", 0.15))
+            if stage == "pixel_stage"
+            else float(getattr(self.config, "JOINT_DET_WAVELET_WEIGHT", 0.05))
+        )
+        loss_wav = pred_01.new_zeros((), dtype=torch.float32)
+        if wav_w > 0.0:
+            loss_wav = self.wavelet_hf(pred_01, target_01, spatial_weight=spatial_w)
+            total = total + wav_w * loss_wav
+
         loss_csd = pred_01.new_zeros((), dtype=torch.float32)
         csd_w = float(getattr(self.config, "LOSS_CSD_WEIGHT", 0.0))
         if (
@@ -747,6 +898,7 @@ class ControllableRestorationLoss(nn.Module):
             "lat": float(loss_latent.detach().item()),
             "perc": float(loss_perc.detach().item()),
             "edge": float(loss_edge.detach().item()),
+            "wav": float(loss_wav.detach().item()),
             "freq": float(loss_edge.detach().item()),
             "pres": float(loss_preserve.detach().item()),
             "csd": float(loss_csd.detach().item()),

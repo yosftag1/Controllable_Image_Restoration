@@ -32,6 +32,24 @@ from utils.semantic_mask import (
 )
 
 
+def _resolve_inference_amp_dtype(config: Config, device: torch.device) -> torch.dtype:
+    """Resolve BF16 on Ada L4 / Blackwell G4 (`sm_80+`) or FP16 on older CUDA GPUs."""
+    if device.type != "cuda":
+        return torch.float32
+    raw = str(getattr(config, "AMP_DTYPE", "auto") or "auto").strip().lower()
+    if raw in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if raw in ("fp16", "float16"):
+        return torch.float16
+    try:
+        cc_major, _ = torch.cuda.get_device_capability(device)
+        if cc_major >= 8 and torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+    except Exception:
+        pass
+    return torch.float16
+
+
 def _apply_clamped_unsharp(
     rgb_u8: np.ndarray,
     amount: float,
@@ -146,11 +164,33 @@ class ControllableInferencer:
     def _sync_config_from_dict(self, cfg_dict: dict) -> None:
         for key, val in cfg_dict.items():
             setattr(self.config, key, val)
-        # Checkpoints saved before learned skip-fade / fidelity decoder LoRA existed -> legacy architecture
-        if cfg_dict and "SKIP_FADE_MODE" not in cfg_dict:
-            self.config.SKIP_FADE_MODE = "fixed"
-        if cfg_dict and "VAE_DEC_PIX_LORA_RANK" not in cfg_dict:
-            self.config.VAE_DEC_PIX_LORA_RANK = 0
+        # Backward compatibility: checkpoints saved before V8 default cleanly to legacy V7 architecture
+        if cfg_dict:
+            if "SKIP_BRIDGE_MODE" not in cfg_dict:
+                self.config.SKIP_BRIDGE_MODE = "legacy_3scale"
+            if "SKIP_FADE_MODE" not in cfg_dict:
+                self.config.SKIP_FADE_MODE = "fixed"
+            if "VAE_DEC_PIX_LORA_RANK" not in cfg_dict:
+                self.config.VAE_DEC_PIX_LORA_RANK = 0
+            if "VAE_ENC_LORA_RANK" not in cfg_dict:
+                self.config.VAE_ENC_LORA_RANK = 0
+            if "USE_DINO_SPATIAL_ADAPTERS" not in cfg_dict:
+                self.config.USE_DINO_SPATIAL_ADAPTERS = False
+            if "DINO_CROSS_TOKENS" not in cfg_dict:
+                self.config.DINO_CROSS_TOKENS = 16
+            if "SPATIAL_MOD_KERNEL_SIZE" not in cfg_dict:
+                self.config.SPATIAL_MOD_KERNEL_SIZE = 1
+            if "RESIDUAL_LATENT_PRED" not in cfg_dict:
+                self.config.RESIDUAL_LATENT_PRED = False
+            if "SIGNAL_MATCH_LATENT_INPUT" not in cfg_dict:
+                self.config.SIGNAL_MATCH_LATENT_INPUT = False
+            if "LORA_MULTI_EXPERT_NORM" not in cfg_dict:
+                self.config.LORA_MULTI_EXPERT_NORM = False
+            if "RADIOMETRIC_STRUCT_RAMP" not in cfg_dict:
+                self.config.RADIOMETRIC_STRUCT_RAMP = 0.08
+                self.config.RADIOMETRIC_SMOOTH_HERMITE = False
+            if "PAD_MULTIPLE" not in cfg_dict:
+                self.config.PAD_MULTIPLE = 8
         if hasattr(self.config, "DEGRADATION_TYPES"):
             self.config.NUM_ACTIONS = len(self.config.DEGRADATION_TYPES)
 
@@ -374,10 +414,17 @@ class ControllableInferencer:
             if tile_overlap is None
             else int(tile_overlap)
         )
-        if tile_size is None and up_factor >= 2 and self.device.type == "cuda" and eff_tile > 0:
+        if (
+            tile_size is None
+            and up_factor >= 2
+            and self.device.type == "cuda"
+            and eff_tile > 0
+            and not bool(getattr(self.config, "LOCK_TILE_SIZE_ON_UPSCALE", True))
+        ):
             eff_tile = max(eff_tile, 768)
             eff_overlap = max(eff_overlap, 128)
         use_amp = (self.device.type == "cuda") and self.config.USE_AMP
+        amp_dtype = _resolve_inference_amp_dtype(self.config, self.device)
 
         target_h, target_w = image_rgb_u8.shape[:2]
         ss_factor = float(supersample_scale or 1.0)
@@ -438,7 +485,7 @@ class ControllableInferencer:
                         mask_2d=pre_mask,
                         device=self.device,
                     )
-                with torch.amp.autocast("cuda", enabled=use_amp):
+                with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                     pre_out_t = self.model.sample(
                         src_01=pre_src_t,
                         action_input=pre_overlay,
@@ -520,7 +567,7 @@ class ControllableInferencer:
             pred_t = src_t
             traj_tensors = [src_t] if return_trajectory else None
         else:
-            with torch.amp.autocast("cuda", enabled=use_amp):
+            with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                 out = self.model.sample(
                     src_01=src_t,
                     action_input=overlay,
@@ -553,7 +600,7 @@ class ControllableInferencer:
                     if resolved_mask is not None
                     else None
                 )
-                with torch.amp.autocast("cuda", enabled=use_amp):
+                with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                     pred_t = self.refiner.refine(
                         restored_01=pred_t,
                         strength=gated_gen_strength,
@@ -771,9 +818,9 @@ def main():
     parser.add_argument(
         "--step-mode",
         type=str,
-        choices=["legacy", "latent_fractional", "latent_damped", "rgb_fractional"],
+        choices=["legacy", "latent_two_step", "latent_fractional", "latent_damped", "rgb_fractional", "rgb_progressive"],
         default="legacy",
-        help="Multi-step integration mode when --steps > 1 (default: legacy)",
+        help="Multi-step integration mode when --steps > 1 (e.g. latent_two_step for 499->249 motion unroll)",
     )
     parser.add_argument(
         "--skip-preserve",

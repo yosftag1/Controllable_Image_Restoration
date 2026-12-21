@@ -69,7 +69,7 @@ def build_space_requirements(hardware: str = "zerogpu") -> str:
 
 
 def build_space_readme(
-    title: str = "Controllable Image Restoration (V7 SD-Turbo)",
+    title: str = "Controllable Image Restoration (V8-Turbo CFW)",
     sdk_version: str = "5.23.1",
     hardware: str = "zerogpu",
     hf_repo_id: Optional[str] = None,
@@ -95,10 +95,10 @@ pinned: false
 
 # {title}
 
-Interactive live demo for **Controllable Pretrained Image Restoration (V7 — SD-Turbo Crisp 7-Control)**:
+Interactive live demo for **Controllable Pretrained Image Restoration (V8-Turbo — 4-Scale Discrepancy CFW + 5-Expert LoRA-MoE)**:
 - **5 orthogonal `[0, 1]` artifact sliders:** `denoise`, `deartifact`, `deblur_motion`, `super_resolution`, `dehaze`
 - **2 directional `[-1, +1]` radiometric sliders:** `exposure` and `warmth`
-- **Continuous fidelity-to-detail dial (`detail_scale`)**, **2× / 4× Super-Resolution**, and optional **Stage-2 `UNetFeatureCorrector`**
+- **4-Scale Discrepancy-Gated CFW (`1x`..`1/8x`)**, **Continuous Crisp Detail dial (`detail_scale`)**, and **2× / 4× Super-Resolution**
 - **30 ms 1-click DINOv2-Reg semantic object masking** for independent foreground vs. background control
 
 {repo_note}
@@ -113,7 +113,7 @@ def stage_space_bundle(
     hardware: str = "zerogpu",
     sdk_version: str = "5.23.1",
     hf_repo_id: Optional[str] = None,
-    title: str = "Controllable Image Restoration (V7 SD-Turbo)",
+    title: str = "Controllable Image Restoration (V8-Turbo CFW)",
     source_root: Path = PROJECT_ROOT,
 ) -> Dict[str, object]:
     """Assemble a clean, self-contained Hugging Face Space directory."""
@@ -182,7 +182,7 @@ def main() -> None:
         help="Target Hugging Face Spaces hardware tier (default: zerogpu)",
     )
     parser.add_argument("--sdk-version", type=str, default="5.23.1", help="Gradio SDK version for Space README")
-    parser.add_argument("--title", type=str, default="Controllable Image Restoration (V7 SD-Turbo)")
+    parser.add_argument("--title", type=str, default="Controllable Image Restoration (V8-Turbo CFW)")
     parser.add_argument("--staging-dir", type=str, default="./_hf_space_staging", help="Local bundle staging directory")
     parser.add_argument("--push", action="store_true", help="Create/update the Space on Hugging Face Hub")
     parser.add_argument("--private", action="store_true", help="Create Space as private when using --push")

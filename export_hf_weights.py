@@ -127,7 +127,7 @@ def render_model_card(
     fc_bytes: Optional[int] = None,
     fc_meta: Optional[dict] = None,
 ) -> str:
-    title = repo_id or "Controllable Image Restoration (V7 — SD-Turbo)"
+    title = repo_id or "Controllable Image Restoration (V8-Turbo — 4-Scale CFW)"
     fc_row = (
         f"| `feature_corrector_best.pt` | Stage-2 `UNetFeatureCorrector` (`{', '.join(fc_meta['blocks'])}`) | "
         f"`{fc_meta['params'] / 1e6:.2f}M` | `{dtype_str}` | `{_fmt_mb(fc_bytes)}` |\n"
@@ -149,9 +149,9 @@ library_name: diffusers
 
 # {title}
 
-Weights-only inference adapters for **Controllable Pretrained Image Restoration (V7 — SD-Turbo Crisp 7-Control)**:
+Weights-only inference adapters for **Controllable Pretrained Image Restoration (V8-Turbo — 4-Scale Discrepancy CFW + 5-Expert LoRA-MoE)**:
 an orthogonal, spatially controllable 1-step diffusion restoration framework built on frozen
-`facebook/dinov2-with-registers-base` and 1-step ADD-distilled `stabilityai/sd-turbo` (`t = 499`).
+`facebook/dinov2-with-registers-base` and signal-matched residual `stabilityai/sd-turbo` (`t = 249`, with `499 -> 249` 2-step motion unroll).
 
 - **Code & Training Scripts:** [GitHub Repository](https://github.com/yosftag1/Controllable_Image_Restoration)
 - **Interactive Paper-Style Explainer & Benchmarks:** [yosftag1.github.io/Controllable_Image_Restoration](https://yosftag1.github.io/Controllable_Image_Restoration/)
