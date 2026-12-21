@@ -286,10 +286,11 @@ class Config:
     FP16_FROZEN_BASE = True             # Casts frozen UNet/VAE/DINOv2 to active AMP dtype (BF16 on L4/G4, FP16 on T4)
     CHANNELS_LAST = "auto"              # Auto-enables NHWC Tensor-Core layout on sm_80+ (L4 / G4)
     LPIPS_FP16 = True
-    CUDNN_BENCHMARK = True
-    GRADIENT_CHECKPOINTING = True
-    AUTO_DISABLE_GRAD_CKPT_VRAM_GB = 38.0  # Auto-turns GRADIENT_CHECKPOINTING=False on A100-40GB (39.5 GiB) & 96 GB G4 (-35% time)
-    USE_TORCH_COMPILE = False           # Enable via --compile on L4 / G4
+    CUDNN_BENCHMARK = False             # Avoids 30-65s per-aspect-bucket cuDNN autotune stalls & 1.5 GB probe workspaces
+    GRADIENT_CHECKPOINTING = True       # UNet gradient checkpointing (disabled automatically on A100-40GB / G4-96GB)
+    VAE_GRADIENT_CHECKPOINTING = True   # Per-ResNet 512x512 SkipVAE checkpointing (saves ~8-12 GB peak VRAM at <4% cost)
+    AUTO_DISABLE_GRAD_CKPT_VRAM_GB = 38.0  # Auto-turns UNet GRADIENT_CHECKPOINTING=False on A100-40GB & 96 GB G4
+    USE_TORCH_COMPILE = False           # Enable via --compile (zero-graph-break Triton mode='default')
     FUSED_ADAMW = True                  # Single-kernel multi-tensor fused AdamW on CUDA
     MULTI_GPU = True
     SEED = 42
@@ -460,28 +461,32 @@ def apply_gpu_hardware_profile(config: Config, profile: str = "auto", vram_gb: f
             return "cpu/default"
 
     if prof == "g4":
-        # Google Cloud G4 (RTX PRO 6000 Blackwell 96 GB) / A100-80GB / H100: 512px, zero GradCkpt, BF16, NHWC, batch=16
+        # Google Cloud G4 (RTX PRO 6000 Blackwell 96 GB) / A100-80GB / H100: 512px, UNet GradCkpt OFF, BF16, NHWC, batch=16
         config.AMP_DTYPE = "bf16"
         config.CHANNELS_LAST = True
         config.GRADIENT_CHECKPOINTING = False
+        config.VAE_GRADIENT_CHECKPOINTING = True
         config.BATCH_SIZE = 16
         config.GRAD_ACCUM_STEPS = 1
         config.NUM_WORKERS = max(int(getattr(config, "NUM_WORKERS", 8)), 12)
         config.FUSED_ADAMW = True
     elif prof == "a100":
-        # NVIDIA A100-SXM4-40GB (39.5 GiB): 512px, zero GradCkpt (~35% faster!), BF16, NHWC, batch=8 x 2 accum = 16
+        # NVIDIA A100-SXM4-40GB (39.5 GiB): UNet GradCkpt OFF (fast monolithic torch.compile) + per-ResNet VAE ckpt,
+        # batch=4 x 4 accum = 16 (~20 GB / 39.5 GB VRAM across Phase A, 2-step motion unroll & Phase-B Disc+R1+CSD)
         config.AMP_DTYPE = "bf16"
         config.CHANNELS_LAST = True
         config.GRADIENT_CHECKPOINTING = False
-        config.BATCH_SIZE = 8
-        config.GRAD_ACCUM_STEPS = 2
+        config.VAE_GRADIENT_CHECKPOINTING = True
+        config.BATCH_SIZE = 4
+        config.GRAD_ACCUM_STEPS = 4
         config.NUM_WORKERS = max(int(getattr(config, "NUM_WORKERS", 8)), 8)
         config.FUSED_ADAMW = True
     elif prof == "l4":
-        # NVIDIA L4 (Ada 24 GB GDDR6): 512px, BF16, NHWC, batch=4 x 4 accum = 16, UNet GradCkpt ON
+        # NVIDIA L4 (Ada 24 GB GDDR6): 512px, BF16, NHWC, batch=4 x 4 accum = 16, UNet + per-ResNet VAE GradCkpt ON
         config.AMP_DTYPE = "bf16"
         config.CHANNELS_LAST = True
         config.GRADIENT_CHECKPOINTING = True
+        config.VAE_GRADIENT_CHECKPOINTING = True
         config.BATCH_SIZE = 4
         config.GRAD_ACCUM_STEPS = 4
         config.NUM_WORKERS = max(int(getattr(config, "NUM_WORKERS", 8)), 8)
@@ -491,6 +496,7 @@ def apply_gpu_hardware_profile(config: Config, profile: str = "auto", vram_gb: f
         config.AMP_DTYPE = "fp16"
         config.CHANNELS_LAST = False
         config.GRADIENT_CHECKPOINTING = True
+        config.VAE_GRADIENT_CHECKPOINTING = True
         config.BATCH_SIZE = 4
         config.GRAD_ACCUM_STEPS = 2
     return prof

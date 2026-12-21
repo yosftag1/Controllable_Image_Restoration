@@ -15,6 +15,7 @@ from contextlib import contextmanager
 import gc
 import math
 import os
+import random
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -141,6 +142,15 @@ def _semantic_grid_context(
             _SEM_SPATIAL_GRID_BY_DEVICE.clear()
             _SEM_SPATIAL_GRID_BY_DEVICE.update(prev_sem_map)
             _DEFAULT_SEM_SPATIAL_GRID = prev_def_sem
+
+
+def _canonical_param_name(name: str) -> str:
+    """Strip DDP `module.` and `torch.compile` `._orig_mod.` wrappers so checkpoints stay canonical."""
+    if name.startswith("module."):
+        name = name[len("module.") :]
+    if name.startswith("_orig_mod."):
+        name = name[len("_orig_mod.") :]
+    return name.replace("._orig_mod.", ".")
 
 
 def _safe_reflect_pad(x: torch.Tensor, pad_w: int, pad_h: int) -> torch.Tensor:
@@ -1051,23 +1061,22 @@ class ControllableRestorer(nn.Module):
         out: Dict[str, torch.Tensor] = {}
         for name, param in self.named_parameters():
             if id(param) in keep_ids:
-                out[name] = param.detach().cpu()
+                out[_canonical_param_name(name)] = param.detach().cpu()
         return out
 
     def load_trainable_state_dict(self, state_dict: Dict[str, torch.Tensor], strict: bool = False):
-        if any(k.startswith("module.") for k in state_dict.keys()):
-            state_dict = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
+        norm_state = {_canonical_param_name(k): v for k, v in state_dict.items()}
 
         groups = self.get_stage_parameter_groups()
         trainable_ids = {id(p) for group in groups.values() for p in group}
-        param_map = dict(self.named_parameters())
-        buffer_map = dict(self.named_buffers())
+        param_map = {_canonical_param_name(k): v for k, v in self.named_parameters()}
+        buffer_map = {_canonical_param_name(k): v for k, v in self.named_buffers()}
 
         loaded_keys = set()
         unexpected: List[str] = []
 
         with torch.no_grad():
-            for name, tensor in state_dict.items():
+            for name, tensor in norm_state.items():
                 if name in param_map:
                     dst = param_map[name]
                     if tuple(dst.shape) != tuple(tensor.shape):
@@ -1242,11 +1251,12 @@ class ControllableRestorer(nn.Module):
             with generator_lora_context(
                 lambda_pix=0.0, lambda_sem=0.0, device=dev, spatial_action_map=None
             ), _spatial_action_context(None, device=dev), _semantic_grid_context(None, device=dev):
-                cat_z = torch.cat([z_t_stu, z_t_stu, z_t_gt, z_t_gt], dim=0).to(unet_dtype)
-                cat_t = torch.cat([t_csd, t_csd, t_csd, t_csd], dim=0)
-                cat_emb = torch.cat([pos_emb, neg_emb, pos_emb, neg_emb], dim=0)
-                raw_all = self.unet(cat_z, cat_t, encoder_hidden_states=cat_emb).sample.float()
-                raw_stu_pos, raw_stu_neg, raw_gt_pos, raw_gt_neg = raw_all.chunk(4, dim=0)
+                z_stu_cast = z_t_stu.to(unet_dtype)
+                z_gt_cast = z_t_gt.to(unet_dtype)
+                raw_stu_pos = self.unet(z_stu_cast, t_csd, encoder_hidden_states=pos_emb).sample.float()
+                raw_stu_neg = self.unet(z_stu_cast, t_csd, encoder_hidden_states=neg_emb).sample.float()
+                raw_gt_pos = self.unet(z_gt_cast, t_csd, encoder_hidden_states=pos_emb).sample.float()
+                raw_gt_neg = self.unet(z_gt_cast, t_csd, encoder_hidden_states=neg_emb).sample.float()
 
             eps_stu_pos = _to_eps(raw_stu_pos, z_t_stu)
             eps_stu_neg = _to_eps(raw_stu_neg, z_t_stu)
@@ -1325,8 +1335,8 @@ class ControllableRestorer(nn.Module):
             and two_step_prob > 0.0
             and self.training
             and self.motion_action_idx >= 0
+            and random.random() < two_step_prob
             and float(action_map[:, self.motion_action_idx].abs().max().item()) >= 0.45
-            and float(torch.rand((), device=src_01.device).item()) < two_step_prob
         ):
             t_list = self._get_motion_two_step_timesteps()
 
@@ -1378,8 +1388,9 @@ class ControllableRestorer(nn.Module):
         tq = self._ptime("unet", tq, src_01)
 
         vae_rgb = self.skip_vae.decode_with_skips(
-            hat_z_0, enc_skips, action_map, detail_scale=detail_scale
+            hat_z_0, enc_skips, action_map, detail_scale=detail_scale, release_skips=True
         )
+        del enc_skips
         toned_rgb = self.pixel_refiner(
             src_01=src_01,
             vae_rgb_01=vae_rgb,

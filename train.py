@@ -16,8 +16,9 @@ import warnings
 
 if "/kaggle/working/Controllable_Image_Restoration" not in sys.path:
     sys.path.insert(0, "/kaggle/working/Controllable_Image_Restoration")
-if os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True":
-    os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+if "LOCAL_RANK" in os.environ and int(os.environ.get("WORLD_SIZE", "1")) > 1:
+    if os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True":
+        os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
 _torch_kcache = os.environ.get("PYTORCH_KERNEL_CACHE_PATH", "/tmp/torch_kernels")
 try:
     os.makedirs(_torch_kcache, exist_ok=True)
@@ -1097,9 +1098,6 @@ def train(
                 vram_gb = float(torch.cuda.get_device_properties(device).total_memory) / (1024.0 ** 3)
             except Exception:
                 pass
-            if vram_gb >= float(getattr(config, "AUTO_DISABLE_GRAD_CKPT_VRAM_GB", 40.0)):
-                config.GRADIENT_CHECKPOINTING = False
-
         num_gpus = world_size if is_ddp else (torch.cuda.device_count() if device.type == "cuda" else 0)
         use_amp = config.USE_AMP and (device.type == "cuda")
         amp_dtype = resolve_amp_dtype(config, device)
@@ -1113,11 +1111,25 @@ def train(
             and vram_gb < 36.0
         ):
             config.BATCH_SIZE = 4
+        per_gpu_bsz_est = max(1, int(config.BATCH_SIZE) // max(1, world_size))
+        if device.type == "cuda" and not debug:
+            if vram_gb >= float(getattr(config, "AUTO_DISABLE_GRAD_CKPT_VRAM_GB", 38.0)) and (
+                per_gpu_bsz_est <= 6 or vram_gb >= 55.0
+            ):
+                config.GRADIENT_CHECKPOINTING = False
+            elif per_gpu_bsz_est >= 8 and vram_gb < 55.0:
+                config.GRADIENT_CHECKPOINTING = True
+                config.VAE_GRADIENT_CHECKPOINTING = True
         grad_accum = max(1, int(getattr(config, "GRAD_ACCUM_STEPS", 1) or 1))
 
         if is_main:
             mode_tag = f"DDP ({world_size} GPUs)" if is_ddp else f"{device} (GPUs: {num_gpus}, {vram_gb:.1f}GB, sm_{cc_major}x)"
-            gckpt_tag = "ON" if getattr(config, "GRADIENT_CHECKPOINTING", True) else "OFF"
+            unet_ckpt_on = bool(getattr(config, "GRADIENT_CHECKPOINTING", True))
+            vae_ckpt_on = bool(getattr(config, "VAE_GRADIENT_CHECKPOINTING", unet_ckpt_on))
+            if unet_ckpt_on == vae_ckpt_on:
+                gckpt_tag = "ON" if unet_ckpt_on else "OFF"
+            else:
+                gckpt_tag = f"UNet={'ON' if unet_ckpt_on else 'OFF'},VAE={'ON' if vae_ckpt_on else 'OFF'}"
             amp_tag = f"ENABLED ({'BF16' if amp_dtype == torch.bfloat16 else 'FP16+Scaler'})" if use_amp else "DISABLED"
             t_steps = list(getattr(config, "RESTORATION_TIMESTEPS", (249,)))
             t_tag = f"{len(t_steps)}step_t={t_steps}"
@@ -1316,12 +1328,23 @@ def train(
         if bool(getattr(config, "USE_TORCH_COMPILE", False)) and device.type == "cuda" and hasattr(torch, "compile"):
             try:
                 if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
-                    cur_lim = int(getattr(torch._dynamo.config, "cache_size_limit", 8))
-                    torch._dynamo.config.cache_size_limit = max(64, cur_lim)
-                # Always use mode='default' (Triton kernel fusion without CUDAGraph buffer overwrites on grad_accum / 2-step)
-                raw_model.unet = torch.compile(raw_model.unet, mode="default")
+                    dcfg = torch._dynamo.config
+                    for attr_lim, min_val in (
+                        ("cache_size_limit", 256),
+                        ("recompile_limit", 256),
+                        ("accumulated_cache_size_limit", 1024),
+                        ("accumulated_recompile_limit", 1024),
+                    ):
+                        if hasattr(dcfg, attr_lim):
+                            setattr(dcfg, attr_lim, max(min_val, int(getattr(dcfg, attr_lim))))
+                # mode='default' + dynamic=False fuses Triton kernels across discrete aspect buckets without
+                # CUDAGraph .grad overwrites on gradient accumulation or static->dynamic checkpoint transitions.
+                raw_model.unet = torch.compile(raw_model.unet, mode="default", dynamic=False)
                 if is_main:
-                    print("[Compile] Enabled torch.compile(mode='default', cache_limit>=64) on SD-Turbo UNet.", flush=True)
+                    print(
+                        "[Compile] Enabled torch.compile(mode='default', dynamic=False, cache_limit>=256) on SD-Turbo UNet.",
+                        flush=True,
+                    )
             except Exception as c_exc:
                 if is_main:
                     print(f"[Compile] Skipped torch.compile ({c_exc}).", flush=True)
@@ -1566,6 +1589,7 @@ def train(
             sample_every = max(0, int(getattr(config, "SAMPLE_EVERY_N_STEPS", 500)))
             step_width = max(4, len(str(num_opt_steps)))
             epoch_start_t = time.perf_counter()
+            post_warmup_t = None
             t_data_wait = 0.0
             t_compute = 0.0
             t_prev_end = time.perf_counter()
@@ -1805,18 +1829,28 @@ def train(
                     running[k] = running.get(k, 0.0) + v
                 t_compute += time.perf_counter() - t_batch_ready
 
+                if is_sync_step and post_warmup_t is None and opt_step_idx == 1:
+                    post_warmup_t = time.perf_counter()
+
                 if is_sync_step and is_main and (
-                    opt_step_idx == 1 or opt_step_idx % log_interval == 0 or opt_step_idx == num_opt_steps
+                    opt_step_idx in (1, 5) or opt_step_idx % log_interval == 0 or opt_step_idx == num_opt_steps
                 ):
                     avg_tot = running["total"] / micro_idx
                     gpu_str = format_gpu_postfix()
                     if use_tqdm:
                         pbar.set_postfix({"loss": f"{avg_tot:.4f}", "gpu": gpu_str})
                     else:
-                        elapsed = max(1e-6, time.perf_counter() - epoch_start_t)
-                        sec_per_it = elapsed / max(1, opt_step_idx)
-                        rate_str = f"{sec_per_it:.2f}s/step" if sec_per_it >= 1.0 else f"{1.0 / sec_per_it:.2f}step/s"
-                        eta_str = _format_duration(sec_per_it * (num_opt_steps - opt_step_idx))
+                        now_t = time.perf_counter()
+                        elapsed = max(1e-6, now_t - epoch_start_t)
+                        if opt_step_idx == 1 and num_opt_steps > 1:
+                            rate_str = f"warmup={elapsed:.1f}s"
+                            eta_str = "calibrating..."
+                        else:
+                            steady_t = max(1e-6, now_t - (post_warmup_t if post_warmup_t is not None else epoch_start_t))
+                            steady_steps = max(1, (opt_step_idx - 1) if post_warmup_t is not None else opt_step_idx)
+                            sec_per_it = steady_t / steady_steps
+                            rate_str = f"{sec_per_it:.2f}s/step" if sec_per_it >= 1.0 else f"{1.0 / sec_per_it:.2f}step/s"
+                            eta_str = _format_duration(sec_per_it * (num_opt_steps - opt_step_idx))
                         pct = 100.0 * opt_step_idx / max(1, num_opt_steps)
                         cur_lr = optimizer.param_groups[-1]["lr"]
                         tot_t = max(1e-6, t_data_wait + t_compute)
@@ -2145,7 +2179,7 @@ def main():
     parser.add_argument(
         "--compile",
         action="store_true",
-        help="Enable torch.compile(mode='reduce-overhead') on SD-Turbo UNet (L4 / G4)",
+        help="Enable zero-graph-break torch.compile(mode='default') Triton fusion on SD-Turbo UNet (A100 / L4 / G4)",
     )
     parser.add_argument(
         "--profile",
@@ -2177,7 +2211,8 @@ def main():
             print(
                 f"[HardwareProfile] Applied '{applied_prof}' preset "
                 f"(batch={config.BATCH_SIZE} x accum={config.GRAD_ACCUM_STEPS}, "
-                f"amp={config.AMP_DTYPE}, grad_ckpt={config.GRADIENT_CHECKPOINTING})",
+                f"amp={config.AMP_DTYPE}, unet_ckpt={config.GRADIENT_CHECKPOINTING}, "
+                f"vae_ckpt={getattr(config, 'VAE_GRADIENT_CHECKPOINTING', config.GRADIENT_CHECKPOINTING)})",
                 flush=True,
             )
 

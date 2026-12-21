@@ -124,7 +124,15 @@ class MultiLayerVGGPerceptual(nn.Module):
         use_dists_texture: bool = False,
     ) -> torch.Tensor:
         # Always full-res un-blurred RGB (never pre-blurring Stage-1 perceptual features!)
-        in_dtype = pred_01.dtype if (pred_01.dtype == torch.bfloat16) else torch.float32
+        dev_type = pred_01.device.type
+        ac_on = torch.is_autocast_enabled(dev_type) if dev_type in ("cuda", "cpu") else torch.is_autocast_enabled()
+        ac_dt = (
+            torch.get_autocast_dtype(dev_type)
+            if hasattr(torch, "get_autocast_dtype")
+            else torch.get_autocast_gpu_dtype()
+        )
+        use_bf16 = (pred_01.dtype == torch.bfloat16) or bool(ac_on and ac_dt == torch.bfloat16)
+        in_dtype = torch.bfloat16 if use_bf16 else torch.float32
         mean = self.mean.to(device=pred_01.device, dtype=in_dtype)
         std = self.std.to(device=pred_01.device, dtype=in_dtype)
         x = (pred_01.to(dtype=in_dtype) - mean) / std
@@ -614,9 +622,16 @@ class ControllableRestorationLoss(nn.Module):
         """Real VGG-LPIPS spatial distance (falls back to built-in VGG perceptual when unavailable)."""
         if self.lpips_net is None:
             return self.perceptual(pred_01, target_01, spatial_weight=spatial_weight, use_dists_texture=False)
-        # FP16 VGG convs under autocast (feature normalisation `pow`/`sum` still auto-upcast to FP32)
-        use_fp16 = bool(getattr(self.config, "LPIPS_FP16", True)) and pred_01.device.type == "cuda"
-        with torch.amp.autocast(device_type=pred_01.device.type, enabled=use_fp16):
+        # Match active AMP dtype (BF16 on A100/L4/G4, FP16 on T4) without switching cuDNN dtypes mid-step
+        dev_type = pred_01.device.type
+        use_half = bool(getattr(self.config, "LPIPS_FP16", True)) and dev_type == "cuda"
+        ac_on = torch.is_autocast_enabled(dev_type) if dev_type in ("cuda", "cpu") else torch.is_autocast_enabled()
+        ac_dt = (
+            torch.get_autocast_dtype(dev_type)
+            if (ac_on and hasattr(torch, "get_autocast_dtype"))
+            else (torch.bfloat16 if (dev_type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16)
+        )
+        with torch.amp.autocast(device_type=dev_type, enabled=use_half, dtype=ac_dt):
             d_map = self.lpips_net(pred_01.float() * 2.0 - 1.0, target_01.detach().float() * 2.0 - 1.0).float()
             if spatial_weight is not None:
                 w = F.interpolate(spatial_weight.float(), size=d_map.shape[-2:], mode="bilinear", align_corners=False)
@@ -753,17 +768,29 @@ class ControllableRestorationLoss(nn.Module):
             loss_csd = restorer_model.compute_target_anchored_csd_loss(hat_z_0, z_tgt, action_map)
             total = total + (csd_w * d) * loss_csd
 
+        m_vals = torch.stack(
+            [
+                loss_l1.detach().float(),
+                loss_latent.detach().float(),
+                loss_perc.detach().float(),
+                loss_edge.detach().float(),
+                loss_wav.detach().float(),
+                loss_preserve.detach().float(),
+                loss_csd.detach().float(),
+                total.detach().float(),
+            ]
+        ).tolist()
         metrics = {
-            "l1": float(loss_l1.detach().item()),
-            "lat": float(loss_latent.detach().item()),
-            "perc": float(loss_perc.detach().item()),
-            "edge": float(loss_edge.detach().item()),
-            "wav": float(loss_wav.detach().item()),
-            "freq": float(loss_edge.detach().item()),
-            "pres": float(loss_preserve.detach().item()),
-            "csd": float(loss_csd.detach().item()),
+            "l1": float(m_vals[0]),
+            "lat": float(m_vals[1]),
+            "perc": float(m_vals[2]),
+            "edge": float(m_vals[3]),
+            "wav": float(m_vals[4]),
+            "freq": float(m_vals[3]),
+            "pres": float(m_vals[5]),
+            "csd": float(m_vals[6]),
             "d": d,
-            "total": float(total.detach().item()),
+            "total": float(m_vals[7]),
         }
         return total, metrics
 
@@ -900,15 +927,27 @@ class ControllableRestorationLoss(nn.Module):
             loss_csd = restorer_model.compute_target_anchored_csd_loss(hat_z_0, z_tgt, action_map)
             total = total + csd_w * loss_csd
 
+        m_vals = torch.stack(
+            [
+                loss_l1.detach().float(),
+                loss_latent.detach().float(),
+                loss_perc.detach().float(),
+                loss_edge.detach().float(),
+                loss_wav.detach().float(),
+                loss_preserve.detach().float(),
+                loss_csd.detach().float(),
+                total.detach().float(),
+            ]
+        ).tolist()
         metrics = {
-            "l1": float(loss_l1.detach().item()),
-            "lat": float(loss_latent.detach().item()),
-            "perc": float(loss_perc.detach().item()),
-            "edge": float(loss_edge.detach().item()),
-            "wav": float(loss_wav.detach().item()),
-            "freq": float(loss_edge.detach().item()),
-            "pres": float(loss_preserve.detach().item()),
-            "csd": float(loss_csd.detach().item()),
-            "total": float(total.detach().item()),
+            "l1": float(m_vals[0]),
+            "lat": float(m_vals[1]),
+            "perc": float(m_vals[2]),
+            "edge": float(m_vals[3]),
+            "wav": float(m_vals[4]),
+            "freq": float(m_vals[3]),
+            "pres": float(m_vals[5]),
+            "csd": float(m_vals[6]),
+            "total": float(m_vals[7]),
         }
         return total, metrics

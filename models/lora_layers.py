@@ -77,7 +77,20 @@ def infer_module_device(mod: nn.Module) -> torch.device:
 _LoRAStateTuple = Tuple[float, float, Optional[torch.Tensor]]
 _DEFAULT_LORA_STATE: _LoRAStateTuple = (1.0, 0.65, None)
 _LORA_STATE_BY_DEVICE: Dict[str, _LoRAStateTuple] = {}
-_ROUTE_PYRAMID_CACHE_BY_DEVICE: Dict[str, Dict[Tuple, torch.Tensor]] = {}
+_DEFAULT_LORA_BUNDLE: Optional[Dict] = None
+_LORA_BUNDLE_BY_DEVICE: Dict[str, Optional[Dict]] = {}
+_INFERENCE_ACTIVE_CACHE_BY_DEVICE: Dict[str, Dict[Tuple[int, ...], bool]] = {}
+
+
+def _is_compiling() -> bool:
+    """True while TorchDynamo is tracing a compiled graph (compile-time constant, zero runtime overhead)."""
+    compiler = getattr(torch, "compiler", None)
+    if compiler is not None and hasattr(compiler, "is_compiling"):
+        return bool(compiler.is_compiling())
+    dynamo = getattr(torch, "_dynamo", None)
+    if dynamo is not None and hasattr(dynamo, "is_compiling"):
+        return bool(dynamo.is_compiling())
+    return False
 
 
 def _resolve_device_key(
@@ -96,6 +109,111 @@ def _resolve_device_key(
     return dev.type
 
 
+def _build_lora_runtime_bundle(
+    lambda_pix: float,
+    lambda_sem: float,
+    spatial_action_map: Optional[torch.Tensor],
+    device: Optional[torch.device] = None,
+    prev_state: Optional[_LoRAStateTuple] = None,
+    prev_bundle: Optional[Dict] = None,
+) -> Dict:
+    """Eagerly precompute 1D scale tensors + multiscale 2D action pyramid outside compiled UNet/VAE graphs.
+
+    Uses only plain Python dicts/tuples/tensors so TorchDynamo lifts pyramid tensors as clean graph inputs
+    with zero graph breaks, zero raw-pointer guards, and zero recompilations across continuous `detail_scale`.
+    """
+    dev = None
+    if spatial_action_map is not None:
+        dev = spatial_action_map.device
+    if device is not None:
+        dev = torch.device(device) if isinstance(device, str) else device
+        if dev.type == "cuda" and dev.index is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+
+    lp_f = float(lambda_pix)
+    ls_f = float(lambda_sem)
+    pix_active = bool(abs(lp_f) >= 1e-6)
+    sem_active = bool(abs(ls_f) >= 1e-6)
+    lam_pix_t = torch.tensor([lp_f], device=dev, dtype=torch.float32) if dev is not None else None
+    lam_sem_t = torch.tensor([ls_f], device=dev, dtype=torch.float32) if dev is not None else None
+
+    if spatial_action_map is None:
+        return {
+            "pix_active": pix_active,
+            "sem_active": sem_active,
+            "lam_pix_t": lam_pix_t,
+            "lam_sem_t": lam_sem_t,
+            "h_img": 0,
+            "w_img": 0,
+            "a_abs": None,
+            "a_peak": None,
+            "levels": None,
+        }
+
+    if (
+        prev_state is not None
+        and prev_bundle is not None
+        and prev_state[2] is spatial_action_map
+        and prev_bundle.get("levels") is not None
+        and (dev is None or prev_bundle["a_abs"].device == dev)
+    ):
+        return {
+            "pix_active": pix_active,
+            "sem_active": sem_active,
+            "lam_pix_t": lam_pix_t,
+            "lam_sem_t": lam_sem_t,
+            "h_img": prev_bundle["h_img"],
+            "w_img": prev_bundle["w_img"],
+            "a_abs": prev_bundle["a_abs"],
+            "a_peak": prev_bundle["a_peak"],
+            "levels": prev_bundle["levels"],
+        }
+
+    a_map = spatial_action_map.detach().float()
+    if dev is not None and a_map.device != dev:
+        a_map = a_map.to(dev)
+    a_abs = a_map.abs().clamp_(0.0, 1.0)
+    a_peak = a_abs.amax(dim=(2, 3))
+    h_img, w_img = int(a_abs.shape[-2]), int(a_abs.shape[-1])
+    levels: Dict[Tuple[int, int], torch.Tensor] = {(h_img, w_img): a_abs}
+
+    starts = [(h_img, w_img)]
+    if h_img >= 8 and w_img >= 8:
+        starts.append((h_img // 8, w_img // 8))
+        starts.append(((h_img + 7) // 8, (w_img + 7) // 8))
+
+    for sh, sw in starts:
+        ch, cw = sh, sw
+        for _ in range(7):
+            if (ch, cw) not in levels and ch >= 1 and cw >= 1:
+                levels[(ch, cw)] = F.interpolate(a_abs, size=(ch, cw), mode="area")
+            if ch <= 2 and cw <= 2:
+                break
+            ch = (ch + 1) // 2
+            cw = (cw + 1) // 2
+
+        fh, fw = sh, sw
+        for _ in range(7):
+            if (fh, fw) not in levels and fh >= 1 and fw >= 1:
+                levels[(fh, fw)] = F.interpolate(a_abs, size=(fh, fw), mode="area")
+            if fh <= 2 and fw <= 2:
+                break
+            fh = max(1, fh // 2)
+            fw = max(1, fw // 2)
+
+    return {
+        "pix_active": pix_active,
+        "sem_active": sem_active,
+        "lam_pix_t": lam_pix_t,
+        "lam_sem_t": lam_sem_t,
+        "h_img": h_img,
+        "w_img": w_img,
+        "a_abs": a_abs,
+        "a_peak": a_peak,
+        "levels": levels,
+    }
+
+
 def _get_generator_lora_state(device: Optional[torch.device] = None) -> _LoRAStateTuple:
     if device is not None:
         key = _resolve_device_key(device=device)
@@ -104,36 +222,63 @@ def _get_generator_lora_state(device: Optional[torch.device] = None) -> _LoRASta
     return _DEFAULT_LORA_STATE
 
 
+def _get_lora_runtime_bundle(device: Optional[torch.device] = None) -> Optional[Dict]:
+    if device is not None:
+        key = _resolve_device_key(device=device)
+        if key is not None and key in _LORA_BUNDLE_BY_DEVICE:
+            return _LORA_BUNDLE_BY_DEVICE[key]
+    return _DEFAULT_LORA_BUNDLE
+
+
 def set_generator_lora_state(
     lambda_pix: float = 1.0,
     lambda_sem: float = 0.65,
     device: Optional[torch.device] = None,
     spatial_action_map: Optional[torch.Tensor] = None,
 ) -> None:
-    """Persist device-scoped Dual-LoRA scales & spatial slider map across forward + C++ autograd."""
-    global _DEFAULT_LORA_STATE
+    """Persist device-scoped Dual-LoRA scales & precomputed spatial slider pyramid across forward + autograd."""
+    global _DEFAULT_LORA_STATE, _DEFAULT_LORA_BUNDLE
     state: _LoRAStateTuple = (float(lambda_pix), float(lambda_sem), spatial_action_map)
     key = _resolve_device_key(device=device, tensor=spatial_action_map)
     if key is not None:
+        prev_st = _LORA_STATE_BY_DEVICE.get(key)
+        prev_bd = _LORA_BUNDLE_BY_DEVICE.get(key)
+        bundle = _build_lora_runtime_bundle(
+            lambda_pix, lambda_sem, spatial_action_map, device=device, prev_state=prev_st, prev_bundle=prev_bd
+        )
         _LORA_STATE_BY_DEVICE[key] = state
-        _ROUTE_PYRAMID_CACHE_BY_DEVICE.pop(key, None)
+        _LORA_BUNDLE_BY_DEVICE[key] = bundle
+        if prev_st is None or prev_st[2] is not spatial_action_map:
+            _INFERENCE_ACTIVE_CACHE_BY_DEVICE.pop(key, None)
     else:
+        bundle = _build_lora_runtime_bundle(
+            lambda_pix,
+            lambda_sem,
+            spatial_action_map,
+            device=device,
+            prev_state=_DEFAULT_LORA_STATE,
+            prev_bundle=_DEFAULT_LORA_BUNDLE,
+        )
         _DEFAULT_LORA_STATE = state
-        _ROUTE_PYRAMID_CACHE_BY_DEVICE.clear()
+        _DEFAULT_LORA_BUNDLE = bundle
+        _INFERENCE_ACTIVE_CACHE_BY_DEVICE.clear()
 
 
 def clear_generator_lora_state(device: Optional[torch.device] = None) -> None:
-    """Release device-scoped Dual-LoRA state and route caches after backward completes."""
-    global _DEFAULT_LORA_STATE
+    """Release device-scoped Dual-LoRA state and precomputed pyramids after backward completes."""
+    global _DEFAULT_LORA_STATE, _DEFAULT_LORA_BUNDLE
     if device is not None:
         key = _resolve_device_key(device=device)
         if key is not None:
             _LORA_STATE_BY_DEVICE.pop(key, None)
-            _ROUTE_PYRAMID_CACHE_BY_DEVICE.pop(key, None)
+            _LORA_BUNDLE_BY_DEVICE.pop(key, None)
+            _INFERENCE_ACTIVE_CACHE_BY_DEVICE.pop(key, None)
             return
     _LORA_STATE_BY_DEVICE.clear()
-    _ROUTE_PYRAMID_CACHE_BY_DEVICE.clear()
+    _LORA_BUNDLE_BY_DEVICE.clear()
+    _INFERENCE_ACTIVE_CACHE_BY_DEVICE.clear()
     _DEFAULT_LORA_STATE = (1.0, 0.65, None)
+    _DEFAULT_LORA_BUNDLE = None
 
 
 @contextmanager
@@ -143,40 +288,64 @@ def generator_lora_context(
     device: Optional[torch.device] = None,
     spatial_action_map: Optional[torch.Tensor] = None,
 ):
-    """Scoped context manager setting device-scoped Dual-LoRA scales and spatial routing map."""
-    global _DEFAULT_LORA_STATE
+    """Scoped context manager setting device-scoped Dual-LoRA scales and precomputed spatial routing pyramid."""
+    global _DEFAULT_LORA_STATE, _DEFAULT_LORA_BUNDLE
     state: _LoRAStateTuple = (float(lambda_pix), float(lambda_sem), spatial_action_map)
     key = _resolve_device_key(device=device, tensor=spatial_action_map)
     if key is not None:
         had_key = key in _LORA_STATE_BY_DEVICE
         prev_val = _LORA_STATE_BY_DEVICE.get(key)
-        prev_cache = _ROUTE_PYRAMID_CACHE_BY_DEVICE.pop(key, None)
+        prev_bundle = _LORA_BUNDLE_BY_DEVICE.get(key)
+        same_map = prev_val is not None and prev_val[2] is spatial_action_map
+        prev_act_cache = _INFERENCE_ACTIVE_CACHE_BY_DEVICE.get(key) if same_map else _INFERENCE_ACTIVE_CACHE_BY_DEVICE.pop(key, None)
+        bundle = _build_lora_runtime_bundle(
+            lambda_pix, lambda_sem, spatial_action_map, device=device, prev_state=prev_val, prev_bundle=prev_bundle
+        )
         _LORA_STATE_BY_DEVICE[key] = state
+        _LORA_BUNDLE_BY_DEVICE[key] = bundle
         try:
             yield
         finally:
-            _ROUTE_PYRAMID_CACHE_BY_DEVICE.pop(key, None)
-            if prev_cache is not None:
-                _ROUTE_PYRAMID_CACHE_BY_DEVICE[key] = prev_cache
+            if not same_map:
+                _INFERENCE_ACTIVE_CACHE_BY_DEVICE.pop(key, None)
+                if prev_act_cache is not None:
+                    _INFERENCE_ACTIVE_CACHE_BY_DEVICE[key] = prev_act_cache
             if had_key and prev_val is not None:
                 _LORA_STATE_BY_DEVICE[key] = prev_val
+                _LORA_BUNDLE_BY_DEVICE[key] = prev_bundle
             else:
                 _LORA_STATE_BY_DEVICE.pop(key, None)
+                _LORA_BUNDLE_BY_DEVICE.pop(key, None)
     else:
         prev_default = _DEFAULT_LORA_STATE
+        prev_def_bundle = _DEFAULT_LORA_BUNDLE
         prev_map = dict(_LORA_STATE_BY_DEVICE)
-        prev_all_cache = dict(_ROUTE_PYRAMID_CACHE_BY_DEVICE)
+        prev_bmap = dict(_LORA_BUNDLE_BY_DEVICE)
+        prev_all_act = dict(_INFERENCE_ACTIVE_CACHE_BY_DEVICE)
+        bundle = _build_lora_runtime_bundle(
+            lambda_pix,
+            lambda_sem,
+            spatial_action_map,
+            device=device,
+            prev_state=prev_default,
+            prev_bundle=prev_def_bundle,
+        )
         _LORA_STATE_BY_DEVICE.clear()
-        _ROUTE_PYRAMID_CACHE_BY_DEVICE.clear()
+        _LORA_BUNDLE_BY_DEVICE.clear()
+        _INFERENCE_ACTIVE_CACHE_BY_DEVICE.clear()
         _DEFAULT_LORA_STATE = state
+        _DEFAULT_LORA_BUNDLE = bundle
         try:
             yield
         finally:
             _LORA_STATE_BY_DEVICE.clear()
             _LORA_STATE_BY_DEVICE.update(prev_map)
-            _ROUTE_PYRAMID_CACHE_BY_DEVICE.clear()
-            _ROUTE_PYRAMID_CACHE_BY_DEVICE.update(prev_all_cache)
+            _LORA_BUNDLE_BY_DEVICE.clear()
+            _LORA_BUNDLE_BY_DEVICE.update(prev_bmap)
+            _INFERENCE_ACTIVE_CACHE_BY_DEVICE.clear()
+            _INFERENCE_ACTIVE_CACHE_BY_DEVICE.update(prev_all_act)
             _DEFAULT_LORA_STATE = prev_default
+            _DEFAULT_LORA_BUNDLE = prev_def_bundle
 
 
 def resolve_expert_specs(
@@ -212,105 +381,105 @@ def resolve_expert_specs(
     return resolved
 
 
-def _get_cached_resized_action_map(
+def _select_action_channels_max(t: torch.Tensor, indices: Tuple[int, ...]) -> torch.Tensor:
+    """Max-reduce action channels `indices` along dim=1 (`keepdim=True`) with zero host-device syncs."""
+    n_idx = len(indices)
+    if n_idx == 1:
+        i0 = indices[0]
+        return t[:, i0 : i0 + 1]
+    if indices[-1] - indices[0] + 1 == n_idx and all(indices[k] == indices[0] + k for k in range(n_idx)):
+        return t[:, indices[0] : indices[-1] + 1].amax(dim=1, keepdim=True)
+    out = t[:, indices[0] : indices[0] + 1]
+    for idx_c in indices[1:]:
+        out = torch.maximum(out, t[:, idx_c : idx_c + 1])
+    return out
+
+
+def _get_pyramid_action_level(
     spatial_action_map: torch.Tensor,
     target_hw: Tuple[int, int],
     batch_size: int,
     device: torch.device,
+    bundle: Optional[Dict] = None,
 ) -> Optional[torch.Tensor]:
-    """O(1) cached `(B, K, H_f, W_f)` absolute slider pyramid lookup."""
-    dev_key = _resolve_device_key(device=device) or "default"
-    dev_cache = _ROUTE_PYRAMID_CACHE_BY_DEVICE.setdefault(dev_key, {})
-    cache_key = ("2d", int(spatial_action_map.data_ptr()), batch_size, target_hw[0], target_hw[1])
-    cached = dev_cache.get(cache_key)
-    if cached is not None:
-        return cached
+    """Read `(B, K, H_f, W_f)` level from the precomputed pyramid (zero dict mutation under `torch.compile`)."""
+    a_local = None
+    if bundle is not None:
+        levels = bundle.get("levels")
+        if levels is not None:
+            a_local = levels.get(target_hw)
+        if a_local is None and bundle.get("a_abs") is not None:
+            a_abs = bundle["a_abs"]
+            if a_abs.device != device:
+                a_abs = a_abs.to(device)
+            a_local = F.interpolate(a_abs, size=target_hw, mode="area") if a_abs.shape[-2:] != target_hw else a_abs
+            if levels is not None and not _is_compiling():
+                levels[target_hw] = a_local
 
-    a_map = spatial_action_map.detach().float()
-    if a_map.device != device:
-        a_map = a_map.to(device)
-    if a_map.shape[0] != batch_size:
-        if batch_size % max(1, a_map.shape[0]) == 0:
-            a_map = a_map.repeat_interleave(batch_size // a_map.shape[0], dim=0)
+    if a_local is None:
+        a_map = spatial_action_map.detach().float()
+        if a_map.device != device:
+            a_map = a_map.to(device)
+        a_abs = a_map.abs().clamp(0.0, 1.0)
+        a_local = F.interpolate(a_abs, size=target_hw, mode="area") if a_abs.shape[-2:] != target_hw else a_abs
+
+    if a_local.device != device:
+        a_local = a_local.to(device)
+    if a_local.shape[0] != batch_size:
+        if batch_size % max(1, a_local.shape[0]) == 0:
+            a_local = a_local.repeat_interleave(batch_size // a_local.shape[0], dim=0)
         else:
             return None
-
-    a_abs = a_map.abs().clamp_(0.0, 1.0)
-    if a_abs.shape[-2:] != target_hw:
-        a_local = F.interpolate(a_abs, size=target_hw, mode="area")
-    else:
-        a_local = a_abs
-    dev_cache[cache_key] = a_local
     return a_local
 
 
-def _dynamo_disable(fn):
-    """Exclude O(1) Python dict route-cache lookups from TorchDynamo tracing/recompilation."""
-    compiler = getattr(torch, "compiler", None)
-    if compiler is not None and hasattr(compiler, "disable"):
-        return compiler.disable(fn)
-    dynamo = getattr(torch, "_dynamo", None)
-    if dynamo is not None and hasattr(dynamo, "disable"):
-        return dynamo.disable(fn)
-    return fn
-
-
-@_dynamo_disable
 def _compute_conv_expert_route(
     spatial_action_map: Optional[torch.Tensor],
     indices: Tuple[int, ...],
     target_hw: Tuple[int, int],
     batch_size: int,
     device: torch.device,
+    bundle: Optional[Dict] = None,
 ) -> torch.Tensor:
-    """Compute [B, 1, H_f, W_f] continuous slider routing weight (exact 0.0 when expert sliders == 0)."""
+    """Compute [B, 1, H_f, W_f] continuous slider routing weight (100% Dynamo-traceable, zero graph breaks)."""
     if spatial_action_map is None or not indices:
         return torch.ones((batch_size, 1, 1, 1), device=device, dtype=torch.float32)
 
-    dev_key = _resolve_device_key(device=device) or "default"
-    dev_cache = _ROUTE_PYRAMID_CACHE_BY_DEVICE.setdefault(dev_key, {})
-    exp_key = ("conv_route", int(spatial_action_map.data_ptr()), batch_size, target_hw[0], target_hw[1], indices)
-    cached_r = dev_cache.get(exp_key)
-    if cached_r is not None:
-        return cached_r
-
-    a_local = _get_cached_resized_action_map(spatial_action_map, target_hw, batch_size, device)
+    a_local = _get_pyramid_action_level(spatial_action_map, target_hw, batch_size, device, bundle=bundle)
     if a_local is None:
         return torch.ones((batch_size, 1, 1, 1), device=device, dtype=torch.float32)
-
-    if len(indices) == 1:
-        i0 = indices[0]
-        route = a_local[:, i0 : i0 + 1]
-    else:
-        idx_t = torch.as_tensor(indices, dtype=torch.long, device=device)
-        route = a_local.index_select(1, idx_t).amax(dim=1, keepdim=True)
-    dev_cache[exp_key] = route
-    return route
+    return _select_action_channels_max(a_local, indices)
 
 
-@_dynamo_disable
 def _route_is_active(
     spatial_action_map: Optional[torch.Tensor],
     indices: Tuple[int, ...],
     device: torch.device,
 ) -> bool:
-    """True if any slider in `indices` is non-zero anywhere in the map.
-
-    Cached per (map, indices) so inference pays ONE host<->GPU sync per expert per forward instead of a
-    blocking `.item()` on every wrapped layer (hundreds per UNet/VAE pass), which stalled the CUDA queue.
-    """
+    """True if any slider in `indices` is non-zero anywhere in the map (used only in eager eval mode)."""
     if spatial_action_map is None or not indices:
         return True
     dev_key = _resolve_device_key(device=device) or "default"
-    dev_cache = _ROUTE_PYRAMID_CACHE_BY_DEVICE.setdefault(dev_key, {})
-    act_key = ("active", int(spatial_action_map.data_ptr()), tuple(spatial_action_map.shape), tuple(indices))
-    cached = dev_cache.get(act_key)
-    if cached is not None:
-        return bool(cached)
-    a_map = spatial_action_map.detach()
-    idx_t = torch.as_tensor(list(indices), dtype=torch.long, device=a_map.device)
-    active = bool(float(a_map.index_select(1, idx_t).abs().amax().item()) >= 1e-6)
-    dev_cache[act_key] = active
+    idx_key = tuple(indices)
+    bundle = _get_lora_runtime_bundle(device)
+    state = _get_generator_lora_state(device)
+    use_ctx_cache = bundle is not None and state[2] is spatial_action_map
+    if use_ctx_cache:
+        act_cache = _INFERENCE_ACTIVE_CACHE_BY_DEVICE.setdefault(dev_key, {})
+        cached = act_cache.get(idx_key)
+        if cached is not None:
+            return bool(cached)
+        a_peak = bundle.get("a_peak")
+        if a_peak is not None:
+            peak_val = float(_select_action_channels_max(a_peak, idx_key).amax().item())
+            active = bool(peak_val >= 1e-6)
+            act_cache[idx_key] = active
+            return active
+
+    a_abs = spatial_action_map.detach().float().abs()
+    active = bool(float(_select_action_channels_max(a_abs, idx_key).amax().item()) >= 1e-6)
+    if use_ctx_cache:
+        _INFERENCE_ACTIVE_CACHE_BY_DEVICE.setdefault(dev_key, {})[idx_key] = active
     return active
 
 
@@ -378,15 +547,15 @@ def _normalize_multi_expert_routes(routes: List[torch.Tensor]) -> List[torch.Ten
     return [r * gain for r in routes]
 
 
-@_dynamo_disable
 def _compute_linear_expert_route(
     spatial_action_map: Optional[torch.Tensor],
     indices: Tuple[int, ...],
     x_shape: Tuple[int, ...],
     device: torch.device,
     allow_2d_spatial: bool = True,
+    bundle: Optional[Dict] = None,
 ) -> torch.Tensor:
-    """Compute spatial token [B, N, 1] or non-spatial peak [B, 1, 1] slider routing weight for Linear layers."""
+    """Compute spatial token [B, N, 1] or non-spatial peak [B, 1, 1] slider routing weight (zero graph breaks)."""
     bsz = x_shape[0]
     ndim = len(x_shape)
     ones_shape = (bsz, 1) if ndim == 2 else (bsz, 1, 1)
@@ -394,36 +563,33 @@ def _compute_linear_expert_route(
         return torch.ones(ones_shape, device=device, dtype=torch.float32)
 
     seq_len = x_shape[1] if ndim == 3 else 0
-    dev_key = _resolve_device_key(device=device) or "default"
-    dev_cache = _ROUTE_PYRAMID_CACHE_BY_DEVICE.setdefault(dev_key, {})
-    lin_key = ("lin_route", int(spatial_action_map.data_ptr()), bsz, ndim, seq_len, bool(allow_2d_spatial), indices)
-    cached_l = dev_cache.get(lin_key)
-    if cached_l is not None:
-        return cached_l
-
-    h_img, w_img = spatial_action_map.shape[-2], spatial_action_map.shape[-1]
+    h_img = bundle["h_img"] if (bundle is not None and bundle.get("h_img")) else int(spatial_action_map.shape[-2])
+    w_img = bundle["w_img"] if (bundle is not None and bundle.get("w_img")) else int(spatial_action_map.shape[-1])
     if allow_2d_spatial and ndim == 3 and seq_len > 1:
         grid_hw = resolve_2d_token_grid(h_img, w_img, seq_len)
         if grid_hw is not None:
-            r_2d = _compute_conv_expert_route(spatial_action_map, indices, grid_hw, bsz, device)
-            tok_w = r_2d.flatten(2).transpose(1, 2).contiguous()
-            dev_cache[lin_key] = tok_w
-            return tok_w
+            r_2d = _compute_conv_expert_route(
+                spatial_action_map, indices, grid_hw, bsz, device, bundle=bundle
+            )
+            return r_2d.flatten(2).transpose(1, 2).contiguous()
 
     # Non-spatial sequences (e.g. 77-token cross-attention to_k / to_v): use spatial peak without mask-area dilution
-    a_full = _get_cached_resized_action_map(spatial_action_map, (h_img, w_img), bsz, device)
-    if a_full is None:
-        return torch.ones(ones_shape, device=device, dtype=torch.float32)
-    if len(indices) == 1:
-        i0 = indices[0]
-        act_ch = a_full[:, i0 : i0 + 1]
+    a_peak = bundle.get("a_peak") if bundle is not None else None
+    if a_peak is not None:
+        if a_peak.device != device:
+            a_peak = a_peak.to(device)
+        if a_peak.shape[0] != bsz:
+            if bsz % max(1, a_peak.shape[0]) == 0:
+                a_peak = a_peak.repeat_interleave(bsz // a_peak.shape[0], dim=0)
+            else:
+                return torch.ones(ones_shape, device=device, dtype=torch.float32)
+        glob_w = _select_action_channels_max(a_peak, indices).clamp(0.0, 1.0)
     else:
-        idx_t = torch.as_tensor(indices, dtype=torch.long, device=device)
-        act_ch = a_full.index_select(1, idx_t).amax(dim=1, keepdim=True)
-    glob_w = act_ch.amax(dim=(2, 3)).clamp(0.0, 1.0)
-    res = glob_w if ndim == 2 else glob_w.unsqueeze(1)
-    dev_cache[lin_key] = res
-    return res
+        a_full = _get_pyramid_action_level(spatial_action_map, (h_img, w_img), bsz, device, bundle=bundle)
+        if a_full is None:
+            return torch.ones(ones_shape, device=device, dtype=torch.float32)
+        glob_w = _select_action_channels_max(a_full, indices).amax(dim=(2, 3)).clamp(0.0, 1.0)
+    return glob_w if ndim == 2 else glob_w.unsqueeze(1)
 
 
 class _LoRABranch(nn.Module):
@@ -489,7 +655,7 @@ def _fused_linear_lora(x: torch.Tensor, branches) -> torch.Tensor:
         w_up = torch.cat([b.up.weight for b, _ in branches], dim=1)
     x_in = x if torch.is_autocast_enabled() else x.to(w_down.dtype)
     h = F.linear(x_in, w_down)
-    ranks = [int(b.down.weight.shape[0]) for b, _ in branches]
+    ranks = [b.rank for b, _ in branches]
     chunks = h.split(ranks, dim=-1)
     scaled = [
         c * (coef if isinstance(coef, float) else coef.to(c.dtype))
@@ -512,7 +678,7 @@ def _fused_conv_lora(x: torch.Tensor, branches, target_hw) -> torch.Tensor:
     h = F.conv2d(x_in, w_down, None, d0.stride, d0.padding, d0.dilation)
     if h.shape[-2:] != tuple(target_hw):
         h = F.interpolate(h, size=target_hw, mode="bilinear", align_corners=False)
-    ranks = [int(b.down.weight.shape[0]) for b, _ in branches]
+    ranks = [b.rank for b, _ in branches]
     chunks = h.split(ranks, dim=1)
     scaled = [
         c * (coef if isinstance(coef, float) else coef.to(c.dtype))
@@ -599,8 +765,9 @@ class DualLoRALinear(nn.Module):
         lam_pix: float,
         lam_sem: float,
         spatial_map: Optional[torch.Tensor],
+        bundle: Optional[Dict] = None,
     ) -> torch.Tensor:
-        skip_zero_branches = not (self.training and torch.is_grad_enabled())
+        skip_zero_branches = (not (self.training and torch.is_grad_enabled())) and (not _is_compiling())
         delta = None
         allow_2d = not self.is_cross_kv
         if abs(lam_pix) >= 1e-6 and (self.shared_branch is not None or len(self.pix_experts) > 0):
@@ -611,7 +778,12 @@ class DualLoRALinear(nn.Module):
                 if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
                     continue
                 route_w = _compute_linear_expert_route(
-                    spatial_map, self.expert_indices[ename], tuple(x.shape), x.device, allow_2d_spatial=allow_2d
+                    spatial_map,
+                    self.expert_indices[ename],
+                    tuple(x.shape),
+                    x.device,
+                    allow_2d_spatial=allow_2d,
+                    bundle=bundle,
                 )
                 active_exps.append(expert)
                 raw_routes.append(route_w)
@@ -626,12 +798,17 @@ class DualLoRALinear(nn.Module):
         sem_grad_active = (
             self.sem_branch is not None
             and not skip_zero_branches
-            and any(p.requires_grad for p in self.sem_branch.parameters())
+            and self.sem_branch.down.weight.requires_grad
         )
         if self.sem_branch is not None and (abs(lam_sem) >= 1e-6 or sem_grad_active):
             if self.sem_indices and spatial_map is not None:
                 sem_route = _compute_linear_expert_route(
-                    spatial_map, self.sem_indices, tuple(x.shape), x.device, allow_2d_spatial=allow_2d
+                    spatial_map,
+                    self.sem_indices,
+                    tuple(x.shape),
+                    x.device,
+                    allow_2d_spatial=allow_2d,
+                    bundle=bundle,
                 )
                 if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
                     sem_out = self.sem_branch(x)
@@ -645,45 +822,68 @@ class DualLoRALinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x)
         lam_pix, lam_sem, spatial_map = _get_generator_lora_state(x.device)
+        bundle = _get_lora_runtime_bundle(x.device)
+        pix_active = bundle["pix_active"] if bundle is not None else (abs(lam_pix) >= 1e-6)
+        sem_active = bundle["sem_active"] if bundle is not None else (abs(lam_sem) >= 1e-6)
         sem_grad_active = (
             self.sem_branch is not None
             and self.training
             and torch.is_grad_enabled()
-            and any(p.requires_grad for p in self.sem_branch.parameters())
+            and self.sem_branch.down.weight.requires_grad
         )
-        if abs(lam_pix) < 1e-6 and abs(lam_sem) < 1e-6 and not sem_grad_active:
+        if not pix_active and not sem_active and not sem_grad_active:
             return out
         if not _LORA_FUSED:
-            return self._forward_unfused(x, out, lam_pix, lam_sem, spatial_map)
+            return self._forward_unfused(x, out, lam_pix, lam_sem, spatial_map, bundle=bundle)
 
-        skip_zero_branches = not (self.training and torch.is_grad_enabled())
+        skip_zero_branches = (not (self.training and torch.is_grad_enabled())) and (not _is_compiling())
         allow_2d = not self.is_cross_kv
+        lp_scale = (
+            bundle["lam_pix_t"]
+            if (bundle is not None and bundle.get("lam_pix_t") is not None and bundle["lam_pix_t"].device == x.device)
+            else float(lam_pix)
+        )
+        ls_scale = (
+            bundle["lam_sem_t"]
+            if (bundle is not None and bundle.get("lam_sem_t") is not None and bundle["lam_sem_t"].device == x.device)
+            else float(lam_sem)
+        )
         branches = []
-        if abs(lam_pix) >= 1e-6:
+        if pix_active:
             if self.shared_branch is not None:
-                branches.append((self.shared_branch, float(lam_pix) * self.shared_branch.scaling))
+                branches.append((self.shared_branch, lp_scale * self.shared_branch.scaling))
             active_exps = []
             raw_routes = []
             for ename, expert in self.pix_experts.items():
                 if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
                     continue
                 route_w = _compute_linear_expert_route(
-                    spatial_map, self.expert_indices[ename], tuple(x.shape), x.device, allow_2d_spatial=allow_2d
+                    spatial_map,
+                    self.expert_indices[ename],
+                    tuple(x.shape),
+                    x.device,
+                    allow_2d_spatial=allow_2d,
+                    bundle=bundle,
                 )
                 active_exps.append(expert)
                 raw_routes.append(route_w)
             for expert, route_w in zip(active_exps, _normalize_multi_expert_routes(raw_routes)):
-                branches.append((expert, route_w * (float(lam_pix) * expert.scaling)))
+                branches.append((expert, route_w * (lp_scale * expert.scaling)))
 
-        if self.sem_branch is not None and (abs(lam_sem) >= 1e-6 or sem_grad_active):
+        if self.sem_branch is not None and (sem_active or sem_grad_active):
             if self.sem_indices and spatial_map is not None:
                 sem_route = _compute_linear_expert_route(
-                    spatial_map, self.sem_indices, tuple(x.shape), x.device, allow_2d_spatial=allow_2d
+                    spatial_map,
+                    self.sem_indices,
+                    tuple(x.shape),
+                    x.device,
+                    allow_2d_spatial=allow_2d,
+                    bundle=bundle,
                 )
                 if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
-                    branches.append((self.sem_branch, sem_route * (float(lam_sem) * self.sem_branch.scaling)))
+                    branches.append((self.sem_branch, sem_route * (ls_scale * self.sem_branch.scaling)))
             else:
-                branches.append((self.sem_branch, float(lam_sem) * self.sem_branch.scaling))
+                branches.append((self.sem_branch, ls_scale * self.sem_branch.scaling))
 
         if not branches:
             return out
@@ -780,8 +980,9 @@ class DualLoRAConv2d(nn.Module):
         lam_pix: float,
         lam_sem: float,
         spatial_map: Optional[torch.Tensor],
+        bundle: Optional[Dict] = None,
     ) -> torch.Tensor:
-        skip_zero_branches = not (self.training and torch.is_grad_enabled())
+        skip_zero_branches = (not (self.training and torch.is_grad_enabled())) and (not _is_compiling())
         target_hw = (out.shape[-2], out.shape[-1])
         bsz = out.shape[0]
         delta = None
@@ -793,7 +994,7 @@ class DualLoRAConv2d(nn.Module):
                 if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
                     continue
                 route_2d = _compute_conv_expert_route(
-                    spatial_map, self.expert_indices[ename], target_hw, bsz, out.device
+                    spatial_map, self.expert_indices[ename], target_hw, bsz, out.device, bundle=bundle
                 )
                 active_exps.append(expert)
                 raw_routes.append(route_2d)
@@ -809,12 +1010,12 @@ class DualLoRAConv2d(nn.Module):
         sem_grad_active = (
             self.sem_branch is not None
             and not skip_zero_branches
-            and any(p.requires_grad for p in self.sem_branch.parameters())
+            and self.sem_branch.down.weight.requires_grad
         )
         if self.sem_branch is not None and (abs(lam_sem) >= 1e-6 or sem_grad_active):
             if self.sem_indices and spatial_map is not None:
                 sem_route = _compute_conv_expert_route(
-                    spatial_map, self.sem_indices, target_hw, bsz, out.device
+                    spatial_map, self.sem_indices, target_hw, bsz, out.device, bundle=bundle
                 )
                 if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
                     sem_out = self.sem_branch(x)
@@ -830,46 +1031,59 @@ class DualLoRAConv2d(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x)
         lam_pix, lam_sem, spatial_map = _get_generator_lora_state(x.device)
+        bundle = _get_lora_runtime_bundle(x.device)
+        pix_active = bundle["pix_active"] if bundle is not None else (abs(lam_pix) >= 1e-6)
+        sem_active = bundle["sem_active"] if bundle is not None else (abs(lam_sem) >= 1e-6)
         sem_grad_active = (
             self.sem_branch is not None
             and self.training
             and torch.is_grad_enabled()
-            and any(p.requires_grad for p in self.sem_branch.parameters())
+            and self.sem_branch.down.weight.requires_grad
         )
-        if abs(lam_pix) < 1e-6 and abs(lam_sem) < 1e-6 and not sem_grad_active:
+        if not pix_active and not sem_active and not sem_grad_active:
             return out
         if not _LORA_FUSED:
-            return self._forward_unfused(x, out, lam_pix, lam_sem, spatial_map)
+            return self._forward_unfused(x, out, lam_pix, lam_sem, spatial_map, bundle=bundle)
 
-        skip_zero_branches = not (self.training and torch.is_grad_enabled())
+        skip_zero_branches = (not (self.training and torch.is_grad_enabled())) and (not _is_compiling())
         target_hw = (out.shape[-2], out.shape[-1])
         bsz = out.shape[0]
+        lp_scale = (
+            bundle["lam_pix_t"].view(1, 1, 1, 1)
+            if (bundle is not None and bundle.get("lam_pix_t") is not None and bundle["lam_pix_t"].device == x.device)
+            else float(lam_pix)
+        )
+        ls_scale = (
+            bundle["lam_sem_t"].view(1, 1, 1, 1)
+            if (bundle is not None and bundle.get("lam_sem_t") is not None and bundle["lam_sem_t"].device == x.device)
+            else float(lam_sem)
+        )
         branches = []
-        if abs(lam_pix) >= 1e-6:
+        if pix_active:
             if self.shared_branch is not None:
-                branches.append((self.shared_branch, float(lam_pix) * self.shared_branch.scaling))
+                branches.append((self.shared_branch, lp_scale * self.shared_branch.scaling))
             active_exps = []
             raw_routes = []
             for ename, expert in self.pix_experts.items():
                 if skip_zero_branches and not _route_is_active(spatial_map, self.expert_indices[ename], x.device):
                     continue
                 route_2d = _compute_conv_expert_route(
-                    spatial_map, self.expert_indices[ename], target_hw, bsz, out.device
+                    spatial_map, self.expert_indices[ename], target_hw, bsz, out.device, bundle=bundle
                 )
                 active_exps.append(expert)
                 raw_routes.append(route_2d)
             for expert, route_2d in zip(active_exps, _normalize_multi_expert_routes(raw_routes)):
-                branches.append((expert, route_2d * (float(lam_pix) * expert.scaling)))
+                branches.append((expert, route_2d * (lp_scale * expert.scaling)))
 
-        if self.sem_branch is not None and (abs(lam_sem) >= 1e-6 or sem_grad_active):
+        if self.sem_branch is not None and (sem_active or sem_grad_active):
             if self.sem_indices and spatial_map is not None:
                 sem_route = _compute_conv_expert_route(
-                    spatial_map, self.sem_indices, target_hw, bsz, out.device
+                    spatial_map, self.sem_indices, target_hw, bsz, out.device, bundle=bundle
                 )
                 if not (skip_zero_branches and not _route_is_active(spatial_map, self.sem_indices, x.device)):
-                    branches.append((self.sem_branch, sem_route * (float(lam_sem) * self.sem_branch.scaling)))
+                    branches.append((self.sem_branch, sem_route * (ls_scale * self.sem_branch.scaling)))
             else:
-                branches.append((self.sem_branch, float(lam_sem) * self.sem_branch.scaling))
+                branches.append((self.sem_branch, ls_scale * self.sem_branch.scaling))
 
         if not branches:
             return out

@@ -687,7 +687,17 @@ def test_speed_optimizations_mock():
     assert all(p.dtype == torch.float32 for g in groups.values() for p in g), "Trainable adapters must stay FP32"
     half_frozen = [p for p in model.unet.parameters() if p.dtype == torch.float16]
     assert half_frozen, "Frozen UNet weights should be FP16 after casting"
-    print("[PASS] Speed optimizations (cached route activity, FP16 frozen base casting) verified.")
+
+    # Verify torch.compile `._orig_mod.` canonical checkpoint key normalization round-trips cleanly
+    raw_sd = model.trainable_state_dict()
+    assert raw_sd and all("._orig_mod." not in k for k in raw_sd), "Saved state_dict must strip ._orig_mod."
+    compiled_like_sd = {
+        (k.replace("unet.", "unet._orig_mod.", 1) if k.startswith("unet.") else k): v.clone()
+        for k, v in raw_sd.items()
+    }
+    missing_c, unexpected_c = model.load_trainable_state_dict(compiled_like_sd, strict=True)
+    assert not missing_c and not unexpected_c
+    print("[PASS] Speed optimizations (cached route activity, FP16 frozen base casting, compile ckpt keys) verified.")
 
 
 def test_lora_fusion_equivalence():
@@ -1538,18 +1548,28 @@ def test_v8_gate0_offline():
     from config import Config, apply_gpu_hardware_profile
     from data.selective_dataset import ASPECT_BUCKET_STRIDE, create_controllable_dataset
 
-    # 1. Hardware profiles (G4 Blackwell, L4 Ada, T4 Turing)
-    c_g4, c_l4, c_t4 = Config(), Config(), Config()
+    # 1. Hardware profiles (G4 Blackwell, A100-40GB Ampere, L4 Ada, T4 Turing)
+    c_g4, c_a100, c_l4, c_t4 = Config(), Config(), Config(), Config()
     assert apply_gpu_hardware_profile(c_g4, "g4", vram_gb=96.0, cc_major=12) == "g4"
     assert c_g4.AMP_DTYPE == "bf16" and c_g4.BATCH_SIZE == 16 and c_g4.GRADIENT_CHECKPOINTING is False
+    assert apply_gpu_hardware_profile(c_a100, "auto", vram_gb=39.49, cc_major=8) == "a100"
+    assert (
+        c_a100.AMP_DTYPE == "bf16"
+        and c_a100.BATCH_SIZE == 4
+        and c_a100.GRAD_ACCUM_STEPS == 4
+        and c_a100.GRADIENT_CHECKPOINTING is False
+        and c_a100.VAE_GRADIENT_CHECKPOINTING is True
+    )
     assert apply_gpu_hardware_profile(c_l4, "l4", vram_gb=24.0, cc_major=8) == "l4"
     assert c_l4.AMP_DTYPE == "bf16" and c_l4.BATCH_SIZE == 4 and c_l4.GRAD_ACCUM_STEPS == 4
     assert apply_gpu_hardware_profile(c_t4, "t4", vram_gb=15.0, cc_major=7) == "t4"
     assert c_t4.AMP_DTYPE == "fp16"
 
-    # 2. Verify 100% 2D token grid resolution across 64-padded & non-square aspect ratios (and None on 77-tok K/V)
+    # 2. Verify 100% 2D token grid resolution & zero-graph-break LoRA hygiene (no data_ptr() or dynamo.disable)
     from typing import Optional, Tuple
     lora_src = (PROJECT_ROOT / "models" / "lora_layers.py").read_text(encoding="utf-8")
+    assert ".data_ptr()" not in lora_src, "models/lora_layers.py must not guard on Tensor.data_ptr() under torch.compile!"
+    assert "_dynamo_disable" not in lora_src, "models/lora_layers.py must have zero @compiler.disable graph breaks!"
     tree = ast.parse(lora_src, filename="lora_layers.py")
     fn_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "resolve_2d_token_grid"]
     assert len(fn_nodes) == 1, "resolve_2d_token_grid missing from models/lora_layers.py"
