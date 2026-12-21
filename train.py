@@ -1287,6 +1287,14 @@ def train(
         amp_dtype = resolve_amp_dtype(config, device)
         use_grad_scaler = use_amp and (device.type == "cuda") and (amp_dtype == torch.float16)
 
+        if is_tpu and not batch_size_overridden and not debug:
+            # Auto-fit per-chip micro-batch on 1-chip Colab TPU (v5e-1 / v6e-1) vs 8-chip Kaggle v5e-8
+            target_eff = max(1, int(config.BATCH_SIZE) * max(1, int(getattr(config, "GRAD_ACCUM_STEPS", 1) or 1)))
+            max_per_chip = 2
+            cur_per_chip = max(1, int(config.BATCH_SIZE) // max(1, world_size))
+            if cur_per_chip > max_per_chip:
+                config.BATCH_SIZE = max_per_chip * max(1, world_size)
+                config.GRAD_ACCUM_STEPS = max(1, (target_eff + config.BATCH_SIZE - 1) // config.BATCH_SIZE)
         if (
             not is_tpu
             and num_gpus == 1
