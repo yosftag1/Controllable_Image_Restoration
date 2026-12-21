@@ -609,7 +609,12 @@ class DualLoRALinear(nn.Module):
             if pix_sum is not None:
                 delta = float(lam_pix) * pix_sum
 
-        if self.sem_branch is not None and abs(lam_sem) >= 1e-6:
+        sem_grad_active = (
+            self.sem_branch is not None
+            and not skip_zero_branches
+            and any(p.requires_grad for p in self.sem_branch.parameters())
+        )
+        if self.sem_branch is not None and (abs(lam_sem) >= 1e-6 or sem_grad_active):
             if self.sem_indices and spatial_map is not None:
                 sem_route = _compute_linear_expert_route(
                     spatial_map, self.sem_indices, tuple(x.shape), x.device, allow_2d_spatial=allow_2d
@@ -626,7 +631,13 @@ class DualLoRALinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x)
         lam_pix, lam_sem, spatial_map = _get_generator_lora_state(x.device)
-        if abs(lam_pix) < 1e-6 and abs(lam_sem) < 1e-6:
+        sem_grad_active = (
+            self.sem_branch is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and any(p.requires_grad for p in self.sem_branch.parameters())
+        )
+        if abs(lam_pix) < 1e-6 and abs(lam_sem) < 1e-6 and not sem_grad_active:
             return out
         if not _LORA_FUSED:
             return self._forward_unfused(x, out, lam_pix, lam_sem, spatial_map)
@@ -650,7 +661,7 @@ class DualLoRALinear(nn.Module):
             for expert, route_w in zip(active_exps, _normalize_multi_expert_routes(raw_routes)):
                 branches.append((expert, route_w * (float(lam_pix) * expert.scaling)))
 
-        if self.sem_branch is not None and abs(lam_sem) >= 1e-6:
+        if self.sem_branch is not None and (abs(lam_sem) >= 1e-6 or sem_grad_active):
             if self.sem_indices and spatial_map is not None:
                 sem_route = _compute_linear_expert_route(
                     spatial_map, self.sem_indices, tuple(x.shape), x.device, allow_2d_spatial=allow_2d
@@ -781,7 +792,12 @@ class DualLoRAConv2d(nn.Module):
             if pix_sum is not None:
                 delta = float(lam_pix) * pix_sum
 
-        if self.sem_branch is not None and abs(lam_sem) >= 1e-6:
+        sem_grad_active = (
+            self.sem_branch is not None
+            and not skip_zero_branches
+            and any(p.requires_grad for p in self.sem_branch.parameters())
+        )
+        if self.sem_branch is not None and (abs(lam_sem) >= 1e-6 or sem_grad_active):
             if self.sem_indices and spatial_map is not None:
                 sem_route = _compute_conv_expert_route(
                     spatial_map, self.sem_indices, target_hw, bsz, out.device
@@ -800,7 +816,13 @@ class DualLoRAConv2d(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x)
         lam_pix, lam_sem, spatial_map = _get_generator_lora_state(x.device)
-        if abs(lam_pix) < 1e-6 and abs(lam_sem) < 1e-6:
+        sem_grad_active = (
+            self.sem_branch is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and any(p.requires_grad for p in self.sem_branch.parameters())
+        )
+        if abs(lam_pix) < 1e-6 and abs(lam_sem) < 1e-6 and not sem_grad_active:
             return out
         if not _LORA_FUSED:
             return self._forward_unfused(x, out, lam_pix, lam_sem, spatial_map)
@@ -825,7 +847,7 @@ class DualLoRAConv2d(nn.Module):
             for expert, route_2d in zip(active_exps, _normalize_multi_expert_routes(raw_routes)):
                 branches.append((expert, route_2d * (float(lam_pix) * expert.scaling)))
 
-        if self.sem_branch is not None and abs(lam_sem) >= 1e-6:
+        if self.sem_branch is not None and (abs(lam_sem) >= 1e-6 or sem_grad_active):
             if self.sem_indices and spatial_map is not None:
                 sem_route = _compute_conv_expert_route(
                     spatial_map, self.sem_indices, target_hw, bsz, out.device

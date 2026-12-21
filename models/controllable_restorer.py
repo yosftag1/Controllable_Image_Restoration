@@ -1340,7 +1340,7 @@ class ControllableRestorer(nn.Module):
                     cross_tokens=cross_tokens,
                     action_map=action_map,
                     fidelity_scale=fidelity_scale,
-                    detail_scale=0.0,
+                    detail_scale=detail_scale,
                     timestep_val=t_list[0],
                     sem_grid=sem_grid,
                 )

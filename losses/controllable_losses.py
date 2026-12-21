@@ -415,8 +415,15 @@ class UNetPixelDiscriminatorSN(nn.Module):
         self.conv9 = nn.Conv2d(num_feat, 1, 3, 1, 1)
 
     def forward(self, x_01: torch.Tensor) -> torch.Tensor:
-        use_bf16 = torch.is_autocast_enabled() and torch.get_autocast_gpu_dtype() == torch.bfloat16
-        with torch.amp.autocast(device_type=x_01.device.type, enabled=use_bf16, dtype=torch.bfloat16):
+        dev_type = x_01.device.type
+        ac_on = torch.is_autocast_enabled(dev_type) if dev_type in ("cuda", "cpu") else torch.is_autocast_enabled()
+        ac_dt = (
+            torch.get_autocast_dtype(dev_type)
+            if hasattr(torch, "get_autocast_dtype")
+            else torch.get_autocast_gpu_dtype()
+        )
+        use_bf16 = bool(ac_on and ac_dt == torch.bfloat16)
+        with torch.amp.autocast(device_type=dev_type, enabled=use_bf16, dtype=torch.bfloat16):
             x = (x_01.to(torch.bfloat16) if use_bf16 else x_01.float()) * 2.0 - 1.0
             x0 = F.leaky_relu(self.conv0(x), 0.2)
             x1 = F.leaky_relu(self.conv1(x0), 0.2)
