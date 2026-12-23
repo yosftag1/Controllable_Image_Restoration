@@ -741,7 +741,7 @@ def build_gradio_app(
 
                         default_det = (
                             0.0
-                            if inferencer.ckpt_stage == "pixel_stage"
+                            if inferencer.ckpt_stage in ("pixel_stage", "fidelity_stage")
                             else float(inferencer.config.DEFAULT_DETAIL_SCALE)
                         )
                         with gr.Row():
@@ -778,13 +778,14 @@ def build_gradio_app(
                                 )
                                 step_mode_dd = gr.Dropdown(
                                     choices=[
+                                        ("Latent 2-Step Unroll (t=499→249 Motion, 1 VAE)", "latent_two_step"),
                                         ("Latent Fractional (N × action/N, 1 VAE)", "latent_fractional"),
                                         ("Latent Damped Euler (z += (ẑ₀-z)/N, 1 VAE)", "latent_damped"),
                                         ("RGB Fractional (N full passes × action/N)", "rgb_fractional"),
                                         ("RGB Progressive (Weak passes → Crisp finish)", "rgb_progressive"),
                                         ("Legacy Decay (Original)", "legacy"),
                                     ],
-                                    value="latent_fractional",
+                                    value="latent_two_step",
                                     label="Multi-Step Mode (when Steps > 1)",
                                     scale=3,
                                 )
@@ -1185,7 +1186,7 @@ def build_gradio_app(
                 info = inferencer.switch_checkpoint(ckpt_path)
             new_det = (
                 0.0
-                if info.get("stage") == "pixel_stage"
+                if info.get("stage") in ("pixel_stage", "fidelity_stage")
                 else float(inferencer.config.DEFAULT_DETAIL_SCALE)
             )
             return _format_ckpt_banner(inferencer), gr.update(value=new_det)

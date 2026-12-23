@@ -91,31 +91,34 @@ class MultiLayerVGGPerceptual(nn.Module):
         return F.conv2d(h, kw, groups=c)
 
     def _true_dists_map(self, x_f: torch.Tensor, y_f: torch.Tensor) -> torch.Tensor:
-        """True covariance-aware DISTS distance map `[B, 1, H, W]` locking crisp edge phase & contrast."""
-        ch_scale = y_f.abs().mean(dim=(0, 2, 3), keepdim=True).clamp(min=0.05)
-        xn = x_f / ch_scale
-        yn = y_f / ch_scale
+        """True covariance-aware DISTS distance map `[B, 1, H, W]` (strict FP32 so `xn*xn` never overflows FP16)."""
+        with amp_autocast_disabled(x_f.device):
+            x_f = x_f.float()
+            y_f = y_f.float()
+            ch_scale = y_f.abs().mean(dim=(0, 2, 3), keepdim=True).clamp(min=0.05)
+            xn = (x_f / ch_scale).clamp(-64.0, 64.0)
+            yn = (y_f / ch_scale).clamp(-64.0, 64.0)
 
-        if xn.shape[-2] >= 7 and xn.shape[-1] >= 7:
-            mu_x = self._local_gauss_mean(xn)
-            mu_y = self._local_gauss_mean(yn)
-            var_x = (self._local_gauss_mean(xn * xn) - mu_x * mu_x).clamp(min=0.0)
-            var_y = (self._local_gauss_mean(yn * yn) - mu_y * mu_y).clamp(min=0.0)
-            cov_xy = self._local_gauss_mean(xn * yn) - mu_x * mu_y
-        else:
-            mu_x = xn.mean(dim=(2, 3), keepdim=True)
-            mu_y = yn.mean(dim=(2, 3), keepdim=True)
-            var_x = ((xn - mu_x) ** 2).mean(dim=(2, 3), keepdim=True)
-            var_y = ((yn - mu_y) ** 2).mean(dim=(2, 3), keepdim=True)
-            cov_xy = ((xn - mu_x) * (yn - mu_y)).mean(dim=(2, 3), keepdim=True)
+            if xn.shape[-2] >= 7 and xn.shape[-1] >= 7:
+                mu_x = self._local_gauss_mean(xn)
+                mu_y = self._local_gauss_mean(yn)
+                var_x = (self._local_gauss_mean(xn * xn) - mu_x * mu_x).clamp(min=0.0)
+                var_y = (self._local_gauss_mean(yn * yn) - mu_y * mu_y).clamp(min=0.0)
+                cov_xy = self._local_gauss_mean(xn * yn) - mu_x * mu_y
+            else:
+                mu_x = xn.mean(dim=(2, 3), keepdim=True)
+                mu_y = yn.mean(dim=(2, 3), keepdim=True)
+                var_x = ((xn - mu_x) ** 2).mean(dim=(2, 3), keepdim=True)
+                var_y = ((yn - mu_y) ** 2).mean(dim=(2, 3), keepdim=True)
+                cov_xy = ((xn - mu_x) * (yn - mu_y)).mean(dim=(2, 3), keepdim=True)
 
-        c1 = 1e-4
-        c2 = 1e-3
-        # Mean texture similarity l(x, y) and phase-locked structural covariance similarity s(x, y)
-        l_sim = (2.0 * mu_x * mu_y + c1) / (mu_x * mu_x + mu_y * mu_y + c1)
-        s_sim = (2.0 * cov_xy + c2) / (var_x + var_y + c2)
-        dists_ch = 0.35 * (1.0 - l_sim) + 0.65 * (1.0 - s_sim)
-        return dists_ch.clamp(min=0.0, max=2.0).mean(dim=1, keepdim=True)
+            c1 = 1e-4
+            c2 = 1e-3
+            # Mean texture similarity l(x, y) and phase-locked structural covariance similarity s(x, y)
+            l_sim = (2.0 * mu_x * mu_y + c1) / (mu_x * mu_x + mu_y * mu_y + c1)
+            s_sim = (2.0 * cov_xy + c2) / (var_x + var_y + c2)
+            dists_ch = 0.35 * (1.0 - l_sim) + 0.65 * (1.0 - s_sim)
+            return dists_ch.clamp(min=0.0, max=2.0).mean(dim=1, keepdim=True)
 
     def forward(
         self,
@@ -152,9 +155,15 @@ class MultiLayerVGGPerceptual(nn.Module):
         total_pos = pred_01.new_zeros((), dtype=torch.float32)
 
         for sw, block in zip(self.slice_weights, self.slices):
-            x = block(x)
-            with torch.no_grad():
-                y_in = block(y_in)
+            if use_bf16:
+                x = block(x)
+                with torch.no_grad():
+                    y_in = block(y_in)
+            else:
+                with amp_autocast_disabled(pred_01.device):
+                    x = block(x.float())
+                    with torch.no_grad():
+                        y_in = block(y_in.float())
 
             # Upcast normalization & covariance divisions to FP32 while letting VGG convs run in BF16/AMP
             x_f = x.float()

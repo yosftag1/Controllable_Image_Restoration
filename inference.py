@@ -556,7 +556,7 @@ class ControllableInferencer:
             )
 
         effective_detail_scale = detail_scale
-        if effective_detail_scale is None and self.ckpt_stage == "pixel_stage":
+        if effective_detail_scale is None and self.ckpt_stage in ("pixel_stage", "fidelity_stage"):
             effective_detail_scale = 0.0
 
         if eff_tile > 0 and (h > eff_tile or w > eff_tile):

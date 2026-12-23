@@ -45,6 +45,7 @@ SPACE_RUNTIME_FILES: List[str] = [
     "utils/calibration_profiles.py",
     "utils/image_benchmark.py",
     "utils/semantic_mask.py",
+    "utils/xla_utils.py",
 ]
 
 SPACE_BASE_REQUIREMENTS: List[str] = [
