@@ -7,10 +7,9 @@
 [**Weights (HF Hub)**](https://huggingface.co/yosftag/controllable-image-restoration-v7)
 
 ---
+This is an exploration of how to efficiently utilize pretrained generative models for grounded image-to-image tasks, with controllable image restoration serving as the case study. To this end, I adapted a frozen **SD-Turbo** and **DINOv2** with lightweight LoRA adapters for controllable restoration across **denoising**, **removing compression artifacts**, **removing motion blur**, **super-resolution (2×/4×)**, **dehazing**, **exposure**, **warmth/temperature**, and a continuous **detail** dial.
 
-Adapting frozen **SD-Turbo** and **DINOv2** with lightweight LoRA adapters for controllable restoration across **denoising**, **removing compression artifacts**, **removing motion blur**, **super-resolution (2×/4×)**, **dehazing**, **exposure**, **warmth/temperature**, and a continuous **detail** dial.
-
-For a full write-up on the architecture details, examples, benchmarks, and discussion, see the [**Project Page**](https://yosftag1.github.io/Controllable_Image_Restoration/).
+For a full write-up on the architecture details, examples, benchmarks, and discussion/limitatiosn, please see the [**Project Page**](https://yosftag1.github.io/Controllable_Image_Restoration/).
 
 ---
 
