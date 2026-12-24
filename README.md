@@ -8,9 +8,9 @@
 
 ---
 
-Adapting frozen **SD-Turbo** and **DINOv2** with lightweight slider-routed LoRA adapters, an action-gated Skip-VAE, and an optional Stage-2 Feature Corrector for independent control over **denoise**, **deartifact**, **motion deblur**, **super-resolution (2×/4×)**, **dehaze**, **exposure**, **warmth**, and a continuous **detail** dial.
+Adapting frozen **SD-Turbo** and **DINOv2** with lightweight LoRA adapters for controllable restoration across **denoising**, **removing compression artifacts**, **removing motion blur**, **super-resolution (2×/4×)**, **dehazing**, **exposure**, **warmth/temperature**, and a continuous **detail** dial.
 
-Only **6.4% of parameters** are trained (**136 MB** FP16 checkpoint), running in **744 ms** at 512×512 on a single Tesla T4 and scaling to 1080p at ~5.2 GB VRAM via tiling. For full architecture details, interactive drag sliders, ablations, and benchmarks, see the [**Project Page**](https://yosftag1.github.io/Controllable_Image_Restoration/).
+For a full write-up on the architecture details, examples, benchmarks, and discussion, see the [**Project Page**](https://yosftag1.github.io/Controllable_Image_Restoration/).
 
 ---
 
