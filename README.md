@@ -60,4 +60,9 @@ python train.py --patch-size 384 --batch-size 4 --grad-accum 2 \
   --paired-motion-root /path/to/deblur_datasets
 ```
 
-Additional scripts are also included for training the optional Stage-2 Feature Corrector (`train_feature_corrector.py`), running multi-dataset benchmarks (`evaluate_comprehensive.py`), exporting showcase galleries (`export_showcase.py`), and profiling latency/VRAM (`profile_model.py`).
+# Optional Stage-2 Feature Corrector (up_1 + up_2, ~3.2M params)
+python train_feature_corrector.py \
+  --model checkpoints/model_best.pt \
+  --train-root /path/to/df2k_ost/train
+
+Additional scripts are also included for running multi-dataset benchmarks (`evaluate_comprehensive.py`), exporting showcase galleries (`export_showcase.py`), and profiling latency/VRAM (`profile_model.py`).
