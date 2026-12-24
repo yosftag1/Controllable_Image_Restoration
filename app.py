@@ -397,6 +397,34 @@ def _save_temp_png(rgb_u8: np.ndarray, prefix: str = "restored") -> str:
     return str(out_path)
 
 
+def _build_res_aware_noise_unit(h: int, w: int, seed: int) -> np.ndarray:
+    """Resolution-aware ISP sensor grain (1x-2x correlated) that stays visible on high-res photos
+    while remaining inside the denoiser's trained Bayer-ISP grain scale."""
+    rng = np.random.default_rng(int(seed))
+    fine_rgb = rng.standard_normal((h, w, 3)).astype(np.float32)
+    fine_luma = rng.standard_normal((h, w, 1)).astype(np.float32)
+    fine = np.float32(0.82) * fine_rgb + np.float32(0.35) * fine_luma
+    fine /= np.float32(max(1e-4, float(fine.std())))
+    max_side = max(h, w)
+    if max_side <= 640:
+        return fine
+    # Cap correlation scale at 2.0x to match the model's trained Bayer-ISP grain distribution
+    g_scale = min(2.0, float(max_side) / 640.0)
+    ch = max(8, int(round(h / g_scale)))
+    cw = max(8, int(round(w / g_scale)))
+    c_rgb = rng.standard_normal((ch, cw, 3)).astype(np.float32)
+    c_luma = rng.standard_normal((ch, cw, 1)).astype(np.float32)
+    coarse = cv2.resize(
+        np.float32(0.75) * c_rgb + np.float32(0.45) * c_luma,
+        (w, h),
+        interpolation=cv2.INTER_LINEAR,
+    )
+    coarse /= np.float32(max(1e-4, float(coarse.std())))
+    comb = np.float32(0.78) * coarse + np.float32(0.28) * fine
+    comb /= np.float32(max(1e-4, float(comb.std())))
+    return comb
+
+
 def _apply_space_size_cap(rgb: np.ndarray, up_factor: int, ss_scale: float) -> Tuple[np.ndarray, int, str]:
     """Keep ZeroGPU outputs within HF Space memory/latency bounds while preserving native resolution."""
     note = ""
@@ -917,6 +945,18 @@ def build_gradio_app(
                                 label="Degradation Recipe",
                                 scale=3,
                             )
+                            synth_max_side_dd = gr.Dropdown(
+                                choices=[
+                                    ("512 px", 512),
+                                    ("768 px", 768),
+                                    ("1024 px (Default)", 1024),
+                                    ("1536 px", 1536),
+                                    ("Original", 0),
+                                ],
+                                value=1024,
+                                label="Test Resolution",
+                                scale=2,
+                            )
                             synth_seed_num = gr.Number(value=42, precision=0, label="Seed", scale=1)
 
                         synth_sliders = []
@@ -1371,19 +1411,35 @@ def build_gradio_app(
 
         synth_recipe_dd.change(_on_synth_recipe, inputs=[synth_recipe_dd], outputs=synth_sliders)
 
-        def _synthesize_degraded(clean_np: Optional[np.ndarray], seed_val: float, *sev_vals):
+        def _synthesize_degraded(
+            clean_np: Optional[np.ndarray],
+            max_side_val: int,
+            seed_val: float,
+            *sev_vals,
+        ):
             clean_rgb = _ensure_rgb_u8(clean_np)
             if clean_rgb is None:
                 raise gr.Error("Upload a clean photo first!")
+            orig_h, orig_w = clean_rgb.shape[:2]
+            max_side = int(max_side_val or 0)
+            resize_note = ""
+            if max_side > 0 and max(orig_h, orig_w) > max_side:
+                sc = float(max_side) / float(max(orig_h, orig_w))
+                nw = max(64, int(round(orig_w * sc)))
+                nh = max(64, int(round(orig_h * sc)))
+                clean_rgb = cv2.resize(clean_rgb, (nw, nh), interpolation=cv2.INTER_AREA)
+                resize_note = f" *(resized from {orig_w}×{orig_h} so noise/blur/JPEG scale cleanly)*"
             h, w = clean_rgb.shape[:2]
             rng = np.random.default_rng(int(seed_val or 42))
             params = synth_pipeline.sample_params(h, w, rng=rng)
+            # Pre-populate resolution-aware ISP grain so high-res test images look realistically noisy
+            params._noise_cache = _build_res_aware_noise_unit(h, w, params.noise_seed)
             state_vec = np.array([float(v) for v in sev_vals], dtype=np.float32)
             deg_u8 = synth_pipeline.render_with_params(clean_rgb, state_vec, params)
             in_psnr = compute_psnr_u8(deg_u8, clean_rgb)
             in_ssim = compute_ssim_u8(deg_u8, clean_rgb)
             info = (
-                f"**Degraded Test Photo:** `{w}×{h}` &nbsp;|&nbsp; "
+                f"**Degraded Test Photo:** `{w}×{h}`{resize_note} &nbsp;|&nbsp; "
                 f"**Degraded PSNR:** `{in_psnr:.2f} dB` &nbsp;|&nbsp; **SSIM:** `{in_ssim:.3f}`\n\n"
                 f"Click **2. Send to Custom Sliders** to auto-fill exact recovery sliders and measure restoration gain!"
             )
@@ -1391,15 +1447,15 @@ def build_gradio_app(
 
         synth_btn.click(
             _synthesize_degraded,
-            inputs=[clean_upload, synth_seed_num, *synth_sliders],
+            inputs=[clean_upload, synth_max_side_dd, synth_seed_num, *synth_sliders],
             outputs=[synth_preview, clean_ref_state, synth_info_md],
         )
 
-        def _send_synth_to_tab2(deg_np: Optional[np.ndarray], clean_np: Optional[np.ndarray], *sev_vals):
+        def _send_synth_to_tab2(deg_np: Optional[np.ndarray], clean_ref_np: Optional[np.ndarray], *sev_vals):
             deg_rgb = _ensure_rgb_u8(deg_np)
             if deg_rgb is None:
                 raise gr.Error("Click '1. Generate Degraded Photo' first!")
-            clean_rgb = _ensure_rgb_u8(clean_np)
+            clean_rgb = _ensure_rgb_u8(clean_ref_np)
             state_vec = np.array([float(v) for v in sev_vals], dtype=np.float32)
             full_act = synth_pipeline.compute_full_restore_action(state_vec)
             suggested = [round(float(x) * 20.0) / 20.0 for x in full_act.tolist()]
@@ -1414,7 +1470,7 @@ def build_gradio_app(
 
         send_to_restore_btn.click(
             _send_synth_to_tab2,
-            inputs=[synth_preview, clean_upload, *synth_sliders],
+            inputs=[synth_preview, clean_ref_state, *synth_sliders],
             outputs=[
                 input_image,
                 clean_ref_state,
