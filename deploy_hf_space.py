@@ -8,13 +8,13 @@ optionally creates/updates the Space directly on Hugging Face Hub (`--push`).
 Examples:
     # 1. Dry-run: build & inspect the clean Space folder locally
     python deploy_hf_space.py \\
-        --hf-repo-id your-username/controllable-image-restoration-v7 \\
+        --hf-repo-id your-username/controllable-image-restoration \\
         --staging-dir ./_hf_space_staging
 
     # 2. Push directly to Hugging Face Spaces (requires HF_TOKEN env var or `hf auth login`)
     python deploy_hf_space.py \\
         --space-id your-username/controllable-image-restoration \\
-        --hf-repo-id your-username/controllable-image-restoration-v7 \\
+        --hf-repo-id your-username/controllable-image-restoration \\
         --hardware zerogpu \\
         --push
 """
@@ -45,7 +45,6 @@ SPACE_RUNTIME_FILES: List[str] = [
     "utils/calibration_profiles.py",
     "utils/image_benchmark.py",
     "utils/semantic_mask.py",
-    "utils/xla_utils.py",
 ]
 
 SPACE_BASE_REQUIREMENTS: List[str] = [
@@ -70,7 +69,7 @@ def build_space_requirements(hardware: str = "zerogpu") -> str:
 
 
 def build_space_readme(
-    title: str = "Controllable Image Restoration (V8-Turbo CFW)",
+    title: str = "Controllable Diffusion Image Restoration",
     sdk_version: str = "5.23.1",
     hardware: str = "zerogpu",
     hf_repo_id: Optional[str] = None,
@@ -90,21 +89,21 @@ sdk: gradio
 sdk_version: {sdk_version}
 python_version: 3.10
 app_file: app.py
-{hw_line}short_description: 1-step 7-control image restoration, SR & 1-click masks
+{hw_line}short_description: Controllable 7-axis image restoration & super-resolution
 pinned: false
 ---
 
 # {title}
 
-Interactive live demo for **Controllable Pretrained Image Restoration (V8-Turbo — 4-Scale Discrepancy CFW + 5-Expert LoRA-MoE)**:
+Interactive live demo for **Controllable Diffusion Image Restoration**:
 - **5 orthogonal `[0, 1]` artifact sliders:** `denoise`, `deartifact`, `deblur_motion`, `super_resolution`, `dehaze`
 - **2 directional `[-1, +1]` radiometric sliders:** `exposure` and `warmth`
-- **4-Scale Discrepancy-Gated CFW (`1x`..`1/8x`)**, **Continuous Crisp Detail dial (`detail_scale`)**, and **2× / 4× Super-Resolution**
-- **30 ms 1-click DINOv2-Reg semantic object masking** for independent foreground vs. background control
+- **Continuous fidelity-to-detail dial (`detail_scale`)**, **2× / 4× Super-Resolution**, and optional **Stage-2 `UNetFeatureCorrector`**
+- **Calibrated Guided Mode** with scene-aware safety limits for text, portraits, wildlife, landscapes, and night scenes
 
 {repo_note}
 
-- **Interactive Paper-Style Explainer:** [yosftag1.github.io/Controllable_Image_Restoration](https://yosftag1.github.io/Controllable_Image_Restoration/)
+- **Project Page (Interactive Comparisons):** [yosftag1.github.io/Controllable_Image_Restoration](https://yosftag1.github.io/Controllable_Image_Restoration/)
 - **Source Code:** [github.com/yosftag1/Controllable_Image_Restoration](https://github.com/yosftag1/Controllable_Image_Restoration)
 """
 
@@ -114,7 +113,7 @@ def stage_space_bundle(
     hardware: str = "zerogpu",
     sdk_version: str = "5.23.1",
     hf_repo_id: Optional[str] = None,
-    title: str = "Controllable Image Restoration (V8-Turbo CFW)",
+    title: str = "Controllable Image Restoration",
     source_root: Path = PROJECT_ROOT,
 ) -> Dict[str, object]:
     """Assemble a clean, self-contained Hugging Face Space directory."""
@@ -183,7 +182,7 @@ def main() -> None:
         help="Target Hugging Face Spaces hardware tier (default: zerogpu)",
     )
     parser.add_argument("--sdk-version", type=str, default="5.23.1", help="Gradio SDK version for Space README")
-    parser.add_argument("--title", type=str, default="Controllable Image Restoration (V8-Turbo CFW)")
+    parser.add_argument("--title", type=str, default="Controllable Diffusion Image Restoration")
     parser.add_argument("--staging-dir", type=str, default="./_hf_space_staging", help="Local bundle staging directory")
     parser.add_argument("--push", action="store_true", help="Create/update the Space on Hugging Face Hub")
     parser.add_argument("--private", action="store_true", help="Create Space as private when using --push")
@@ -228,7 +227,7 @@ def main() -> None:
             repo_id=args.space_id,
             repo_type="space",
             delete_patterns=["*"],
-            commit_message=f"Deploy Controllable Image Restoration V7 demo ({args.hardware})",
+            commit_message=f"Deploy Controllable Image Restoration demo ({args.hardware})",
         )
         print(f"[Space] Live Space URL: https://huggingface.co/spaces/{args.space_id}")
 

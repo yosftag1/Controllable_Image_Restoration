@@ -16,19 +16,12 @@ import warnings
 
 if "/kaggle/working/Controllable_Image_Restoration" not in sys.path:
     sys.path.insert(0, "/kaggle/working/Controllable_Image_Restoration")
-if "LOCAL_RANK" in os.environ and int(os.environ.get("WORLD_SIZE", "1")) > 1:
-    if os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True":
-        os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+if os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True":
+    os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
 _torch_kcache = os.environ.get("PYTORCH_KERNEL_CACHE_PATH", "/tmp/torch_kernels")
 try:
     os.makedirs(_torch_kcache, exist_ok=True)
     os.environ.setdefault("PYTORCH_KERNEL_CACHE_PATH", _torch_kcache)
-    if os.environ.get("RANK", "0") == "0":
-        for _lf in Path(_torch_kcache).rglob("*.lock"):
-            try:
-                _lf.unlink()
-            except OSError:
-                pass
 except OSError:
     pass
 if os.environ.get("RANK", "0") != "0":
@@ -58,15 +51,8 @@ PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from config import (
-    Config,
-    DebugConfig,
-    PilotConfig,
-    apply_detail_finetune_overrides,
-    apply_gpu_hardware_profile,
-)
+from config import Config, DebugConfig, PilotConfig, apply_detail_finetune_overrides
 from data.selective_dataset import (
-    ASPECT_BUCKET_STRIDE,
     SelectiveDegradationPipeline,
     create_controllable_dataset,
     dataloader_worker_init_fn,
@@ -75,49 +61,10 @@ from data.selective_dataset import (
 from losses.controllable_losses import (
     ControllableRestorationLoss,
     DINOv2FeatureDiscriminator,
-    HaarWaveletHighFreqLoss,
     UNetPixelDiscriminatorSN,
 )
 from models.controllable_restorer import ControllableRestorer
 from utils.semantic_mask import build_spatial_action_overlay, parse_action_spec
-from utils.xla_utils import (
-    amp_autocast,
-    get_xla_device,
-    has_torch_xla,
-    init_xla_cache,
-    is_tpu_available,
-    is_xla_device,
-    move_state_to_cpu,
-    wrap_xla_loader,
-    xla_broadcast_master_param,
-    xla_launch,
-    xla_mesh_reduce_avg,
-    xla_ordinal,
-    xla_reduce_gradients,
-    xla_rendezvous,
-    xla_sync,
-    xla_world_size,
-)
-
-
-def resolve_amp_dtype(config: Config, device: torch.device) -> torch.dtype:
-    """Resolve active AMP dtype: BF16 on TPU/Ada/Ampere/Blackwell (`sm_80+`), FP16 on Turing T4."""
-    if device.type == "xla":
-        return torch.bfloat16
-    if device.type != "cuda":
-        return torch.float32
-    raw = str(getattr(config, "AMP_DTYPE", "auto") or "auto").strip().lower()
-    if raw in ("bf16", "bfloat16"):
-        return torch.bfloat16
-    if raw in ("fp16", "float16"):
-        return torch.float16
-    try:
-        cc_major, _ = torch.cuda.get_device_capability(device)
-        if cc_major >= 8 and torch.cuda.is_bf16_supported():
-            return torch.bfloat16
-    except Exception:
-        pass
-    return torch.float16
 
 
 def set_seed(seed: int):
@@ -134,46 +81,6 @@ def unwrap_model(model: torch.nn.Module) -> ControllableRestorer:
     return model
 
 
-def compile_restorer_regional(raw_model: ControllableRestorer, loss_fn, config: Config) -> str:
-    """Fast (~5-10s warmup) Triton fusion on 512x512 HBM-bandwidth-bound pixel/loss heads (`dynamic=True`).
-
-    Avoids compiling the 252-layer, 4,200-parameter multi-branch LoRA UNet (whose 64x64 latent tensors
-    already fit inside A100/L4 L2 SRAM and run on cuBLAS/cuDNN/FlashAttention-2, whereas AOTAutograd
-    min-cut partitioning over 4,200 LoRA inputs stalls Python for 5-10 min per aspect/stage shape).
-    """
-    if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
-        dcfg = torch._dynamo.config
-        for attr_lim, min_val in (
-            ("cache_size_limit", 128),
-            ("recompile_limit", 128),
-            ("accumulated_cache_size_limit", 512),
-            ("accumulated_recompile_limit", 512),
-        ):
-            if hasattr(dcfg, attr_lim):
-                setattr(dcfg, attr_lim, max(min_val, int(getattr(dcfg, attr_lim))))
-
-    unet_ckpt_on = bool(getattr(config, "GRADIENT_CHECKPOINTING", True))
-    n_unet_mods = 0
-    n_heads = 0
-
-    def _compile_inplace(mod: torch.nn.Module) -> bool:
-        if mod is not None and hasattr(mod, "compile"):
-            mod.compile(mode="default")
-            return True
-        return False
-
-    for head_mod in (
-        getattr(raw_model, "pixel_refiner", None),
-        getattr(loss_fn, "wavelet_hf", None),
-    ):
-        if _compile_inplace(head_mod):
-            n_heads += 1
-
-    return (
-        f"fast Triton JIT fusion (fullres_heads={n_heads}, ~5s warmup)"
-    )
-
-
 def cast_frozen_base_to_fp16(raw_model: ControllableRestorer, force_unet_fp16: bool = False, include_vae: bool = False):
     """Legacy helper (used by train_feature_corrector / probe_unet_space): FP16 frozen UNet (+VAE) weights."""
     if not force_unet_fp16:
@@ -181,10 +88,8 @@ def cast_frozen_base_to_fp16(raw_model: ControllableRestorer, force_unet_fp16: b
     raw_model.cast_frozen_base_to_half(include_vae=include_vae)
 
 
-def format_gpu_postfix(device: torch.device = None) -> str:
-    """Compact live accelerator utilization & memory readout across CUDA GPUs or XLA TPU chips."""
-    if device is not None and device.type == "xla":
-        return f"TPU({xla_world_size()}x BF16)"
+def format_gpu_postfix() -> str:
+    """Compact live GPU utilization & VRAM readout across all CUDA GPUs."""
     if not torch.cuda.is_available():
         return "CPU"
     parts = []
@@ -212,11 +117,7 @@ def format_gpu_postfix(device: torch.device = None) -> str:
     return " ".join(parts)
 
 
-def print_gpu_usage(header: str = "GPU Status", device: torch.device = None):
-    if device is not None and device.type == "xla":
-        print(f"── {header} ──")
-        print(f"  XLA TPU Runtime: {xla_world_size()} chips attached (device={device}, native BF16 MXUs)")
-        return
+def print_gpu_usage(header: str = "GPU Status"):
     if not torch.cuda.is_available():
         print(f"[{header}] Running on CPU")
         return
@@ -253,8 +154,8 @@ def loss_stage_for(stage: str) -> str:
     return "joint" if stage in ("fidelity_stage", "detail_stage") else stage
 
 
-def sample_detail_scale(stage: str, config: Config, rng_d: random.Random, static_xla: bool = False) -> float:
-    """Per-optimizer-step detail_scale for the active stage (uses a compact static grid on XLA TPU)."""
+def sample_detail_scale(stage: str, config: Config, rng_d: random.Random) -> float:
+    """Per-optimizer-step detail_scale for the active stage."""
     if stage == "joint":
         u = rng_d.random()
         p0 = float(getattr(config, "JOINT_D_ZERO_PROB", 0.40))
@@ -263,16 +164,12 @@ def sample_detail_scale(stage: str, config: Config, rng_d: random.Random, static
             return 0.0
         if u < p0 + p1:
             return 1.0
-        if static_xla:
-            return rng_d.choice((0.35, 0.65))
         lo, hi = getattr(config, "JOINT_D_MID_RANGE", (0.25, 1.0))
         return rng_d.uniform(float(lo), float(hi))
     if stage == "detail_stage":
         # d=0 would give the frozen-base detail branch zero gradient, so it is never sampled here
         if rng_d.random() < float(getattr(config, "PHASE_B_D_ONE_PROB", 0.50)):
             return 1.0
-        if static_xla:
-            return rng_d.choice((0.35, 0.65))
         lo, hi = getattr(config, "PHASE_B_D_RANGE", (0.25, 1.0))
         return rng_d.uniform(float(lo), float(hi))
     return 0.0 if stage in ("pixel_stage", "fidelity_stage") else 1.0
@@ -337,16 +234,7 @@ def build_stage_optimizer(raw_model: ControllableRestorer, stage: str, config: C
         param_groups.append({"params": groups["semantic_stage"], "lr": config.LEARNING_RATE * 1.25})
     param_groups = [pg for pg in param_groups if len(pg["params"]) > 0]
 
-    use_fused = bool(getattr(config, "FUSED_ADAMW", True)) and any(
-        pg["params"][0].is_cuda for pg in param_groups if pg["params"]
-    )
-    if use_fused:
-        try:
-            optimizer = optim.AdamW(param_groups, weight_decay=config.WEIGHT_DECAY, fused=True)
-        except (TypeError, RuntimeError):
-            optimizer = optim.AdamW(param_groups, weight_decay=config.WEIGHT_DECAY)
-    else:
-        optimizer = optim.AdamW(param_groups, weight_decay=config.WEIGHT_DECAY)
+    optimizer = optim.AdamW(param_groups, weight_decay=config.WEIGHT_DECAY)
     active_count = sum(p.numel() for pg in param_groups for p in pg["params"] if p.requires_grad)
     return optimizer, active_count
 
@@ -477,8 +365,7 @@ def _select_sharp_eval_crop(val_dataset, idx: int, crop_size: int = 320) -> np.n
 def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=None):
     raw_model = unwrap_model(model)
     raw_model.eval()
-    use_amp = config.USE_AMP and (device.type in ("cuda", "xla"))
-    amp_dtype = resolve_amp_dtype(config, device)
+    use_amp = config.USE_AMP and (device.type == "cuda")
     if stage in RANDOM_D_STAGES:
         detail_scale = 1.0
     elif stage == "semantic_stage":
@@ -497,16 +384,13 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
     restore_dists_sum = 0.0
     restore_lpips_sum = 0.0
     restore_count = 0
-    bucket_psnr_sums = {}
-    bucket_counts = {}
 
     for batch in val_loader:
         src = batch["source"].to(device, non_blocking=True)
         tgt = batch["target"].to(device, non_blocking=True)
         act = batch["action_map"].to(device, non_blocking=True)
-        v_buckets = batch.get("val_bucket")
 
-        with torch.no_grad(), amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
+        with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
             pred = raw_model.sample(
                 src_01=src,
                 action_input=act,
@@ -514,8 +398,6 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
                 fidelity_scale=1.0,
                 detail_scale=detail_scale,
             )
-            if device.type == "xla":
-                xla_sync()
             l1 = float(torch.mean(torch.abs(pred.float() - tgt.float())).item())
             dists_val = (
                 float(loss_fn.perceptual(pred, tgt, use_dists_texture=True).detach().item())
@@ -531,12 +413,6 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
         bsz = src.shape[0]
         pred_psnrs = _per_sample_psnr(pred, tgt)
         in_psnrs = _per_sample_psnr(src, tgt)
-
-        if v_buckets is not None:
-            for bi in range(bsz):
-                b_name = str(v_buckets[bi])
-                bucket_psnr_sums[b_name] = bucket_psnr_sums.get(b_name, 0.0) + float(pred_psnrs[bi].item())
-                bucket_counts[b_name] = bucket_counts.get(b_name, 0) + 1
 
         total_psnr += float(pred_psnrs.sum().item())
         total_l1 += l1 * bsz
@@ -563,7 +439,7 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
     restore_gain = (restore_gain_sum / restore_count) if restore_count > 0 else 0.0
     val_dists = (restore_dists_sum / restore_count) if restore_count > 0 else (total_dists / denom)
     val_lpips = (restore_lpips_sum / restore_count) if restore_count > 0 else (total_lpips / denom)
-    res = {
+    return {
         "val_psnr": overall_psnr,
         "val_restore_psnr": restore_psnr,
         "val_restore_gain": restore_gain,
@@ -571,10 +447,6 @@ def evaluate_validation(model, val_loader, device, config, stage: str, loss_fn=N
         "val_dists": val_dists,
         "val_lpips": val_lpips,
     }
-    for b_name, b_cnt in bucket_counts.items():
-        if b_cnt > 0:
-            res[f"val_{b_name}_psnr"] = bucket_psnr_sums[b_name] / float(b_cnt)
-    return res
 
 
 @torch.no_grad()
@@ -594,8 +466,7 @@ def save_controllable_validation_grid(
 
     raw_model = unwrap_model(model)
     raw_model.eval()
-    use_amp = config.USE_AMP and (device.type in ("cuda", "xla"))
-    amp_dtype = resolve_amp_dtype(config, device)
+    use_amp = config.USE_AMP and (device.type == "cuda")
     signed_types = getattr(config, "SIGNED_ACTION_TYPES", ["exposure", "warmth"])
     crop_size = int(getattr(config, "EVAL_SWEEP_CROP_SIZE", 320))
     if getattr(config, "_debug_mode", False):
@@ -695,7 +566,7 @@ def save_controllable_validation_grid(
             bg_vec = parse_action_spec(bg_str, config.DEGRADATION_TYPES, signed_types=signed_types) if bg_str else None
             overlay = build_spatial_action_overlay(h, w, fg_vec, bg_vec, mask_2d, device=device)
             eff_d = d_scale if stage in DETAIL_STAGES else 0.0
-            with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
+            with torch.amp.autocast("cuda", enabled=use_amp):
                 pred_t = raw_model.sample(
                     src_01=src_t,
                     action_input=overlay,
@@ -703,8 +574,6 @@ def save_controllable_validation_grid(
                     fidelity_scale=f_scale,
                     detail_scale=eff_d,
                 )
-            if device.type == "xla":
-                xla_sync()
             pred_u8 = np.clip(
                 np.round(pred_t[0].permute(1, 2, 0).detach().cpu().numpy() * 255.0), 0.0, 255.0
             ).astype(np.uint8)
@@ -798,12 +667,12 @@ def save_checkpoint(
         "best_stage_score": best_stage_score,
         "fidelity_ref_psnr": fidelity_ref_psnr,
         "trainable_state_dict": raw_model.trainable_state_dict(),
-        "optimizer_state_dict": move_state_to_cpu(optimizer.state_dict()) if optimizer is not None else None,
+        "optimizer_state_dict": optimizer.state_dict() if optimizer is not None else None,
         "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
-        "disc_state_dict": move_state_to_cpu(disc_state_dict) if disc_state_dict is not None else None,
-        "disc_optimizer_state_dict": move_state_to_cpu(disc_opt_state_dict) if disc_opt_state_dict is not None else None,
+        "disc_state_dict": disc_state_dict,
+        "disc_optimizer_state_dict": disc_opt_state_dict,
         "model_config": {
-            "MODEL_VERSION": getattr(config, "MODEL_VERSION", "v8_sdturbo_cfw"),
+            "MODEL_VERSION": getattr(config, "MODEL_VERSION", "v7_sdturbo_crisp7"),
             "DEGRADATION_TYPES": list(config.DEGRADATION_TYPES),
             "SIGNED_ACTION_TYPES": list(getattr(config, "SIGNED_ACTION_TYPES", ["exposure", "warmth"])),
             "DETAIL_ACTION_TYPES": list(
@@ -821,18 +690,10 @@ def save_checkpoint(
                 )
             ),
             "LORA_EXPERT_SPECS": [dict(sp) for sp in getattr(config, "LORA_EXPERT_SPECS", [])],
-            "LORA_MULTI_EXPERT_NORM": bool(getattr(config, "LORA_MULTI_EXPERT_NORM", True)),
-            "LORA_MULTI_EXPERT_BETA": float(getattr(config, "LORA_MULTI_EXPERT_BETA", 0.35)),
             "SEMANTIC_ENCODER_TYPE": config.SEMANTIC_ENCODER_TYPE,
             "DINOV2_REG_MODEL_ID": getattr(config, "DINOV2_REG_MODEL_ID", "facebook/dinov2-with-registers-base"),
-            "DINO_CROSS_TOKENS": int(getattr(config, "DINO_CROSS_TOKENS", 64)),
-            "USE_DINO_SPATIAL_ADAPTERS": bool(getattr(config, "USE_DINO_SPATIAL_ADAPTERS", True)),
             "GENERATOR_BACKBONE": config.GENERATOR_BACKBONE,
-            "RESTORATION_TIMESTEPS": list(getattr(config, "RESTORATION_TIMESTEPS", (249,))),
-            "MOTION_TWO_STEP_TIMESTEPS": list(getattr(config, "MOTION_TWO_STEP_TIMESTEPS", (499, 249))),
-            "RESIDUAL_LATENT_PRED": bool(getattr(config, "RESIDUAL_LATENT_PRED", True)),
-            "SIGNAL_MATCH_LATENT_INPUT": bool(getattr(config, "SIGNAL_MATCH_LATENT_INPUT", True)),
-            "PAD_MULTIPLE": int(getattr(config, "PAD_MULTIPLE", 64)),
+            "RESTORATION_TIMESTEPS": list(getattr(config, "RESTORATION_TIMESTEPS", (499,))),
             "PROMPT_SEQ_LEN": getattr(config, "PROMPT_SEQ_LEN", 77),
             "UNET_LORA_RANK": config.UNET_LORA_RANK,
             "UNET_LORA_ALPHA": config.UNET_LORA_ALPHA,
@@ -851,15 +712,12 @@ def save_checkpoint(
             "VAE_DEC_LORA_RANK": getattr(config, "VAE_DEC_LORA_RANK", 8),
             "VAE_DEC_LORA_ALPHA": getattr(config, "VAE_DEC_LORA_ALPHA", 8.0),
             "VAE_DEC_PIX_LORA_RANK": int(getattr(config, "VAE_DEC_PIX_LORA_RANK", 0) or 0),
-            "SKIP_BRIDGE_MODE": str(getattr(config, "SKIP_BRIDGE_MODE", "cfw_4scale")),
             "SKIP_FADE_MODE": str(getattr(config, "SKIP_FADE_MODE", "fixed")),
-            "TRAINING_MODE": str(getattr(config, "TRAINING_MODE", "phased")),
+            "TRAINING_MODE": str(getattr(config, "TRAINING_MODE", "joint")),
             "ACTION_HIDDEN_DIM": config.ACTION_HIDDEN_DIM,
             "SPATIAL_MOD_HIDDEN_DIM": config.SPATIAL_MOD_HIDDEN_DIM,
-            "SPATIAL_MOD_KERNEL_SIZE": int(getattr(config, "SPATIAL_MOD_KERNEL_SIZE", 3)),
             "TONE_HEAD_HIDDEN_DIM": getattr(config, "TONE_HEAD_HIDDEN_DIM", 32),
-            "RADIOMETRIC_STRUCT_RAMP": float(getattr(config, "RADIOMETRIC_STRUCT_RAMP", 0.22)),
-            "PATCH_SIZE": int(getattr(config, "PATCH_SIZE", 512)),
+            "PATCH_SIZE": int(getattr(config, "PATCH_SIZE", 384)),
         },
     }
     torch.save(payload, str(path))
@@ -976,83 +834,8 @@ def _launch_ddp_subprocess(num_gpus: int, config: Config = None) -> None:
         raise
 
 
-def _launch_tpu_subprocess(config: Config = None) -> None:
-    """Spawn an isolated PJRT TPU child process (prevents IPython pickle/HBM-lock issues & streams inline sweeps)."""
-    sys.last_traceback = None
-    sys.last_value = None
-    gc.collect()
-
-    inline_enabled = bool(getattr(config, "DISPLAY_INLINE_IMAGES", True)) if config is not None else True
-    max_width = int(getattr(config, "INLINE_IMAGE_MAX_WIDTH", 1800)) if config is not None else 1800
-    parent_ipython = inline_enabled and _in_ipython_kernel()
-
-    env = os.environ.copy()
-    env["AGY_TPU_CHILD"] = "1"
-    env.setdefault("PJRT_DEVICE", "TPU")
-    env.setdefault("XLA_PERSISTENT_CACHE_PATH", "/tmp/xla_cache")
-    env["PYTHONUNBUFFERED"] = "1"
-    env["OMP_NUM_THREADS"] = "2"
-    env["MKL_NUM_THREADS"] = "2"
-    env["TOKENIZERS_PARALLELISM"] = "false"
-    if parent_ipython:
-        env["AGY_PARENT_IPYTHON"] = "1"
-    else:
-        env.pop("AGY_PARENT_IPYTHON", None)
-    env.pop("HF_HUB_DISABLE_PROGRESS_BARS", None)
-
-    cmd = [sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
-    print("✓ Launching PyTorch/XLA (PJRT) multi-chip TPU training process...", flush=True)
-    proc = subprocess.Popen(
-        cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        bufsize=0,
-    )
-    try:
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        pending = ""
-        while True:
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            text = pending + chunk.decode("utf-8", errors="replace")
-            lines = text.splitlines(keepends=True)
-            if lines and not (lines[-1].endswith("\n") or lines[-1].endswith("\r")):
-                pending = lines.pop()
-            else:
-                pending = ""
-            for line in lines:
-                _consume_ddp_output_line(line, max_width=max_width)
-        if pending:
-            _consume_ddp_output_line(pending, max_width=max_width)
-        rc = proc.wait()
-        if rc != 0:
-            raise RuntimeError(f"PyTorch/XLA TPU training exited with code {rc}")
-    except KeyboardInterrupt:
-        print("\n[TPU] Interrupted — shutting down XLA TPU workers cleanly...", flush=True)
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        raise
-
-
-def _tpu_worker_entry(index: int, train_kwargs: dict) -> None:
-    """Entry point invoked on each TPU chip by `torch_xla.launch` / `xmp.spawn`."""
-    del index
-    init_xla_cache(os.environ.get("XLA_PERSISTENT_CACHE_PATH", "/tmp/xla_cache"))
-    try:
-        torch.set_num_threads(4)
-    except Exception:
-        pass
-    train(**train_kwargs, is_tpu_worker=True)
-
-
 class _EpochStepCapSampler(Sampler):
-    """Deterministic per-epoch sampler supporting step-floor/ceiling & DDP-synchronized multi-aspect buckets."""
+    """Deterministic per-epoch sampler supporting both step-floor expansion and step-ceiling caps."""
 
     def __init__(
         self,
@@ -1062,9 +845,8 @@ class _EpochStepCapSampler(Sampler):
         rank: int = 0,
         world_size: int = 1,
         seed: int = 42,
-        aspect_bucket_probs: list = None,
     ):
-        self.dataset_len = max(1, int(dataset_len))
+        self.dataset_len = int(dataset_len)
         self.num_steps = max(1, int(num_steps))
         self.per_gpu_bsz = max(1, int(per_gpu_bsz))
         self.rank = int(rank)
@@ -1073,12 +855,6 @@ class _EpochStepCapSampler(Sampler):
         self.epoch = 0
         self.num_samples = self.num_steps * self.per_gpu_bsz
         self.total_size = self.num_samples * self.world_size
-        if aspect_bucket_probs and len(aspect_bucket_probs) > 1:
-            p_arr = torch.tensor([max(0.0, float(p)) for p in aspect_bucket_probs], dtype=torch.float64)
-            p_sum = float(p_arr.sum().item())
-            self.aspect_probs = (p_arr / p_sum) if p_sum > 1e-8 else None
-        else:
-            self.aspect_probs = None
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
@@ -1087,23 +863,12 @@ class _EpochStepCapSampler(Sampler):
         g = torch.Generator()
         g.manual_seed(self.seed + self.epoch)
         if self.total_size <= self.dataset_len:
-            base_perm = torch.randperm(self.dataset_len, generator=g)[: self.total_size]
+            perm = torch.randperm(self.dataset_len, generator=g)[: self.total_size].tolist()
         else:
             reps = (self.total_size + self.dataset_len - 1) // self.dataset_len
-            base_perm = torch.cat([torch.randperm(self.dataset_len, generator=g) for _ in range(reps)])[
+            perm = torch.cat([torch.randperm(self.dataset_len, generator=g) for _ in range(reps)])[
                 : self.total_size
-            ]
-        if self.aspect_probs is not None:
-            # Synchronize aspect bucket per micro-batch step across all DDP ranks
-            step_buckets = torch.multinomial(self.aspect_probs, self.num_steps, replacement=True, generator=g)
-            step_offsets = (
-                step_buckets.unsqueeze(1)
-                .expand(self.num_steps, self.per_gpu_bsz * self.world_size)
-                .reshape(-1)
-                * int(ASPECT_BUCKET_STRIDE)
-            )
-            base_perm = base_perm + step_offsets
-        perm = base_perm.tolist()
+            ].tolist()
         return iter(perm[self.rank : self.total_size : self.world_size])
 
     def __len__(self) -> int:
@@ -1115,11 +880,10 @@ def _build_train_loader(
     config: Config,
     device: torch.device,
     is_ddp: bool = False,
-    is_tpu: bool = False,
     rank: int = 0,
     world_size: int = 1,
 ):
-    """Construct high-throughput DataLoader with virtual step floor & DDP / XLA TPU support."""
+    """Construct high-throughput DataLoader with virtual step floor & DDP support."""
     train_dataset.align_only = False
     train_dataset.compact_ipc = True
     if world_size > 1:
@@ -1131,25 +895,10 @@ def _build_train_loader(
     per_gpu_bsz = max(1, global_bsz // max(1, world_size))
     total_nw = int(config.NUM_WORKERS)
     nw = max(1, total_nw // max(1, world_size)) if total_nw > 0 else 0
-    if is_tpu:
-        nw = min(nw, 4)
-    prefetch_fac = 2 if is_tpu else int(getattr(config, "DATALOADER_PREFETCH_FACTOR", 4))
-    train_path_str = str(getattr(config, "TRAIN_DATASET_PATH", "") or "")
-    if (
-        not is_tpu
-        and os.path.isdir("/content")
-        and not os.path.isdir("/kaggle/working")
-        and "/kaggle/input" in train_path_str
-        and nw > 4
-    ):
-        # Avoid 8-worker GCS FUSE lock contention on Colab's remote /kaggle/input mount
-        nw = 4
-        prefetch_fac = min(prefetch_fac, 2)
     if rank == 0:
-        dev_label = "per_tpu_bsz" if is_tpu else "per_gpu_bsz"
         print(
             f"[DataLoader] os.cpu_count()={os.cpu_count()} | workers/rank={nw} | "
-            f"{dev_label}={per_gpu_bsz} | prefetch={prefetch_fac}",
+            f"per_gpu_bsz={per_gpu_bsz} | prefetch={getattr(config, 'DATALOADER_PREFETCH_FACTOR', 4)}",
             flush=True,
         )
 
@@ -1167,30 +916,17 @@ def _build_train_loader(
         if max_micro > 0:
             target_steps = min(target_steps, max_micro)
 
-    aspect_probs = None
-    if (
-        not is_debug
-        and not is_tpu
-        and float(getattr(config, "MULTI_ASPECT_PROB", 0.0) or 0.0) > 0.0
-        and len(getattr(train_dataset, "aspect_buckets", [])) > 1
-    ):
-        aspect_probs = list(
-            getattr(train_dataset, "aspect_bucket_probs", getattr(train_dataset, "_aspect_bucket_probs", []))
-        )
-
     sampler = None
-    if target_steps > 0 or (aspect_probs is not None and len(aspect_probs) > 1):
-        eff_steps = target_steps if target_steps > 0 else full_micro
+    if target_steps > 0:
         sampler = _EpochStepCapSampler(
             dataset_len=len(train_dataset),
-            num_steps=eff_steps,
+            num_steps=target_steps,
             per_gpu_bsz=per_gpu_bsz,
             rank=rank,
             world_size=world_size,
             seed=config.SEED,
-            aspect_bucket_probs=aspect_probs,
         )
-    elif is_ddp or (is_tpu and world_size > 1):
+    elif is_ddp:
         sampler = DistributedSampler(
             train_dataset,
             num_replicas=world_size,
@@ -1206,12 +942,12 @@ def _build_train_loader(
         "sampler": sampler,
         "num_workers": nw,
         "pin_memory": (device.type == "cuda"),
-        "drop_last": (is_tpu or (sampler is None)) and (len(train_dataset) >= per_gpu_bsz),
+        "drop_last": (sampler is None and len(train_dataset) >= per_gpu_bsz),
     }
     if nw > 0:
         loader_kwargs["worker_init_fn"] = dataloader_worker_init_fn
         loader_kwargs["persistent_workers"] = True
-        loader_kwargs["prefetch_factor"] = prefetch_fac
+        loader_kwargs["prefetch_factor"] = int(getattr(config, "DATALOADER_PREFETCH_FACTOR", 4))
     return DataLoader(train_dataset, **loader_kwargs), sampler
 
 
@@ -1226,25 +962,13 @@ def train(
     epochs_overridden: bool = False,
     pixel_epochs_overridden: bool = False,
     allow_schema_expand: bool = False,
-    is_tpu_worker: bool = False,
 ):
-    is_tpu = bool(is_tpu_worker or str(getattr(config, "DEVICE", "")).lower() == "xla")
     is_ddp = (
-        not is_tpu
-        and "LOCAL_RANK" in os.environ
+        "LOCAL_RANK" in os.environ
         and "RANK" in os.environ
         and int(os.environ.get("WORLD_SIZE", "1")) > 1
     )
-    if is_tpu:
-        device = get_xla_device()
-        rank = xla_ordinal()
-        local_rank = rank
-        world_size = xla_world_size()
-        is_main = rank == 0
-        os.environ["RANK"] = str(rank)
-        if not is_main:
-            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-    elif is_ddp:
+    if is_ddp:
         local_rank = int(os.environ["LOCAL_RANK"])
         rank = int(os.environ["RANK"])
         world_size = int(os.environ["WORLD_SIZE"])
@@ -1266,84 +990,33 @@ def train(
         set_seed(config.SEED)
         config._debug_mode = debug
         gc.collect()
-        vram_gb = 0.0
-        cc_major = 0
         if device.type == "cuda":
             torch.cuda.empty_cache()
             torch.backends.cudnn.benchmark = bool(getattr(config, "CUDNN_BENCHMARK", True))
             torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
-            try:
-                torch.set_float32_matmul_precision("high")
-            except Exception:
-                pass
-            try:
-                cc_major, _ = torch.cuda.get_device_capability(device)
-                vram_gb = float(torch.cuda.get_device_properties(device).total_memory) / (1024.0 ** 3)
-            except Exception:
-                pass
-        num_gpus = world_size if (is_ddp or is_tpu) else (torch.cuda.device_count() if device.type == "cuda" else 0)
-        use_amp = config.USE_AMP and (device.type in ("cuda", "xla"))
-        amp_dtype = resolve_amp_dtype(config, device)
-        use_grad_scaler = use_amp and (device.type == "cuda") and (amp_dtype == torch.float16)
 
-        if is_tpu and not batch_size_overridden and not debug:
-            # Auto-fit per-chip micro-batch on 1-chip Colab TPU (v5e-1 / v6e-1) vs 8-chip Kaggle v5e-8
-            target_eff = max(1, int(config.BATCH_SIZE) * max(1, int(getattr(config, "GRAD_ACCUM_STEPS", 1) or 1)))
-            max_per_chip = 2
-            cur_per_chip = max(1, int(config.BATCH_SIZE) // max(1, world_size))
-            if cur_per_chip > max_per_chip:
-                config.BATCH_SIZE = max_per_chip * max(1, world_size)
-                config.GRAD_ACCUM_STEPS = max(1, (target_eff + config.BATCH_SIZE - 1) // config.BATCH_SIZE)
-        if (
-            not is_tpu
-            and num_gpus == 1
-            and not batch_size_overridden
-            and config.BATCH_SIZE >= 8
-            and not debug
-            and vram_gb < 36.0
-        ):
+        num_gpus = world_size if is_ddp else (torch.cuda.device_count() if device.type == "cuda" else 0)
+        use_amp = config.USE_AMP and (device.type == "cuda")
+
+        if num_gpus == 1 and not batch_size_overridden and config.BATCH_SIZE >= 8 and not debug:
             config.BATCH_SIZE = 4
-        per_gpu_bsz_est = max(1, int(config.BATCH_SIZE) // max(1, world_size))
-        if device.type == "cuda" and not debug:
-            if vram_gb >= float(getattr(config, "AUTO_DISABLE_GRAD_CKPT_VRAM_GB", 38.0)) and (
-                per_gpu_bsz_est <= 6 or vram_gb >= 55.0
-            ):
-                config.GRADIENT_CHECKPOINTING = False
-            elif per_gpu_bsz_est >= 8 and vram_gb < 55.0:
-                config.GRADIENT_CHECKPOINTING = True
-                config.VAE_GRADIENT_CHECKPOINTING = True
         grad_accum = max(1, int(getattr(config, "GRAD_ACCUM_STEPS", 1) or 1))
 
         if is_main:
-            if is_tpu:
-                mode_tag = f"XLA TPU ({world_size} chips, PJRT)"
-                unit_tag = "TPU"
-            elif is_ddp:
-                mode_tag = f"DDP ({world_size} GPUs)"
-                unit_tag = "GPU"
-            else:
-                mode_tag = f"{device} (GPUs: {num_gpus}, {vram_gb:.1f}GB, sm_{cc_major}x)"
-                unit_tag = "GPU"
-            unet_ckpt_on = bool(getattr(config, "GRADIENT_CHECKPOINTING", True))
-            vae_ckpt_on = bool(getattr(config, "VAE_GRADIENT_CHECKPOINTING", unet_ckpt_on))
-            if unet_ckpt_on == vae_ckpt_on:
-                gckpt_tag = "ON" if unet_ckpt_on else "OFF"
-            else:
-                gckpt_tag = f"UNet={'ON' if unet_ckpt_on else 'OFF'},VAE={'ON' if vae_ckpt_on else 'OFF'}"
-            amp_tag = f"ENABLED ({'BF16' if amp_dtype == torch.bfloat16 else 'FP16+Scaler'})" if use_amp else "DISABLED"
-            t_steps = list(getattr(config, "RESTORATION_TIMESTEPS", (249,)))
+            mode_tag = f"DDP ({world_size} GPUs)" if is_ddp else f"{device} (GPUs: {num_gpus})"
+            gckpt_tag = "ON" if getattr(config, "GRADIENT_CHECKPOINTING", True) else "OFF"
+            t_steps = list(getattr(config, "RESTORATION_TIMESTEPS", (499,)))
             t_tag = f"{len(t_steps)}step_t={t_steps}"
             exp_names = [sp.get("name", "?") for sp in getattr(config, "LORA_EXPERT_SPECS", [])]
             exp_tag = str(exp_names) if exp_names else f"SharedLean(lin={config.UNET_LORA_RANK},conv={getattr(config, 'UNET_CONV_LORA_RANK', config.UNET_LORA_RANK)})"
             eff_bsz = config.BATCH_SIZE * grad_accum
             print(
                 f"Device: {mode_tag} | Patch: {config.PATCH_SIZE}px | Eff Batch: {eff_bsz} "
-                f"({max(1, config.BATCH_SIZE // max(1, world_size))}/{unit_tag} x {grad_accum} accum) | "
-                f"Backbone: {config.GENERATOR_BACKBONE} ({t_tag}) | SkipVAE: {getattr(config, 'SKIP_BRIDGE_MODE', 'cfw_4scale')} | "
-                f"LoRA: {exp_tag} | Vision: {config.SEMANTIC_ENCODER_TYPE} | Controls: {config.NUM_ACTIONS} | "
-                f"GAN_w: {getattr(config, 'LOSS_GAN_WEIGHT', 0.0)} | CSD_w: {getattr(config, 'LOSS_CSD_WEIGHT', 0.0)} | "
-                f"AMP: {amp_tag} | GradCkpt: {gckpt_tag}",
+                f"({max(1, config.BATCH_SIZE // max(1, world_size))}/GPU x {grad_accum} accum) | "
+                f"Backbone: {config.GENERATOR_BACKBONE} ({t_tag}) | LoRA: {exp_tag} | "
+                f"Vision: {config.SEMANTIC_ENCODER_TYPE} | Controls: {config.NUM_ACTIONS} | "
+                f"DINO_GAN_w: {getattr(config, 'LOSS_GAN_WEIGHT', 0.0)} | "
+                f"AMP: {'ENABLED' if use_amp else 'DISABLED'} | GradCkpt: {gckpt_tag}",
                 flush=True,
             )
             print("Loading datasets...", flush=True)
@@ -1363,16 +1036,7 @@ def train(
                 worker_init_fn=dataloader_worker_init_fn if val_nw > 0 else None,
             )
 
-        if is_tpu:
-            if is_main:
-                raw_model = ControllableRestorer(config).to(device)
-                loss_fn = ControllableRestorationLoss(config).to(device)
-            xla_rendezvous("tpu_hf_download")
-            if not is_main:
-                raw_model = ControllableRestorer(config).to(device)
-                loss_fn = ControllableRestorationLoss(config).to(device)
-            xla_rendezvous("tpu_model_ready")
-        elif is_ddp:
+        if is_ddp:
             if is_main:
                 raw_model = ControllableRestorer(config).to(device)
                 loss_fn = ControllableRestorationLoss(config).to(device)
@@ -1408,11 +1072,10 @@ def train(
             if os.path.exists(resume_path):
                 if is_main:
                     print(f"Resuming from {resume_path}", flush=True)
-                ckpt_map_loc = "cpu" if is_tpu else device
                 try:
-                    ckpt = torch.load(resume_path, map_location=ckpt_map_loc, weights_only=False)
+                    ckpt = torch.load(resume_path, map_location=device, weights_only=False)
                 except TypeError:
-                    ckpt = torch.load(resume_path, map_location=ckpt_map_loc)
+                    ckpt = torch.load(resume_path, map_location=device)
                 ckpt_cfg = ckpt.get("model_config") if isinstance(ckpt.get("model_config"), dict) else {}
                 ckpt_degs = ckpt_cfg.get("DEGRADATION_TYPES")
                 if ckpt_degs is not None and list(ckpt_degs) != list(config.DEGRADATION_TYPES):
@@ -1528,34 +1191,18 @@ def train(
                 if is_main:
                     print(f"No checkpoint found at {resume_path} — starting fresh training from Epoch 1.", flush=True)
 
-        if is_ddp or is_tpu:
+        if is_ddp:
             set_seed(config.SEED + rank * 1009)
 
         if use_amp:
             opt_tag = raw_model.optimize_for_cuda(config)
             if is_main:
-                accel_lbl = "TPU/XLA" if is_tpu else "CUDA"
-                print(f"{accel_lbl} optimizations: {opt_tag}", flush=True)
-
-        if is_tpu:
-            xla_broadcast_master_param(raw_model)
-            xla_sync()
-
-        compile_active = False
-        if bool(getattr(config, "USE_TORCH_COMPILE", False)) and device.type == "cuda" and hasattr(torch, "compile"):
-            try:
-                comp_desc = compile_restorer_regional(raw_model, loss_fn, config)
-                compile_active = True
-                if is_main:
-                    print(f"[Compile] Enabled {comp_desc}.", flush=True)
-            except Exception as c_exc:
-                if is_main:
-                    print(f"[Compile] Skipped torch.compile ({c_exc}).", flush=True)
+                print(f"CUDA optimizations: {opt_tag}", flush=True)
 
         model = raw_model
-        scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler) if device.type == "cuda" else None
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if device.type == "cuda" else None
         if is_main:
-            print_gpu_usage("Pre-Training Accelerator Check", device=device)
+            print_gpu_usage("Pre-Training GPU & VRAM Check")
 
         current_stage = None
         train_loader, train_sampler = _build_train_loader(
@@ -1563,7 +1210,6 @@ def train(
             config,
             device,
             is_ddp=is_ddp,
-            is_tpu=is_tpu,
             rank=rank,
             world_size=world_size,
         )
@@ -1590,8 +1236,6 @@ def train(
             train_dataset.set_curriculum_boost(cur_boost)
             train_dataset.set_detail_stage_focus(stage in ("semantic_stage", "detail_stage"))
 
-            if hasattr(train_dataset, "set_epoch"):
-                train_dataset.set_epoch(epoch)
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch)
 
@@ -1626,18 +1270,13 @@ def train(
                             )
                         if is_ddp:
                             dist.barrier()
-                        elif is_tpu:
-                            xla_rendezvous("phase_ab_backup")
                         if fid_backup_p.exists():
                             try:
-                                fid_ckpt = torch.load(str(fid_backup_p), map_location="cpu" if is_tpu else device, weights_only=False)
+                                fid_ckpt = torch.load(str(fid_backup_p), map_location=device, weights_only=False)
                             except TypeError:
-                                fid_ckpt = torch.load(str(fid_backup_p), map_location="cpu" if is_tpu else device)
+                                fid_ckpt = torch.load(str(fid_backup_p), map_location=device)
                             raw_model.load_trainable_state_dict(fid_ckpt.get("trainable_state_dict") or {})
                             del fid_ckpt
-                            if is_tpu:
-                                xla_broadcast_master_param(raw_model)
-                                xla_sync()
                             if is_main:
                                 print("[Phase A->B] Reloaded best Phase-A weights before freezing them.", flush=True)
                     elif is_main:
@@ -1677,7 +1316,7 @@ def train(
                     eta_min = 1e-5
                 scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=stage_rem, eta_min=eta_min)
                 if device.type == "cuda":
-                    scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
+                    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
                 if is_main:
                     print(
@@ -1769,9 +1408,6 @@ def train(
                                 broadcast_buffers=False,
                             )
                         else:
-                            if is_tpu:
-                                xla_broadcast_master_param(raw_disc)
-                                xla_sync()
                             disc_model = raw_disc
                         if is_main:
                             d_params = sum(p.numel() for p in raw_disc.parameters())
@@ -1801,12 +1437,10 @@ def train(
             sample_every = max(0, int(getattr(config, "SAMPLE_EVERY_N_STEPS", 500)))
             step_width = max(4, len(str(num_opt_steps)))
             epoch_start_t = time.perf_counter()
-            post_warmup_t = None
             t_data_wait = 0.0
             t_compute = 0.0
             t_prev_end = time.perf_counter()
             profile_on = bool(getattr(config, "PROFILE_PHASES", False)) and device.type == "cuda"
-            auto_prof_ep1 = (not profile_on) and (epoch == start_epoch) and is_main and (device.type == "cuda") and (not use_tqdm)
             raw_model.profile_phases = profile_on
             if profile_on:
                 log_interval = min(log_interval, 10)
@@ -1814,7 +1448,7 @@ def train(
             prof_cnt = {}
 
             def _ptick(name, t0):
-                if not (profile_on or raw_model.profile_phases):
+                if not profile_on:
                     return t0
                 torch.cuda.synchronize(device)
                 t1 = time.perf_counter()
@@ -1822,17 +1456,16 @@ def train(
                 prof_cnt[name] = prof_cnt.get(name, 0) + 1
                 return t1
 
-            active_train_iter = wrap_xla_loader(train_loader, device) if is_tpu else train_loader
             pbar = (
                 tqdm(
-                    active_train_iter,
+                    train_loader,
                     desc=f"Epoch {epoch:03d}/{config.EPOCHS} [{stage}]",
                     file=sys.stdout,
                     ncols=118,
                     mininterval=10.0,
                 )
                 if (is_main and use_tqdm)
-                else active_train_iter
+                else train_loader
             )
 
             csd_every = max(1, int(getattr(config, "CSD_EVERY_N_STEPS", 4)))
@@ -1847,31 +1480,10 @@ def train(
             if disc_opt is not None:
                 disc_opt.zero_grad(set_to_none=True)
             opt_step_idx = 0
-            if is_main and epoch == start_epoch and not use_tqdm:
-                comp_hint = (
-                    " (compiling XLA HLO graph on Step 1 takes ~2-5 min, then flies at full TPU speed!)"
-                    if is_tpu
-                    else (
-                        " (compiling full-res Triton heads ~5-10s)"
-                        if compile_active
-                        else ""
-                    )
-                )
-                print(
-                    f"  [Step 1 Warmup] Fetching first batch ({grad_accum} micro-batches/step){comp_hint}...",
-                    flush=True,
-                )
 
             for micro_idx, batch in enumerate(pbar, start=1):
                 t_batch_ready = time.perf_counter()
-                mb_data_dt = t_batch_ready - t_prev_end
-                t_data_wait += mb_data_dt
-                if is_main and epoch == start_epoch and micro_idx == 1 and not use_tqdm:
-                    print(
-                        f"  [Step 1 Warmup] Micro-batch 1/{grad_accum} loaded in {mb_data_dt:.2f}s "
-                        f"(shape={tuple(batch['source'].shape)}); running forward+backward...",
-                        flush=True,
-                    )
+                t_data_wait += t_batch_ready - t_prev_end
                 is_sync_step = (micro_idx % grad_accum == 0) or (micro_idx == num_micro)
                 cur_accum_div = (
                     grad_accum
@@ -1879,12 +1491,11 @@ def train(
                     else max(1, num_micro % grad_accum)
                 )
 
-                src = batch["source"] if is_tpu else batch["source"].to(device, non_blocking=True)
-                tgt = batch["target"] if is_tpu else batch["target"].to(device, non_blocking=True)
+                src = batch["source"].to(device, non_blocking=True)
+                tgt = batch["target"].to(device, non_blocking=True)
                 act_map = unpack_batch_action_map(batch, device)
                 if "gan_clean_eligible" in batch:
-                    g_el = batch["gan_clean_eligible"]
-                    clean_gan_mask = (g_el if is_tpu else g_el.to(device, non_blocking=True)).float()
+                    clean_gan_mask = batch["gan_clean_eligible"].to(device, non_blocking=True).float()
                 else:
                     clean_gan_mask = torch.ones((src.shape[0],), device=device, dtype=torch.float32)
 
@@ -1895,9 +1506,9 @@ def train(
 
                 try:
                     if stage in RANDOM_D_STAGES:
-                        # Identical across DDP/TPU ranks and across micro-batches of one optimizer step
+                        # Identical across DDP ranks and across micro-batches of one optimizer step
                         rng_d = random.Random(int(config.SEED) * 1_000_003 + epoch * 100_003 + opt_step_idx)
-                        d_scale = sample_detail_scale(stage, config, rng_d, static_xla=is_tpu)
+                        d_scale = sample_detail_scale(stage, config, rng_d)
                     else:
                         d_scale = 0.0 if stage in ("pixel_stage", "fidelity_stage") else 1.0
                     next_opt_step = opt_step_idx + 1
@@ -1930,7 +1541,7 @@ def train(
 
                     sync_ctx = model.no_sync() if (is_ddp and not is_sync_step) else nullcontext()
                     with sync_ctx:
-                        with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
+                        with torch.amp.autocast("cuda", enabled=use_amp):
                             out = model(
                                 src,
                                 act_map,
@@ -1951,7 +1562,6 @@ def train(
                                 restorer_model=raw_model,
                                 run_csd=do_csd,
                                 detail_scale=d_scale,
-                                sync_metrics=(not is_tpu),
                             )
                             tp = _ptick("loss", tp)
 
@@ -1961,7 +1571,7 @@ def train(
                                 for dp in raw_disc.parameters():
                                     dp.requires_grad = False
                                 raw_disc.eval()
-                                with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
+                                with torch.amp.autocast("cuda", enabled=use_amp):
                                     if disc_kind == "unet_pixel":
                                         loss_g_gan = raw_disc.compute_g_loss(
                                             out["pred"],
@@ -1976,33 +1586,22 @@ def train(
                                             clean_sample_mask=clean_gan_mask,
                                             max_size=dino_disc_max_sz,
                                         )
-                                gan_w_mul = (
-                                    torch.tensor(eff_gan_w, device=device, dtype=torch.float32)
-                                    if is_tpu
-                                    else eff_gan_w
-                                )
-                                loss = loss + gan_w_mul * loss_g_gan
-                                if is_tpu:
-                                    metrics["g_gan"] = loss_g_gan.detach().float()
-                                    metrics["total"] = loss.detach().float()
-                                else:
-                                    metrics["g_gan"] = float(loss_g_gan.detach().item())
-                                    metrics["total"] = float(loss.detach().item())
+                                loss = loss + eff_gan_w * loss_g_gan
+                                metrics["g_gan"] = float(loss_g_gan.detach().item())
+                                metrics["total"] = float(loss.detach().item())
                             else:
                                 metrics["g_gan"] = 0.0
                         tp = _ptick("g_gan", tp)
 
                         scaled_loss = loss / float(cur_accum_div)
-                        if scaler is not None and use_grad_scaler:
+                        if scaler is not None and use_amp:
                             scaler.scale(scaled_loss).backward()
                         else:
                             scaled_loss.backward()
                         tp = _ptick("bwd_sync" if is_sync_step else "bwd_nosync", tp)
 
                     if is_sync_step:
-                        if is_tpu:
-                            xla_reduce_gradients(optimizer)
-                        if scaler is not None and use_grad_scaler:
+                        if scaler is not None and use_amp:
                             scaler.unscale_(optimizer)
                             torch.nn.utils.clip_grad_norm_(
                                 [p for p in raw_model.parameters() if p.requires_grad], config.GRAD_CLIP_NORM
@@ -2022,23 +1621,14 @@ def train(
                 finally:
                     raw_model.clear_runtime_contexts()
 
-                # Discriminator update (accumulated across grad_accum micro-batches, 1:1 with G + lazy R1!)
+                # Discriminator update (accumulated across grad_accum micro-batches, 1:1 with G!)
                 if raw_disc is not None and disc_opt is not None and pred_detached is not None:
                     for dp in raw_disc.parameters():
                         dp.requires_grad = True
                     disc_model.train()
                     d_sync_ctx = disc_model.no_sync() if (is_ddp and not is_sync_step) else nullcontext()
-                    r1_w = float(getattr(config, "GAN_R1_WEIGHT", 1.0) or 0.0)
-                    r1_int = max(1, int(getattr(config, "GAN_R1_INTERVAL", 16) or 16))
-                    do_r1 = (
-                        is_sync_step
-                        and disc_kind == "unet_pixel"
-                        and r1_w > 0.0
-                        and sem_step_counter > 0
-                        and (sem_step_counter % r1_int == 0)
-                    )
                     with d_sync_ctx:
-                        with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
+                        with torch.amp.autocast("cuda", enabled=use_amp):
                             if disc_kind == "unet_pixel":
                                 loss_d, _, _ = UNetPixelDiscriminatorSN.compute_d_loss_with_module(
                                     disc_model,
@@ -2057,79 +1647,37 @@ def train(
                                     clean_sample_mask=clean_gan_mask,
                                     max_size=dino_disc_max_sz,
                                 )
-                        loss_d_tot = loss_d / float(cur_accum_div)
-                        if do_r1:
-                            r1_pen = UNetPixelDiscriminatorSN.compute_r1_penalty(
-                                disc_model, tgt, clean_sample_mask=clean_gan_mask
-                            )
-                            loss_d_tot = loss_d_tot + (0.5 * r1_w * float(r1_int)) * r1_pen
-                            metrics["r1"] = r1_pen.detach().float() if is_tpu else float(r1_pen.detach().item())
-                        loss_d_tot.backward()
+                        (loss_d / float(cur_accum_div)).backward()
                     if is_sync_step:
-                        if is_tpu:
-                            xla_reduce_gradients(disc_opt)
                         torch.nn.utils.clip_grad_norm_(raw_disc.parameters(), 1.0)
                         disc_opt.step()
                         disc_opt.zero_grad(set_to_none=True)
-                    metrics["d_loss"] = loss_d.detach().float() if is_tpu else float(loss_d.detach().item())
+                    metrics["d_loss"] = float(loss_d.detach().item())
                 tp = _ptick("disc", tp)
 
                 del out, pred_detached
                 for k, v in metrics.items():
-                    if k not in running:
-                        running[k] = v
-                    else:
-                        running[k] = running[k] + v
-                if is_tpu:
-                    xla_sync()
-                mb_gpu_dt = time.perf_counter() - t_batch_ready
-                t_compute += mb_gpu_dt
-                if is_main and epoch == start_epoch and micro_idx <= grad_accum and not use_tqdm:
-                    print(
-                        f"  [Step 1 Warmup] Micro-batch {micro_idx}/{grad_accum} done "
-                        f"(data={mb_data_dt:.2f}s, compute={mb_gpu_dt:.2f}s)",
-                        flush=True,
-                    )
-
-                if is_sync_step and post_warmup_t is None and opt_step_idx == 1:
-                    post_warmup_t = time.perf_counter()
-                    if auto_prof_ep1:
-                        # Profile Steps 2..5 once (zero sync overhead after Step 5!)
-                        raw_model.profile_phases = True
-                        raw_model.phase_times.clear()
-                        raw_model.phase_counts.clear()
-                        prof.clear()
-                        prof_cnt.clear()
+                    running[k] = running.get(k, 0.0) + v
+                t_compute += time.perf_counter() - t_batch_ready
 
                 if is_sync_step and is_main and (
-                    opt_step_idx in (1, 5) or opt_step_idx % log_interval == 0 or opt_step_idx == num_opt_steps
+                    opt_step_idx == 1 or opt_step_idx % log_interval == 0 or opt_step_idx == num_opt_steps
                 ):
-                    def _run_val(k: str) -> float:
-                        val = running.get(k, 0.0)
-                        return float(val.item()) if isinstance(val, torch.Tensor) else float(val)
-
-                    avg_tot = _run_val("total") / micro_idx
-                    gpu_str = format_gpu_postfix(device=device)
+                    avg_tot = running["total"] / micro_idx
+                    gpu_str = format_gpu_postfix()
                     if use_tqdm:
                         pbar.set_postfix({"loss": f"{avg_tot:.4f}", "gpu": gpu_str})
                     else:
-                        now_t = time.perf_counter()
-                        elapsed = max(1e-6, now_t - epoch_start_t)
-                        if opt_step_idx == 1 and num_opt_steps > 1:
-                            rate_str = f"warmup={elapsed:.1f}s"
-                            eta_str = "calibrating..."
-                        else:
-                            steady_t = max(1e-6, now_t - (post_warmup_t if post_warmup_t is not None else epoch_start_t))
-                            steady_steps = max(1, (opt_step_idx - 1) if post_warmup_t is not None else opt_step_idx)
-                            sec_per_it = steady_t / steady_steps
-                            rate_str = f"{sec_per_it:.2f}s/step" if sec_per_it >= 1.0 else f"{1.0 / sec_per_it:.2f}step/s"
-                            eta_str = _format_duration(sec_per_it * (num_opt_steps - opt_step_idx))
+                        elapsed = max(1e-6, time.perf_counter() - epoch_start_t)
+                        sec_per_it = elapsed / max(1, opt_step_idx)
+                        rate_str = f"{sec_per_it:.2f}s/step" if sec_per_it >= 1.0 else f"{1.0 / sec_per_it:.2f}step/s"
+                        eta_str = _format_duration(sec_per_it * (num_opt_steps - opt_step_idx))
                         pct = 100.0 * opt_step_idx / max(1, num_opt_steps)
-                        cur_lr = optimizer.param_groups[0]["lr"]
+                        cur_lr = optimizer.param_groups[-1]["lr"]
                         tot_t = max(1e-6, t_data_wait + t_compute)
                         timing_str = f"data_wait={100.0 * t_data_wait / tot_t:4.1f}% ({t_data_wait / max(1, micro_idx):.2f}s/mb)"
                         prof_part = ""
-                        if (profile_on or (auto_prof_ep1 and opt_step_idx == 5)) and prof:
+                        if profile_on and prof:
                             prof_str = " ".join(
                                 f"{k}={prof[k] / max(1, prof_cnt[k]):.2f}s"
                                 for k in ("h2d", "fwd", "loss", "g_gan", "bwd_nosync", "bwd_sync", "opt", "disc")
@@ -2144,23 +1692,21 @@ def train(
                                     if k in pt
                                 )
                                 prof_part += f" | fwd_parts[{fwd_parts}]"
-                            if auto_prof_ep1 and opt_step_idx == 5:
-                                raw_model.profile_phases = False
-                        avg_l1 = _run_val("l1") / micro_idx
-                        avg_lat = _run_val("lat") / micro_idx
-                        avg_perc = _run_val("perc") / micro_idx
-                        avg_edge = _run_val("edge") / micro_idx
+                        avg_l1 = running.get("l1", 0.0) / micro_idx
+                        avg_lat = running.get("lat", 0.0) / micro_idx
+                        avg_perc = running.get("perc", 0.0) / micro_idx
+                        avg_edge = running.get("edge", 0.0) / micro_idx
                         if stage in ("pixel_stage", "fidelity_stage"):
-                            avg_pres = _run_val("pres") / micro_idx
+                            avg_pres = running.get("pres", 0.0) / micro_idx
                             loss_parts = (
                                 f"loss={avg_tot:.4f} l1={avg_l1:.4f} lat={avg_lat:.4f} "
                                 f"perc={avg_perc:.4f} edge={avg_edge:.4f} pres={avg_pres:.4f}"
                             )
                         else:
-                            avg_ggan = _run_val("g_gan") / micro_idx
-                            avg_dloss = _run_val("d_loss") / micro_idx
-                            avg_csd = _run_val("csd") / micro_idx
-                            avg_d = _run_val("d") / micro_idx
+                            avg_ggan = running.get("g_gan", 0.0) / micro_idx
+                            avg_dloss = running.get("d_loss", 0.0) / micro_idx
+                            avg_csd = running.get("csd", 0.0) / micro_idx
+                            avg_d = running.get("d", 0.0) / micro_idx
                             d_part = f" d_s={avg_d:.2f}" if stage in RANDOM_D_STAGES else ""
                             gan_part = f" g_gan={avg_ggan:.3f} d={avg_dloss:.3f}" if raw_disc is not None else ""
                             csd_part = f" csd={avg_csd:.4f}" if getattr(config, "LOSS_CSD_WEIGHT", 0.0) > 0.0 else ""
@@ -2182,8 +1728,6 @@ def train(
                     and (num_opt_steps - opt_step_idx) > min(75, sample_every // 5)
                 )
                 if should_mid_sample:
-                    if is_tpu:
-                        xla_rendezvous(f"mid_sample_start_{epoch}_{opt_step_idx}")
                     if is_main and val_dataset is not None:
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
@@ -2199,22 +1743,13 @@ def train(
                         _emit_inline_sweep(preview_path, caption=f"{cap_str} | {row_summary}", config=config)
                     if is_ddp:
                         dist.barrier()
-                    elif is_tpu:
-                        xla_rendezvous(f"mid_sample_end_{epoch}_{opt_step_idx}")
                 t_prev_end = time.perf_counter()
 
             if scheduler is not None:
                 scheduler.step()
 
-            if is_tpu:
-                xla_sync()
-            epoch_summary = {
-                k: (float(v.item()) if isinstance(v, torch.Tensor) else float(v)) / max(1, num_micro)
-                for k, v in running.items()
-            }
-            if is_tpu and epoch_summary:
-                epoch_summary = xla_mesh_reduce_avg(epoch_summary, tag=f"ep_{epoch}")
-            elif is_ddp and epoch_summary:
+            epoch_summary = {k: v / max(1, num_micro) for k, v in running.items()}
+            if is_ddp and epoch_summary:
                 keys_sorted = sorted(epoch_summary.keys())
                 vec = torch.tensor([epoch_summary[k] for k in keys_sorted], device=device, dtype=torch.float64)
                 dist.all_reduce(vec, op=dist.ReduceOp.AVG)
@@ -2223,9 +1758,6 @@ def train(
 
             epoch_summary["epoch"] = epoch
             epoch_summary["stage"] = stage
-
-            if is_tpu:
-                xla_rendezvous(f"epoch_val_start_{epoch}")
 
             if is_main:
                 if epoch % max(1, config.VAL_EPOCH_INTERVAL) == 0 or epoch == config.EPOCHS:
@@ -2240,11 +1772,9 @@ def train(
                     rest_gain = val_metrics.get("val_restore_gain", 0.0)
                     val_dists = val_metrics.get("val_dists", 0.0)
                     val_lpips = val_metrics.get("val_lpips", 0.0)
-                    clean_fp_psnr = val_metrics.get("val_clean_fp_psnr")
-                    fp_str = f" | clean_fp={clean_fp_psnr:.2f} dB" if clean_fp_psnr is not None else ""
                     print(
                         f"Epoch {epoch:03d} | train_loss={epoch_summary['total']:.4f} | "
-                        f"restore_psnr={rest_psnr:.2f} dB ({rest_gain:+.2f} dB){fp_str} | "
+                        f"restore_psnr={rest_psnr:.2f} dB ({rest_gain:+.2f} dB) | "
                         f"val_lpips={val_lpips:.4f} | val_dists={val_dists:.4f} | val_psnr={val_metrics['val_psnr']:.2f} dB | "
                         f"val_l1={val_metrics['val_l1']:.4f} | sweep={grid_path}\n"
                         f"  ↳ {row_summary}",
@@ -2254,43 +1784,25 @@ def train(
                         grid_path,
                         caption=(
                             f"Epoch {epoch:03d}/{config.EPOCHS} [{stage}] | "
-                            f"restore_psnr={rest_psnr:.2f} dB ({rest_gain:+.2f} dB){fp_str} | "
+                            f"restore_psnr={rest_psnr:.2f} dB ({rest_gain:+.2f} dB) | "
                             f"lpips={val_lpips:.4f} | dists={val_dists:.4f} | {row_summary}"
                         ),
                         config=config,
                     )
 
-                    disc_sd = (
-                        {k: v.detach().cpu() for k, v in raw_disc.state_dict().items()}
-                        if raw_disc is not None
-                        else None
-                    )
-                    disc_osd = disc_opt.state_dict() if disc_opt is not None else None
-
-                    min_fp_psnr = float(getattr(config, "PHASE_A_MIN_CLEAN_FP_PSNR", 33.0))
-                    fp_penalty = (
-                        max(0.0, min_fp_psnr - float(clean_fp_psnr)) * 0.5
-                        if clean_fp_psnr is not None
-                        else 0.0
-                    )
-
                     if stage == "joint":
-                        cur_score = -val_metrics.get("val_dists", val_lpips) - 0.1 * fp_penalty
+                        cur_score = -val_metrics.get("val_lpips", val_dists)
                     elif stage == "semantic_stage":
-                        cur_score = rest_psnr - 12.0 * val_dists - fp_penalty
+                        cur_score = rest_psnr - 12.0 * val_dists
                     elif stage == "fidelity_stage":
-                        cur_score = (
-                            rest_psnr
-                            - float(getattr(config, "PHASE_A_SELECT_LPIPS_WEIGHT", 4.0)) * val_lpips
-                            - fp_penalty
-                        )
+                        cur_score = rest_psnr - float(getattr(config, "PHASE_A_SELECT_LPIPS_WEIGHT", 4.0)) * val_lpips
                     elif stage == "detail_stage":
-                        # Best perceptual/DISTS quality whose PSNR stays within PHASE_B_MAX_PSNR_DROP of Phase A
-                        cur_score = -(0.5 * val_lpips + 0.5 * val_dists) - 0.1 * fp_penalty
+                        # Best perceptual quality whose PSNR stays within PHASE_B_MAX_PSNR_DROP of Phase A
+                        cur_score = -val_lpips
                         if fidelity_ref_psnr is not None:
                             floor = fidelity_ref_psnr - float(getattr(config, "PHASE_B_MAX_PSNR_DROP", 1.0))
                             if rest_psnr < floor:
-                                cur_score = cur_score - 10.0 - (floor - rest_psnr)
+                                cur_score = -val_lpips - 10.0 - (floor - rest_psnr)
                                 print(
                                     f"  [Phase B] restore_psnr {rest_psnr:.2f} dB is below the floor "
                                     f"{floor:.2f} dB -> deprioritised for model_best.pt",
@@ -2310,8 +1822,6 @@ def train(
                             best_psnr,
                             config,
                             "model_best.pt",
-                            disc_state_dict=disc_sd,
-                            disc_opt_state_dict=disc_osd,
                             best_stage_score=best_stage_score,
                             fidelity_ref_psnr=fidelity_ref_psnr,
                         )
@@ -2346,8 +1856,6 @@ def train(
 
             if is_ddp:
                 dist.barrier()
-            elif is_tpu:
-                xla_rendezvous(f"epoch_end_{epoch}")
     except BaseException as fatal_err:
         if not isinstance(fatal_err, KeyboardInterrupt):
             import traceback
@@ -2454,30 +1962,6 @@ def main():
         help="Pixel-group LR during --finetune-detail (0 freezes fidelity path)",
     )
     parser.add_argument(
-        "--gpu-profile",
-        type=str,
-        choices=["auto", "g4", "a100", "l4", "t4", "tpu", "tpu_v5e", "tpu_v3"],
-        default="auto",
-        help="Hardware preset for G4/A100-80GB, A100-40GB, L4 (24GB), T4 (15GB), or Kaggle TPU v5e-8 / v3-8",
-    )
-    parser.add_argument(
-        "--tpu",
-        action="store_true",
-        help="Enable multi-chip PyTorch/XLA (PJRT) TPU training (Kaggle TPU VM v5e-8 / v3-8)",
-    )
-    parser.add_argument(
-        "--amp-dtype",
-        type=str,
-        choices=["auto", "bf16", "fp16"],
-        default=None,
-        help="Override mixed-precision dtype (default: auto -> BF16 on L4/G4, FP16 on T4)",
-    )
-    parser.add_argument(
-        "--compile",
-        action="store_true",
-        help="Enable zero-graph-break torch.compile(mode='default') Triton fusion on SD-Turbo UNet (A100 / L4 / G4)",
-    )
-    parser.add_argument(
         "--profile",
         action="store_true",
         help="Print per-phase GPU timing breakdown (fwd/loss/gan/bwd/opt/disc)",
@@ -2490,45 +1974,6 @@ def main():
         config = PilotConfig()
     else:
         config = Config()
-
-    use_tpu_mode = bool(
-        args.tpu
-        or str(args.gpu_profile or "").lower() in ("tpu", "tpu_v5e", "tpu_v3")
-        or (not torch.cuda.is_available() and is_tpu_available())
-    )
-    if use_tpu_mode and not has_torch_xla():
-        raise RuntimeError(
-            "TPU mode requested (--tpu / --gpu-profile tpu_v5e) but `torch_xla` is not installed in this environment."
-        )
-
-    if not args.debug:
-        det_vram = 0.0
-        det_cc = 0
-        req_prof = args.gpu_profile
-        if use_tpu_mode and str(req_prof or "auto").lower() == "auto":
-            req_prof = "tpu_v5e"
-        elif torch.cuda.is_available() and not use_tpu_mode:
-            try:
-                det_cc, _ = torch.cuda.get_device_capability(0)
-                det_vram = float(torch.cuda.get_device_properties(0).total_memory) / (1024.0 ** 3)
-            except Exception:
-                pass
-        applied_prof = apply_gpu_hardware_profile(
-            config, profile=req_prof, vram_gb=det_vram, cc_major=det_cc
-        )
-        if os.environ.get("RANK", "0") == "0" and os.environ.get("AGY_TPU_CHILD") != "1" and applied_prof != "cpu/default":
-            print(
-                f"[HardwareProfile] Applied '{applied_prof}' preset "
-                f"(batch={config.BATCH_SIZE} x accum={config.GRAD_ACCUM_STEPS}, "
-                f"amp={config.AMP_DTYPE}, unet_ckpt={config.GRADIENT_CHECKPOINTING}, "
-                f"vae_ckpt={getattr(config, 'VAE_GRADIENT_CHECKPOINTING', config.GRADIENT_CHECKPOINTING)})",
-                flush=True,
-            )
-
-    if args.amp_dtype is not None:
-        config.AMP_DTYPE = args.amp_dtype
-    if args.compile:
-        config.USE_TORCH_COMPILE = True
 
     if args.mock:
         config.GENERATOR_BACKBONE = "mock_tiny"
@@ -2627,8 +2072,15 @@ def main():
     if args.finetune_detail and eff_extra_epochs is None and args.epochs is None:
         eff_extra_epochs = int(getattr(config, "FT_EXTRA_EPOCHS", 4))
 
-    train_kwargs = dict(
-        config=config,
+    in_ddp_worker = "LOCAL_RANK" in os.environ and "RANK" in os.environ
+    if not in_ddp_worker and not args.no_ddp and config.MULTI_GPU and config.DEVICE == "cuda":
+        visible_gpus = _detect_visible_gpu_count()
+        if visible_gpus > 1:
+            _launch_ddp_subprocess(visible_gpus, config=config)
+            return
+
+    train(
+        config,
         resume_path=args.resume,
         debug=args.debug,
         batch_size_overridden=(args.batch_size is not None),
@@ -2639,22 +2091,6 @@ def main():
         pixel_epochs_overridden=(args.pixel_epochs is not None),
         allow_schema_expand=args.allow_schema_expand,
     )
-
-    if use_tpu_mode:
-        if os.environ.get("AGY_TPU_CHILD") != "1":
-            _launch_tpu_subprocess(config=config)
-            return
-        xla_launch(_tpu_worker_entry, args=(train_kwargs,))
-        return
-
-    in_ddp_worker = "LOCAL_RANK" in os.environ and "RANK" in os.environ
-    if not in_ddp_worker and not args.no_ddp and config.MULTI_GPU and config.DEVICE == "cuda":
-        visible_gpus = _detect_visible_gpu_count()
-        if visible_gpus > 1:
-            _launch_ddp_subprocess(visible_gpus, config=config)
-            return
-
-    train(**train_kwargs)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ except ImportError:  # pragma: no cover
 
 DEFAULT_SIGNED_TYPES: Set[str] = {"exposure", "warmth"}
 
-# Canonical mapping including intuitive shorthand and full backward compatibility with legacy V1-V3 names
+# Canonical mapping including intuitive shorthand and backward-compatible aliases
 SHORT_ALIASES: Dict[str, str] = {
     # 1. Sensor noise removal [0, 1]
     "noise": "denoise",
@@ -186,11 +186,8 @@ def extract_one_click_semantic_mask(
         nw = max(16, int(round((w * scale) / 16.0)) * 16)
         rgb_proc = F.interpolate(rgb_01, size=(nh, nw), mode="bilinear", align_corners=False)
 
-    if rgb_proc.device.type in ("cuda", "xla"):
-        from utils.xla_utils import amp_autocast
-
-        ac_dt = torch.bfloat16 if rgb_proc.device.type == "xla" else torch.float16
-        with amp_autocast(rgb_proc.device, enabled=True, dtype=ac_dt):
+    if rgb_proc.is_cuda:
+        with torch.amp.autocast("cuda", enabled=True):
             sem_out = semantic_encoder(rgb_proc, use_lora=True)
     else:
         sem_out = semantic_encoder(rgb_proc, use_lora=True)
@@ -206,10 +203,6 @@ def extract_one_click_semantic_mask(
 
     sim_lowres = (grid * anchor_vec).sum(dim=1, keepdim=True)
     sim_full = F.interpolate(sim_lowres, size=(h, w), mode="bilinear", align_corners=False)[0, 0]
-    if sim_full.device.type == "xla":
-        from utils.xla_utils import xla_sync
-
-        xla_sync()
     sim_np = sim_full.detach().cpu().numpy()
 
     s_min, s_max = float(sim_np.min()), float(sim_np.max())

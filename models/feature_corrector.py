@@ -142,15 +142,14 @@ def probe_unet_up_channels(
 
     try:
         from models.controllable_restorer import _spatial_action_context
-        from utils.xla_utils import amp_autocast
 
         z = torch.zeros(1, in_channels, 16, 16, device=dev, dtype=dtype)
         t = torch.tensor([499], device=dev, dtype=torch.long)
         emb = torch.zeros(1, prompt_seq_len, cross_attn_dim, device=dev, dtype=dtype)
         with generator_lora_context(
             lambda_pix=0.0, lambda_sem=0.0, device=dev, spatial_action_map=None
-        ), _spatial_action_context(None, device=dev), amp_autocast(
-            dev, enabled=(dev.type in ("cuda", "xla") and dtype in (torch.float16, torch.bfloat16)), dtype=dtype
+        ), _spatial_action_context(None, device=dev), torch.amp.autocast(
+            "cuda", enabled=(dev.type == "cuda" and dtype == torch.float16)
         ):
             _ = unet(z, t, encoder_hidden_states=emb)
     finally:

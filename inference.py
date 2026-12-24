@@ -1,4 +1,4 @@
-"""Controllable Inference CLI (6 Orthogonal Controls, Generative Detail Dial, 1-Click Object Masks)."""
+"""Controllable Inference CLI (7 Orthogonal & Directional Controls, Detail Dial, 2x/4x Super-Resolution)."""
 
 import argparse
 import gc
@@ -30,27 +30,6 @@ from utils.semantic_mask import (
     parse_action_spec,
     render_mask_overlay_preview,
 )
-from utils.xla_utils import amp_autocast, empty_device_cache, resolve_accelerator_device, xla_sync
-
-
-def _resolve_inference_amp_dtype(config: Config, device: torch.device) -> torch.dtype:
-    """Resolve BF16 on TPU/Ada L4/Blackwell G4 (`sm_80+`) or FP16 on older CUDA GPUs."""
-    if device.type == "xla":
-        return torch.bfloat16
-    if device.type != "cuda":
-        return torch.float32
-    raw = str(getattr(config, "AMP_DTYPE", "auto") or "auto").strip().lower()
-    if raw in ("bf16", "bfloat16"):
-        return torch.bfloat16
-    if raw in ("fp16", "float16"):
-        return torch.float16
-    try:
-        cc_major, _ = torch.cuda.get_device_capability(device)
-        if cc_major >= 8 and torch.cuda.is_bf16_supported():
-            return torch.bfloat16
-    except Exception:
-        pass
-    return torch.float16
 
 
 def _apply_clamped_unsharp(
@@ -75,7 +54,7 @@ def _apply_clamped_unsharp(
 
 
 class ControllableInferencer:
-    """High-level wrapper for V4 controllable global, directional & localized image restoration."""
+    """High-level wrapper for controllable global & directional image restoration."""
 
     def __init__(
         self,
@@ -88,12 +67,14 @@ class ControllableInferencer:
         sys.last_value = None
         gc.collect()
         is_zerogpu = bool(os.environ.get("SPACES_ZERO_GPU"))
-        req_dev = str(device or "auto").lower()
+        req_dev = str(device or "cuda").lower()
         if req_dev == "cpu" or is_zerogpu:
             self.device = torch.device("cpu")
+        elif torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            self.device = torch.device(device)
         else:
-            self.device = resolve_accelerator_device(req_dev)
-            empty_device_cache(self.device)
+            self.device = torch.device("cpu")
         self.config = config or Config()
 
         self.checkpoint_path: Optional[str] = None
@@ -130,21 +111,23 @@ class ControllableInferencer:
             self.load_feature_corrector(feature_corrector_path)
 
     def _optimize_cuda(self) -> None:
-        """Cast frozen UNet/VAE/DINOv2 weights to active AMP dtype (BF16 on TPU/A100/L4/G4, FP16 on T4)."""
-        if self.device.type not in ("cuda", "xla"):
+        """FP16 frozen UNet/VAE weights (+ optional channels-last) and cuDNN autotune on CUDA."""
+        if self.device.type != "cuda":
             return
-        if self.device.type == "cuda":
-            torch.backends.cudnn.benchmark = bool(getattr(self.config, "CUDNN_BENCHMARK", True))
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = bool(getattr(self.config, "CUDNN_BENCHMARK", True))
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         if self.config.USE_AMP:
             tag = self.model.optimize_for_cuda(self.config)
-            lbl = "TPU/XLA" if self.device.type == "xla" else "CUDA"
-            print(f"[Inference] {lbl} optimizations: {tag}", flush=True)
+            print(f"[Inference] CUDA optimizations: {tag}", flush=True)
 
     def ensure_device(self, target_device: str = "cuda") -> torch.device:
-        """Move model and optional feature corrector onto `target_device` (CUDA, XLA TPU, or CPU)."""
-        req = resolve_accelerator_device(target_device)
+        """Move model and optional feature corrector onto `target_device` (used inside ZeroGPU workers)."""
+        req = torch.device(
+            target_device
+            if (str(target_device).lower().startswith("cuda") and torch.cuda.is_available())
+            else "cpu"
+        )
         if self.device != req:
             self.device = req
             self.model = self.model.to(self.device)
@@ -163,33 +146,11 @@ class ControllableInferencer:
     def _sync_config_from_dict(self, cfg_dict: dict) -> None:
         for key, val in cfg_dict.items():
             setattr(self.config, key, val)
-        # Backward compatibility: checkpoints saved before V8 default cleanly to legacy V7 architecture
-        if cfg_dict:
-            if "SKIP_BRIDGE_MODE" not in cfg_dict:
-                self.config.SKIP_BRIDGE_MODE = "legacy_3scale"
-            if "SKIP_FADE_MODE" not in cfg_dict:
-                self.config.SKIP_FADE_MODE = "fixed"
-            if "VAE_DEC_PIX_LORA_RANK" not in cfg_dict:
-                self.config.VAE_DEC_PIX_LORA_RANK = 0
-            if "VAE_ENC_LORA_RANK" not in cfg_dict:
-                self.config.VAE_ENC_LORA_RANK = 0
-            if "USE_DINO_SPATIAL_ADAPTERS" not in cfg_dict:
-                self.config.USE_DINO_SPATIAL_ADAPTERS = False
-            if "DINO_CROSS_TOKENS" not in cfg_dict:
-                self.config.DINO_CROSS_TOKENS = 16
-            if "SPATIAL_MOD_KERNEL_SIZE" not in cfg_dict:
-                self.config.SPATIAL_MOD_KERNEL_SIZE = 1
-            if "RESIDUAL_LATENT_PRED" not in cfg_dict:
-                self.config.RESIDUAL_LATENT_PRED = False
-            if "SIGNAL_MATCH_LATENT_INPUT" not in cfg_dict:
-                self.config.SIGNAL_MATCH_LATENT_INPUT = False
-            if "LORA_MULTI_EXPERT_NORM" not in cfg_dict:
-                self.config.LORA_MULTI_EXPERT_NORM = False
-            if "RADIOMETRIC_STRUCT_RAMP" not in cfg_dict:
-                self.config.RADIOMETRIC_STRUCT_RAMP = 0.08
-                self.config.RADIOMETRIC_SMOOTH_HERMITE = False
-            if "PAD_MULTIPLE" not in cfg_dict:
-                self.config.PAD_MULTIPLE = 8
+        # Checkpoints saved before learned skip-fade / fidelity decoder LoRA existed -> legacy architecture
+        if cfg_dict and "SKIP_FADE_MODE" not in cfg_dict:
+            self.config.SKIP_FADE_MODE = "fixed"
+        if cfg_dict and "VAE_DEC_PIX_LORA_RANK" not in cfg_dict:
+            self.config.VAE_DEC_PIX_LORA_RANK = 0
         if hasattr(self.config, "DEGRADATION_TYPES"):
             self.config.NUM_ACTIONS = len(self.config.DEGRADATION_TYPES)
 
@@ -205,7 +166,7 @@ class ControllableInferencer:
         if missing_k or unexp_k:
             print(
                 f"[Warning] Checkpoint had {len(missing_k)} missing / {len(unexp_k)} legacy adapter keys. "
-                f"Make sure you are loading a compatible V5 checkpoint!"
+                f"Make sure you are loading a compatible checkpoint!"
             )
         return missing_k, unexp_k
 
@@ -301,7 +262,7 @@ class ControllableInferencer:
         gen_skip_vae_strength: float = 0.0,
         gen_skip_vae_edge_mask: bool = True,
     ):
-        """Restore an RGB uint8 image with 7 orthogonal controls, optional 2x/4x SR upscale & 1-click masks."""
+        """Restore an RGB uint8 image with 7 orthogonal controls & optional 2x/4x SR upscale."""
         if abs(float(lens_distortion_k1)) > 1e-4:
             image_rgb_u8 = SelectiveDegradationPipeline.render_lens_distortion(
                 image_rgb_u8, k1=float(lens_distortion_k1)
@@ -413,17 +374,10 @@ class ControllableInferencer:
             if tile_overlap is None
             else int(tile_overlap)
         )
-        if (
-            tile_size is None
-            and up_factor >= 2
-            and self.device.type == "cuda"
-            and eff_tile > 0
-            and not bool(getattr(self.config, "LOCK_TILE_SIZE_ON_UPSCALE", True))
-        ):
+        if tile_size is None and up_factor >= 2 and self.device.type == "cuda" and eff_tile > 0:
             eff_tile = max(eff_tile, 768)
             eff_overlap = max(eff_overlap, 128)
-        use_amp = (self.device.type in ("cuda", "xla")) and self.config.USE_AMP
-        amp_dtype = _resolve_inference_amp_dtype(self.config, self.device)
+        use_amp = (self.device.type == "cuda") and self.config.USE_AMP
 
         target_h, target_w = image_rgb_u8.shape[:2]
         ss_factor = float(supersample_scale or 1.0)
@@ -484,7 +438,7 @@ class ControllableInferencer:
                         mask_2d=pre_mask,
                         device=self.device,
                     )
-                with amp_autocast(self.device, enabled=use_amp, dtype=amp_dtype):
+                with torch.amp.autocast("cuda", enabled=use_amp):
                     pre_out_t = self.model.sample(
                         src_01=pre_src_t,
                         action_input=pre_overlay,
@@ -497,8 +451,6 @@ class ControllableInferencer:
                         step_mode="legacy",
                         skip_preserve=0.0,
                     )
-                if self.device.type == "xla":
-                    xla_sync()
                 image_rgb_u8 = np.clip(
                     np.round(pre_out_t[0].permute(1, 2, 0).cpu().numpy() * 255.0), 0.0, 255.0
                 ).astype(np.uint8)
@@ -556,7 +508,7 @@ class ControllableInferencer:
             )
 
         effective_detail_scale = detail_scale
-        if effective_detail_scale is None and self.ckpt_stage in ("pixel_stage", "fidelity_stage"):
+        if effective_detail_scale is None and self.ckpt_stage == "pixel_stage":
             effective_detail_scale = 0.0
 
         if eff_tile > 0 and (h > eff_tile or w > eff_tile):
@@ -568,7 +520,7 @@ class ControllableInferencer:
             pred_t = src_t
             traj_tensors = [src_t] if return_trajectory else None
         else:
-            with amp_autocast(self.device, enabled=use_amp, dtype=amp_dtype):
+            with torch.amp.autocast("cuda", enabled=use_amp):
                 out = self.model.sample(
                     src_01=src_t,
                     action_input=overlay,
@@ -601,7 +553,7 @@ class ControllableInferencer:
                     if resolved_mask is not None
                     else None
                 )
-                with amp_autocast(self.device, enabled=use_amp, dtype=amp_dtype):
+                with torch.amp.autocast("cuda", enabled=use_amp):
                     pred_t = self.refiner.refine(
                         restored_01=pred_t,
                         strength=gated_gen_strength,
@@ -627,8 +579,6 @@ class ControllableInferencer:
                 if return_trajectory and traj_tensors is not None:
                     traj_tensors = list(traj_tensors) + [pred_t]
 
-        if self.device.type == "xla":
-            xla_sync()
         if return_trajectory and traj_tensors is not None:
             traj_u8 = [
                 np.clip(np.round(frame[0].permute(1, 2, 0).cpu().numpy() * 255.0), 0.0, 255.0).astype(np.uint8)
@@ -712,7 +662,7 @@ class ControllableInferencer:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Controllable Pretrained Image Restoration CLI (V5)")
+    parser = argparse.ArgumentParser(description="Controllable Pretrained Image Restoration CLI")
     parser.add_argument("--model", type=str, required=False, default=None, help="Path to model_best.pt / model_latest.pt")
     parser.add_argument(
         "--backbone",
@@ -736,21 +686,6 @@ def main():
         default="all",
         help="Control spec, e.g. 'denoise=1.0,motion=0.0,exposure=0.6,warmth=-0.4' or 'all'",
     )
-    parser.add_argument(
-        "--bg-action",
-        type=str,
-        default="none",
-        help="Background control outside localized mask (default: 'none' = 100%% preserve)",
-    )
-    parser.add_argument(
-        "--point-mask",
-        type=str,
-        default=None,
-        help="1-click semantic object selection 'x,y' (pixels e.g. '128,140' or normalized '0.5,0.5')",
-    )
-    parser.add_argument("--mask-path", type=str, default=None, help="Optional grayscale mask PNG path")
-    parser.add_argument("--mask-threshold", type=float, default=None, help="Optional cosine threshold for --point-mask")
-    parser.add_argument("--feather-sigma", type=float, default=6.0, help="Mask edge feathering sigma in pixels")
     parser.add_argument(
         "--detail-scale",
         type=float,
@@ -821,9 +756,9 @@ def main():
     parser.add_argument(
         "--step-mode",
         type=str,
-        choices=["legacy", "latent_two_step", "latent_fractional", "latent_damped", "rgb_fractional", "rgb_progressive"],
+        choices=["legacy", "latent_fractional", "latent_damped", "rgb_fractional"],
         default="legacy",
-        help="Multi-step integration mode when --steps > 1 (e.g. latent_two_step for 499->249 motion unroll)",
+        help="Multi-step integration mode when --steps > 1 (default: legacy)",
     )
     parser.add_argument(
         "--skip-preserve",
@@ -861,7 +796,6 @@ def main():
     parser.add_argument("--benchmark-size", type=int, default=512, help="Max side in px for benchmark panels (default: 512)")
     parser.add_argument("--benchmark-seed", type=int, default=1234, help="Deterministic seed for synthetic benchmark")
     parser.add_argument("--save-trajectory", action="store_true", help="Save intermediate frames")
-    parser.add_argument("--device", type=str, default="auto", help="Device: auto, cuda, tpu, xla, or cpu")
     parser.add_argument("--mock", action="store_true", help="Run with offline mock_tiny backbones")
     args = parser.parse_args()
 
@@ -877,7 +811,6 @@ def main():
     inferencer = ControllableInferencer(
         checkpoint_path=args.model,
         config=cfg,
-        device=args.device,
         feature_corrector_path=args.feature_corrector,
     )
 
@@ -886,7 +819,6 @@ def main():
         raise FileNotFoundError(f"Could not load image: {args.image}")
     rgb_u8 = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
-    pt = inferencer._parse_point(args.point_mask) if args.point_mask else None
     stem = Path(args.image).stem
 
     if args.benchmark:
@@ -895,7 +827,6 @@ def main():
             output_dir=args.output_dir,
             image_stem=stem,
             user_action=args.action,
-            point_mask=pt,
             steps=args.steps,
             benchmark_size=args.benchmark_size,
             seed=args.benchmark_seed,
@@ -904,14 +835,9 @@ def main():
         )
         return
 
-    restored_u8, mask_2d, traj_u8 = inferencer.restore(
+    restored_u8, _mask_2d, traj_u8 = inferencer.restore(
         image_rgb_u8=rgb_u8,
         action=args.action,
-        bg_action=args.bg_action,
-        point_mask=pt,
-        mask_path=args.mask_path,
-        mask_threshold=args.mask_threshold,
-        feather_sigma=args.feather_sigma,
         steps=args.steps,
         fidelity_scale=args.fidelity_scale,
         detail_scale=args.detail_scale,

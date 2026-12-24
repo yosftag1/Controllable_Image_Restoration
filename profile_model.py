@@ -1,4 +1,4 @@
-"""Comprehensive Speed, VRAM, System RAM, Parameter & Disk Storage Profiler (V7).
+"""Comprehensive Speed, VRAM, System RAM, Parameter & Disk Storage Profiler.
 
 Measures and reports all practical deployment & paper-table resource metrics for
 `ControllableRestorer` (+ optional Stage-2 `UNetFeatureCorrector`):
@@ -127,9 +127,6 @@ def get_system_hardware_info(device_str: str = "cuda") -> Dict[str, Any]:
             info["active_device"] = str(dev)
             info["gpu_name"] = str(props.name)
             info["gpu_vram_total_gb"] = round(float(props.total_memory) / (1024.0 ** 3), 2)
-        elif str(device_str).startswith("xla") or str(device_str).lower() == "tpu":
-            info["active_device"] = str(device_str)
-            info["gpu_name"] = "Google Cloud / Kaggle TPU (PyTorch/XLA BF16)"
     except ImportError:
         pass
     return info
@@ -311,33 +308,16 @@ def profile_parameters_and_weights(inferencer: Any) -> Dict[str, Any]:
     stage1_buckets = [
         ("UNet Pixel + Specialist LoRA-MoE", list(model.unet_pix_lora_params), "trainable_stage1"),
         ("UNet Stage-2 Detail LoRA (sem_branch)", list(model.unet_sem_lora_params), "trainable_stage1"),
+        ("Action-Gated SkipVAE Bridges", list(model.skip_vae.skip_bridge_parameters()), "trainable_stage1"),
+        ("VAE Decoder Detail LoRA", list(model.skip_vae.vae_sem_lora_params), "trainable_stage1"),
         (
-            "Action-Gated SkipVAE Bridges + Learned Fade",
-            list(model.skip_vae.skip_bridge_parameters()) + list(model.skip_vae.skip_fade_parameters()),
-            "trainable_stage1",
-        ),
-        (
-            "VAE Decoder LoRA (dec_fid + sem_branch)",
-            list(getattr(model.skip_vae, "vae_dec_pix_lora_params", [])) + list(model.skip_vae.vae_sem_lora_params),
-            "trainable_stage1",
-        ),
-        (
-            "Action Overlay + Spatial & DINOv2 Modulators",
+            "Action Overlay + Spatial Modulators",
             list(model.action_overlay.parameters()) + list(model.spatial_mod_params),
             "trainable_stage1",
         ),
         (
-            "Radiometric Tone Head + Signal/Velocity Scales",
-            list(model.pixel_refiner.pixel_stage_parameters())
-            + [model.velocity_scale]
-            + [
-                p
-                for p in (
-                    getattr(model, "latent_in_log_scale", None),
-                    getattr(model, "latent_in_bias", None),
-                )
-                if p is not None
-            ],
+            "Radiometric Tone Head + Velocity Scale",
+            list(model.pixel_refiner.pixel_stage_parameters()) + [model.velocity_scale],
             "trainable_stage1",
         ),
     ]
@@ -413,10 +393,6 @@ def _sync_device(device_type: str) -> None:
 
         if torch.cuda.is_available():
             torch.cuda.synchronize()
-    elif device_type == "xla":
-        from utils.xla_utils import xla_sync
-
-        xla_sync()
 
 
 def _measure_call(
@@ -865,7 +841,7 @@ def write_profile_report(report_path: Path, summary: Dict[str, Any]) -> Path:
     recs = summary.get("recommendations") or {}
 
     lines: List[str] = [
-        "# Controllable Image Restoration (V7) — Speed, VRAM, RAM & Storage Profile\n",
+        "# Controllable Image Restoration — Speed, VRAM, RAM & Storage Profile\n",
         "## 1. Hardware & Runtime Environment\n",
         f"- **Device:** `{hw.get('gpu_name') or hw.get('active_device', 'cpu')}`"
         + (f" (`{hw['gpu_vram_total_gb']} GB VRAM`)" if hw.get("gpu_vram_total_gb") else ""),
@@ -1162,7 +1138,7 @@ def run_profile(args: argparse.Namespace) -> Dict[str, Any]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Profile Speed, Peak GPU VRAM, System RAM, Parameters & Disk Storage (V7)"
+        description="Profile Speed, Peak GPU VRAM, System RAM, Parameters & Disk Storage"
     )
     parser.add_argument("--model", type=str, default=None, help="Path to Stage-1 model_best.pt")
     parser.add_argument("--feature-corrector", type=str, default=None, help="Optional UNetFeatureCorrector .pt")

@@ -33,11 +33,10 @@ class ContinuousScalarFourier(nn.Module):
 
 
 class PointwiseSpatialModulator(nn.Module):
-    """Spatial action SFT modulator supporting strict 1x1 (legacy) or masked 3x3 boundary-aware modulation."""
+    """1x1-only spatial action modulator (zero receptive field across neighboring pixels)."""
 
-    def __init__(self, num_actions: int, channels: int, hidden_dim: int = 64, kernel_size: int = 1):
+    def __init__(self, num_actions: int, channels: int, hidden_dim: int = 64):
         super().__init__()
-        self.kernel_size = 3 if int(kernel_size) >= 3 else 1
         num_groups = 32
         while channels % num_groups != 0 and num_groups > 1:
             num_groups //= 2
@@ -49,16 +48,6 @@ class PointwiseSpatialModulator(nn.Module):
             nn.Conv2d(hidden_dim, hidden_dim, kernel_size=1),
             nn.SiLU(),
         )
-        if self.kernel_size > 1:
-            self.dw_3x3: Optional[nn.Conv2d] = nn.Conv2d(
-                hidden_dim, hidden_dim, kernel_size=3, padding=1, groups=hidden_dim
-            )
-            nn.init.kaiming_uniform_(self.dw_3x3.weight, a=math.sqrt(5))
-            self.dw_3x3.weight.data.mul_(0.35)
-            nn.init.zeros_(self.dw_3x3.bias)
-        else:
-            self.dw_3x3 = None
-
         self.to_gamma_beta = nn.Conv2d(hidden_dim, channels * 2, kernel_size=1)
         nn.init.zeros_(self.to_gamma_beta.weight)
         nn.init.zeros_(self.to_gamma_beta.bias)
@@ -72,14 +61,7 @@ class PointwiseSpatialModulator(nn.Module):
             a_local = action_map.float()
 
         h = self.mlp_1x1(a_local)
-        if self.dw_3x3 is not None:
-            h = h + F.silu(self.dw_3x3(h))
         gamma, beta = self.to_gamma_beta(h).chunk(2, dim=1)
-        if self.dw_3x3 is not None:
-            # Explicit active-pixel mask guarantees zero spatial leakage outside masked regions
-            act_gate = (a_local.abs().amax(dim=1, keepdim=True) / 0.03).clamp(0.0, 1.0)
-            gamma = gamma * act_gate
-            beta = beta * act_gate
         normed = self.norm(feat.float())
         modulated = feat.float() + gamma * normed + beta
         return modulated.to(feat.dtype)
@@ -98,7 +80,6 @@ class ActionOverlayEncoder(nn.Module):
         tokens_per_action: int = 4,
         prompt_seq_len: int = 77,
         base_prompt_embeds: Optional[torch.Tensor] = None,
-        vis_spatial_tokens: int = 16,
     ):
         super().__init__()
         self.num_actions = num_actions
@@ -113,24 +94,14 @@ class ActionOverlayEncoder(nn.Module):
             embed_buf = torch.zeros(1, prompt_seq_len, cross_attn_dim, dtype=torch.float32)
 
         self.prompt_seq_len = prompt_seq_len
-        req_vis = max(4, int(vis_spatial_tokens))
-        if req_vis > 16 and self.prompt_seq_len >= 64 and int(tokens_per_action) > 2:
-            # Compact 2 tokens/slider (`7*2=14`) leaves room for a dense 7x7=49 spatial DINOv2 grid + 13 prompt tokens!
-            tokens_per_action = 2
-        max_op_budget = (self.prompt_seq_len - 21) if self.prompt_seq_len >= 64 else (self.prompt_seq_len - 4)
+        max_op_budget = (self.prompt_seq_len - 33) if self.prompt_seq_len >= 64 else (self.prompt_seq_len - 4)
         self.tokens_per_action = min(
             max(1, int(tokens_per_action)),
             max(1, max_op_budget // max(1, num_actions)),
         )
         self.op_token_count = self.num_actions * self.tokens_per_action
-        min_prefix = 12 if (self.prompt_seq_len >= 64 and req_vis > 16) else 0
-        avail_after_ops = max(1, self.prompt_seq_len - min_prefix - self.op_token_count - 1)
-        raw_vis_cap = min(req_vis, avail_after_ops)
-        if raw_vis_cap >= 16:
-            sq_side = max(4, int(math.isqrt(raw_vis_cap)))
-            self.vis_spatial_count = sq_side * sq_side
-        else:
-            self.vis_spatial_count = raw_vis_cap
+        avail_after_ops = max(1, self.prompt_seq_len - self.op_token_count - 1)
+        self.vis_spatial_count = min(16, avail_after_ops)
         self.prefix_keep = max(0, self.prompt_seq_len - (self.vis_spatial_count + 1 + self.op_token_count))
         self.register_buffer("base_prompt_embeds", embed_buf, persistent=False)
 
@@ -191,7 +162,6 @@ class ActionOverlayEncoder(nn.Module):
         action_map: torch.Tensor,
         sem_tokens: torch.Tensor,
         sem_global: torch.Tensor,
-        sem_grid: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Compute 77-token cross-attention conditioning [B, 77, cross_attn_dim]."""
         bsz = action_map.shape[0]
@@ -222,9 +192,7 @@ class ActionOverlayEncoder(nn.Module):
         n_p = sem_tokens.shape[1]
         side = int(math.isqrt(n_p))
         target_side = int(math.isqrt(self.vis_spatial_count))
-        if sem_grid is not None and sem_grid.ndim == 4 and target_side * target_side == self.vis_spatial_count:
-            pooled_vis = F.adaptive_avg_pool2d(sem_grid.float(), (target_side, target_side)).flatten(2).transpose(1, 2)
-        elif side * side == n_p and target_side * target_side == self.vis_spatial_count:
+        if side * side == n_p and target_side * target_side == self.vis_spatial_count:
             grid_2d = sem_tokens.float().transpose(1, 2).reshape(bsz, -1, side, side)
             pooled_vis = F.adaptive_avg_pool2d(grid_2d, (target_side, target_side)).flatten(2).transpose(1, 2)
         else:

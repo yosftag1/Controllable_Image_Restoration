@@ -10,7 +10,7 @@ Example (run on Kaggle where your training checkpoints live):
         --model /kaggle/input/<your-ckpt>/model_best.pt \\
         --feature-corrector /kaggle/input/<your-fc>/feature_corrector_best.pt \\
         --output-dir ./hf_export \\
-        --push-to-hub your-username/controllable-image-restoration-v7
+        --push-to-hub your-username/controllable-image-restoration
 """
 
 import argparse
@@ -127,7 +127,7 @@ def render_model_card(
     fc_bytes: Optional[int] = None,
     fc_meta: Optional[dict] = None,
 ) -> str:
-    title = repo_id or "Controllable Image Restoration (V8-Turbo — 4-Scale CFW)"
+    title = repo_id or "Controllable Image Restoration (SD-Turbo)"
     fc_row = (
         f"| `feature_corrector_best.pt` | Stage-2 `UNetFeatureCorrector` (`{', '.join(fc_meta['blocks'])}`) | "
         f"`{fc_meta['params'] / 1e6:.2f}M` | `{dtype_str}` | `{_fmt_mb(fc_bytes)}` |\n"
@@ -149,9 +149,9 @@ library_name: diffusers
 
 # {title}
 
-Weights-only inference adapters for **Controllable Pretrained Image Restoration (V8-Turbo — 4-Scale Discrepancy CFW + 5-Expert LoRA-MoE)**:
+Weights-only inference adapters for **Controllable Pretrained Image Restoration (SD-Turbo 7-Control)**:
 an orthogonal, spatially controllable 1-step diffusion restoration framework built on frozen
-`facebook/dinov2-with-registers-base` and signal-matched residual `stabilityai/sd-turbo` (`t = 249`, with `499 -> 249` 2-step motion unroll).
+`facebook/dinov2-with-registers-base` and 1-step ADD-distilled `stabilityai/sd-turbo` (`t = 499`).
 
 - **Code & Training Scripts:** [GitHub Repository](https://github.com/yosftag1/Controllable_Image_Restoration)
 - **Interactive Paper-Style Explainer & Benchmarks:** [yosftag1.github.io/Controllable_Image_Restoration](https://yosftag1.github.io/Controllable_Image_Restoration/)
@@ -189,7 +189,7 @@ def main() -> None:
         "--push-to-hub",
         type=str,
         default=None,
-        help="Optional HF Model Repo ID (e.g. 'username/controllable-image-restoration-v7') to upload immediately",
+        help="Optional HF Model Repo ID (e.g. 'username/controllable-image-restoration') to upload immediately",
     )
     parser.add_argument("--private", action="store_true", help="Create private HF Model Repo when using --push-to-hub")
     args = parser.parse_args()

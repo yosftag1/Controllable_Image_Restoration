@@ -1,4 +1,4 @@
-"""Multi-Scene, Multi-Modality Web Showcase Exporter for Controllable Image Restoration (V7).
+"""Multi-Scene, Multi-Modality Web Showcase Exporter for Controllable Image Restoration.
 
 Exports clean, un-annotated WebP (and optional lossless PNG) image sets across diverse scene
 categories (`landscapes`, `cities`, `people`, `animals`, `nature`, `night`, `text`, `general`)
@@ -1833,7 +1833,7 @@ def write_gallery_markdown(gallery_path: Path, manifest: Dict[str, Any]) -> Path
     meta = manifest.get("metadata", {})
     cases = manifest.get("cases", [])
     lines: List[str] = [
-        "# Controllable Image Restoration (V7) — Multi-Scene Showcase Gallery\n",
+        "# Controllable Image Restoration — Multi-Scene Showcase Gallery\n",
         f"- **Model:** `{meta.get('model_path') or 'mock'}` | **Feature Corrector:** `{meta.get('feature_corrector_path') or 'not loaded'}`",
         f"- **Total Cases Exported:** `{len(cases)}` | **Categories Covered:** `{meta.get('categories_summary', {})}`",
         f"- **Modalities:** `{meta.get('active_modalities', [])}` | **Elapsed:** `{meta.get('elapsed_sec', 0.0):.1f}s`\n",

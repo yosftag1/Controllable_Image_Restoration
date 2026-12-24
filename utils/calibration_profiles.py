@@ -1,13 +1,16 @@
-"""Calibrated V8 Case x Severity Restoration Profiles & Safe Limits.
+"""Human-Calibrated Case x Severity Restoration Profiles & Safe Limits.
 
-Single source of truth for the Simplified Guided UI in `app.py`:
-  1. V8's 4-scale Discrepancy-Gated CFW (`1x`, `1/2x`, `1/4x`, `1/8x`) and native `512x512`
-     training eliminate the 4-channel `f8` VAE bottleneck natively at `1.0x` resolution without
-     needing internal `2x` supersampling on general photography or external Stage-2 correctors.
-  2. External Stage-2 (`UNetFeatureCorrector`) is retired (`allow_stage2=False`, `s2_strength=0.0`)
-     across all default profiles; all crisp detail control flows through the single phase-locked
-     `detail_scale` dial (`sem_branch` trained with 2x low-pass anchoring, covariance DISTS, TSD & R1-GAN).
-  3. Heavy camera-shake motion deblurring supports single-VAE 2-step `latent_two_step` (`t=499 -> 249`).
+Single source of truth for the Simplified Guided UI in `app.py`, calibrated directly
+from Round-1 (`20261217_022532_standard`) and Round-2 (`20261217_031708_round2`)
+human visual evaluations:
+
+  1. Full action (`1.0`) on targeted axes is required so Stage-1 removes degradations cleanly.
+  2. Internal supersampling (`1.5x` / `2.0x`) resolves the 8x SD-Turbo VAE bottleneck on small
+     text, faces, eyes, fur, and distant city signage without retraining.
+  3. Native `1x` pre-denoise (`pre_denoise_1x=True`) strips 1-pixel ISO noise before
+     supersampling so bicubic pre-upscaling never stretches noise into 2x2 blobs.
+  4. Stage-2 (`UNetFeatureCorrector`) is locked OFF on Text, Portraits, Cities, and Night,
+     and enabled gently (`s <= 0.18, lock = 0.85`) only on organic Wildlife/Nature textures.
 """
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -81,45 +84,45 @@ PROBLEM_RECIPES: Dict[str, Dict[str, Any]] = {
 CASE_PROFILES: Dict[str, Dict[str, Any]] = {
     "general": {
         "label": "General Photo (Auto)",
-        "note": "Native 1x 4-scale Discrepancy-CFW restoration preserves sharp background structure with sub-second latency; external Stage-2 retired.",
+        "note": "Balanced 1.5x–2.0x supersampling removes 8x VAE grain while keeping natural photo crispness; Stage-2 off by default.",
         "allow_stage2": False,
         "max_stage2_strength": 0.0,
         "severities": {
             "mild": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.55,
+                "supersample_scale": 1.5,
+                "detail_scale": 0.65,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
             },
             "medium": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.70,
-                "max_detail_scale": 1.0,
-                "skip_preserve": 0.0,
-                "unsharp_amount": 0.0,
-                "steps": 1,
-                "step_mode": "legacy",
-                "pre_denoise_1x": False,
-                "stage2": False,
-                "s2_strength": 0.0,
-                "s2_lock": 0.85,
-            },
-            "heavy": {
-                "supersample_scale": 1.0,
+                "supersample_scale": 1.5,
                 "detail_scale": 0.85,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
+                "stage2": False,
+                "s2_strength": 0.0,
+                "s2_lock": 0.85,
+            },
+            "heavy": {
+                "supersample_scale": 2.0,
+                "detail_scale": 0.85,
+                "max_detail_scale": 1.0,
+                "skip_preserve": 0.0,
+                "unsharp_amount": 0.0,
+                "steps": 1,
+                "step_mode": "legacy",
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
@@ -141,42 +144,42 @@ CASE_PROFILES: Dict[str, Dict[str, Any]] = {
     },
     "text_signage": {
         "label": "Text & Signage (Stroke-Safe)",
-        "note": "1x Discrepancy-CFW skip bridge preserves crisp glyph strokes directly (1.5x boost on heavy tiny text); Stage-2 locked OFF.",
+        "note": "2.0x internal supersampling gives small letters 4x VAE latent pixels; Stage-2 locked OFF to prevent glyph warping.",
         "allow_stage2": False,
         "max_stage2_strength": 0.0,
         "severities": {
             "mild": {
-                "supersample_scale": 1.0,
+                "supersample_scale": 2.0,
                 "detail_scale": 0.50,
                 "max_detail_scale": 0.85,
                 "skip_preserve": 0.15,
-                "unsharp_amount": 0.10,
+                "unsharp_amount": 0.15,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
             },
             "medium": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.65,
+                "supersample_scale": 2.0,
+                "detail_scale": 0.75,
                 "max_detail_scale": 0.85,
-                "skip_preserve": 0.10,
+                "skip_preserve": 0.05,
                 "unsharp_amount": 0.10,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
             },
             "heavy": {
-                "supersample_scale": 1.5,
+                "supersample_scale": 2.0,
                 "detail_scale": 0.75,
                 "max_detail_scale": 0.85,
                 "skip_preserve": 0.10,
-                "unsharp_amount": 0.10,
+                "unsharp_amount": 0.15,
                 "steps": 1,
                 "step_mode": "legacy",
                 "pre_denoise_1x": True,
@@ -186,12 +189,12 @@ CASE_PROFILES: Dict[str, Dict[str, Any]] = {
             },
             "sr2x": {
                 "supersample_scale": 1.0,
-                "detail_scale": 0.45,
-                "max_detail_scale": 0.75,
-                "skip_preserve": 0.25,
-                "unsharp_amount": 0.10,
-                "steps": 1,
-                "step_mode": "legacy",
+                "detail_scale": 0.15,
+                "max_detail_scale": 0.25,
+                "skip_preserve": 0.40,
+                "unsharp_amount": 0.15,
+                "steps": 3,
+                "step_mode": "latent_fractional",
                 "pre_denoise_1x": False,
                 "stage2": False,
                 "s2_strength": 0.0,
@@ -201,45 +204,45 @@ CASE_PROFILES: Dict[str, Dict[str, Any]] = {
     },
     "portraits": {
         "label": "Portraits & People",
-        "note": "Native 1x CFW preserves skin pores, eyelashes, and glasses geometry cleanly without supersampling latency; Stage-2 locked OFF.",
+        "note": "Native 1x pre-denoise strips ISO noise before 2.0x supersampling restores sharp eyes & glasses; Stage-2 locked OFF.",
         "allow_stage2": False,
         "max_stage2_strength": 0.0,
         "severities": {
             "mild": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.60,
-                "max_detail_scale": 0.90,
+                "supersample_scale": 2.0,
+                "detail_scale": 0.75,
+                "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
             },
             "medium": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.75,
-                "max_detail_scale": 0.95,
-                "skip_preserve": 0.0,
-                "unsharp_amount": 0.0,
-                "steps": 1,
-                "step_mode": "legacy",
-                "pre_denoise_1x": False,
-                "stage2": False,
-                "s2_strength": 0.0,
-                "s2_lock": 0.85,
-            },
-            "heavy": {
-                "supersample_scale": 1.0,
+                "supersample_scale": 2.0,
                 "detail_scale": 0.85,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
+                "stage2": False,
+                "s2_strength": 0.0,
+                "s2_lock": 0.85,
+            },
+            "heavy": {
+                "supersample_scale": 1.5,
+                "detail_scale": 0.90,
+                "max_detail_scale": 1.0,
+                "skip_preserve": 0.0,
+                "unsharp_amount": 0.0,
+                "steps": 1,
+                "step_mode": "legacy",
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
@@ -247,7 +250,7 @@ CASE_PROFILES: Dict[str, Dict[str, Any]] = {
             "sr2x": {
                 "supersample_scale": 1.0,
                 "detail_scale": 0.65,
-                "max_detail_scale": 0.85,
+                "max_detail_scale": 0.65,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
                 "steps": 1,
@@ -261,52 +264,52 @@ CASE_PROFILES: Dict[str, Dict[str, Any]] = {
     },
     "wildlife_fur": {
         "label": "Wildlife & Fine Fur (Snow Monkeys)",
-        "note": "Phase-B DISTS + Target Score Distillation synthesizes natural fur & feather micro-detail natively in 1 step.",
-        "allow_stage2": False,
-        "max_stage2_strength": 0.0,
+        "note": "Capped at detail <= 0.85 on 1x/SS to keep fur natural (1.0 on 2x SR); optional ultra-gentle Stage-2 (s=0.18) on organic fur.",
+        "allow_stage2": True,
+        "max_stage2_strength": 0.18,
         "severities": {
             "mild": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.70,
-                "max_detail_scale": 0.90,
+                "supersample_scale": 1.5,
+                "detail_scale": 0.80,
+                "max_detail_scale": 0.85,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
                 "steps": 1,
                 "step_mode": "legacy",
                 "pre_denoise_1x": False,
-                "stage2": False,
-                "s2_strength": 0.0,
+                "stage2": True,
+                "s2_strength": 0.18,
                 "s2_lock": 0.85,
             },
             "medium": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.80,
-                "max_detail_scale": 0.95,
+                "supersample_scale": 2.0,
+                "detail_scale": 0.75,
+                "max_detail_scale": 0.85,
                 "skip_preserve": 0.0,
-                "unsharp_amount": 0.0,
+                "unsharp_amount": 0.05,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
                 "stage2": False,
-                "s2_strength": 0.0,
+                "s2_strength": 0.18,
                 "s2_lock": 0.85,
             },
             "heavy": {
-                "supersample_scale": 1.0,
+                "supersample_scale": 1.5,
                 "detail_scale": 0.85,
-                "max_detail_scale": 1.0,
+                "max_detail_scale": 0.85,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
-                "stage2": False,
-                "s2_strength": 0.0,
+                "pre_denoise_1x": True,
+                "stage2": True,
+                "s2_strength": 0.18,
                 "s2_lock": 0.85,
             },
             "sr2x": {
                 "supersample_scale": 1.0,
-                "detail_scale": 0.90,
+                "detail_scale": 1.00,
                 "max_detail_scale": 1.00,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
@@ -321,13 +324,13 @@ CASE_PROFILES: Dict[str, Dict[str, Any]] = {
     },
     "nature_landscape": {
         "label": "Nature & Landscapes",
-        "note": "Native 512px tiled CFW + DINOv2 2D spatial adapters recover crisp foliage, rock strata, and distant ridges in 1 step.",
-        "allow_stage2": False,
-        "max_stage2_strength": 0.0,
+        "note": "1.5x–2.0x supersampling removes coarse rock/foliage VAE texture; gentle Stage-2 (s=0.18) enhances natural terrain.",
+        "allow_stage2": True,
+        "max_stage2_strength": 0.18,
         "severities": {
             "mild": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.70,
+                "supersample_scale": 2.0,
+                "detail_scale": 0.90,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
@@ -335,11 +338,11 @@ CASE_PROFILES: Dict[str, Dict[str, Any]] = {
                 "step_mode": "legacy",
                 "pre_denoise_1x": False,
                 "stage2": False,
-                "s2_strength": 0.0,
+                "s2_strength": 0.18,
                 "s2_lock": 0.85,
             },
             "medium": {
-                "supersample_scale": 1.0,
+                "supersample_scale": 1.5,
                 "detail_scale": 0.85,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
@@ -347,12 +350,12 @@ CASE_PROFILES: Dict[str, Dict[str, Any]] = {
                 "steps": 1,
                 "step_mode": "legacy",
                 "pre_denoise_1x": False,
-                "stage2": False,
-                "s2_strength": 0.0,
+                "stage2": True,
+                "s2_strength": 0.18,
                 "s2_lock": 0.85,
             },
             "heavy": {
-                "supersample_scale": 1.0,
+                "supersample_scale": 1.5,
                 "detail_scale": 0.90,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
@@ -360,13 +363,13 @@ CASE_PROFILES: Dict[str, Dict[str, Any]] = {
                 "steps": 1,
                 "step_mode": "legacy",
                 "pre_denoise_1x": False,
-                "stage2": False,
-                "s2_strength": 0.0,
+                "stage2": True,
+                "s2_strength": 0.18,
                 "s2_lock": 0.85,
             },
             "sr2x": {
                 "supersample_scale": 1.0,
-                "detail_scale": 0.90,
+                "detail_scale": 1.00,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
@@ -381,52 +384,52 @@ CASE_PROFILES: Dict[str, Dict[str, Any]] = {
     },
     "cities_architecture": {
         "label": "Cities & Architecture",
-        "note": "Haar wavelet HF supervision + 1x CFW bridges keep window grids, brick lines, and street signs straight and sharp.",
+        "note": "2.0x supersampling preserves distant building windows, facades, and rooftop signs without painterly warping.",
         "allow_stage2": False,
         "max_stage2_strength": 0.0,
         "severities": {
             "mild": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.65,
+                "supersample_scale": 1.5,
+                "detail_scale": 0.75,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
             },
             "medium": {
-                "supersample_scale": 1.0,
+                "supersample_scale": 2.0,
                 "detail_scale": 0.75,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
-                "unsharp_amount": 0.05,
+                "unsharp_amount": 0.10,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
             },
             "heavy": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.85,
+                "supersample_scale": 2.0,
+                "detail_scale": 0.90,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.05,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
             },
             "sr2x": {
                 "supersample_scale": 1.0,
-                "detail_scale": 0.85,
+                "detail_scale": 1.00,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
@@ -441,45 +444,45 @@ CASE_PROFILES: Dict[str, Dict[str, Any]] = {
     },
     "night_lowlight": {
         "label": "Night & Low-Light",
-        "note": "Dedicated `denoise_exp` + `deartifact_exp` specialists strip correlated ISP/codec noise while keeping neon bloom signs crisp.",
+        "note": "Native 1x pre-denoise strips high-ISO chroma noise before 1.5x supersampling; Stage-2 locked OFF to keep neon signs crisp.",
         "allow_stage2": False,
         "max_stage2_strength": 0.0,
         "severities": {
             "mild": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.55,
+                "supersample_scale": 1.5,
+                "detail_scale": 0.65,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
             },
             "medium": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.70,
+                "supersample_scale": 1.5,
+                "detail_scale": 0.80,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
             },
             "heavy": {
-                "supersample_scale": 1.0,
-                "detail_scale": 0.85,
+                "supersample_scale": 1.5,
+                "detail_scale": 1.00,
                 "max_detail_scale": 1.0,
                 "skip_preserve": 0.0,
                 "unsharp_amount": 0.0,
                 "steps": 1,
                 "step_mode": "legacy",
-                "pre_denoise_1x": False,
+                "pre_denoise_1x": True,
                 "stage2": False,
                 "s2_strength": 0.0,
                 "s2_lock": 0.85,
@@ -592,8 +595,8 @@ def resolve_simple_controls(
             else:
                 ss_scale = round(min(ss_scale, max_ss), 2)
         pre_denoise = bool(rec["pre_denoise_1x"]) and (ss_scale > 1.01) and (sliders_7[0] >= 0.25)
-        steps = 2 if (pk == "motion_deblur" and sev_k == "heavy") else int(rec["steps"])
-        step_mode = "latent_two_step" if (pk == "motion_deblur" and sev_k == "heavy") else str(rec["step_mode"])
+        steps = int(rec["steps"])
+        step_mode = str(rec["step_mode"])
         skip_preserve = float(rec["skip_preserve"])
         unsharp = float(rec["unsharp_amount"])
         det_ratio = (eff_detail / max(1e-4, max_detail)) if max_detail > 0 else 0.0
@@ -612,26 +615,26 @@ def resolve_simple_controls(
 
     tags: List[str] = []
     if upscale > 1:
-        tags.append(f"{upscale}× Upscale")
+        tags.append(f"{upscale}× Output Upscale")
     elif ss_scale > 1.01:
-        tags.append(f"{ss_scale:.1f}× Supersample")
+        tags.append(f"{ss_scale:.1f}× Internal Supersampling")
     else:
-        tags.append("1× Fast" if fast_mode else "1× Native")
-    tags.append(f"detail={eff_detail:.2f} (cap {max_detail:.2f})")
+        tags.append("1× Fast Preview" if fast_mode else "1× Native Resolution")
+    tags.append(f"Detail {eff_detail:.2f} (safe cap {max_detail:.2f})")
     if pre_denoise:
         tags.append("1× Pre-Denoise")
     if skip_preserve > 1e-4:
-        tags.append(f"skipKeep={skip_preserve:.2f}")
+        tags.append(f"Text Stroke Anchor {skip_preserve:.2f}")
     if unsharp > 1e-4:
-        tags.append(f"unsharp={unsharp:.2f}")
+        tags.append(f"Edge Polish {unsharp:.2f}")
     if steps > 1:
-        tags.append(f"{steps}-step {step_mode}")
+        tags.append(f"{steps}-Pass Refine")
     if use_s2:
-        tags.append(f"Stage-2 s={s2_strength:.2f} (DDIM, skip={s2_skip:.2f}, lock={s2_lock:.2f})")
+        tags.append(f"Generative Refine {s2_strength:.2f}")
     else:
-        tags.append("Stage-2 OFF" if prof["allow_stage2"] else "Stage-2 LOCKED OFF")
+        tags.append("Generative Refine OFF")
 
-    summary_md = f"**Calibrated Profile:** `{' · '.join(tags)}`\n\n*{prof['note']}*"
+    summary_md = f"**Active Settings:** `{' · '.join(tags)}`\n\n*{prof['note']}*"
 
     return {
         "case_key": ck,

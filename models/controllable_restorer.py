@@ -15,7 +15,6 @@ from contextlib import contextmanager
 import gc
 import math
 import os
-import random
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -35,7 +34,6 @@ from .lora_layers import (
     resolve_expert_specs,
     set_generator_lora_state,
     set_lora_fusion,
-    set_lora_multi_expert_norm,
 )
 from .semantic_encoder import SemanticEncoder, load_hf_public_safe
 from .skip_vae import SkipConnectedVAE, _MockTinyVAE
@@ -43,8 +41,6 @@ from .skip_vae import SkipConnectedVAE, _MockTinyVAE
 
 _DEFAULT_SPATIAL_ACTION_MAP: Optional[torch.Tensor] = None
 _SPATIAL_MAP_BY_DEVICE: Dict[str, Optional[torch.Tensor]] = {}
-_DEFAULT_SEM_SPATIAL_GRID: Optional[torch.Tensor] = None
-_SEM_SPATIAL_GRID_BY_DEVICE: Dict[str, Optional[torch.Tensor]] = {}
 
 
 def set_spatial_action_map(
@@ -78,100 +74,6 @@ def clear_spatial_action_map(device: Optional[torch.device] = None) -> None:
             return
     _SPATIAL_MAP_BY_DEVICE.clear()
     _DEFAULT_SPATIAL_ACTION_MAP = None
-
-
-def set_semantic_spatial_grid(
-    sem_grid: Optional[torch.Tensor],
-    device: Optional[torch.device] = None,
-) -> None:
-    """Persist device-scoped 2D DINOv2 patch grid `[B, D_sem, Hp, Wp]` across UNet forward + autograd."""
-    global _DEFAULT_SEM_SPATIAL_GRID
-    key = _resolve_device_key(device=device, tensor=sem_grid)
-    if key is not None:
-        _SEM_SPATIAL_GRID_BY_DEVICE[key] = sem_grid
-    else:
-        _DEFAULT_SEM_SPATIAL_GRID = sem_grid
-
-
-def _get_semantic_spatial_grid(device: Optional[torch.device] = None) -> Optional[torch.Tensor]:
-    if device is not None:
-        key = _resolve_device_key(device=device)
-        if key is not None and key in _SEM_SPATIAL_GRID_BY_DEVICE:
-            return _SEM_SPATIAL_GRID_BY_DEVICE[key]
-    return _DEFAULT_SEM_SPATIAL_GRID
-
-
-def clear_semantic_spatial_grid(device: Optional[torch.device] = None) -> None:
-    """Release device-scoped 2D DINOv2 spatial grid references after backward completes."""
-    global _DEFAULT_SEM_SPATIAL_GRID
-    if device is not None:
-        key = _resolve_device_key(device=device)
-        if key is not None:
-            _SEM_SPATIAL_GRID_BY_DEVICE.pop(key, None)
-            return
-    _SEM_SPATIAL_GRID_BY_DEVICE.clear()
-    _DEFAULT_SEM_SPATIAL_GRID = None
-
-
-@contextmanager
-def _semantic_grid_context(
-    sem_grid: Optional[torch.Tensor],
-    device: Optional[torch.device] = None,
-):
-    global _DEFAULT_SEM_SPATIAL_GRID
-    key = _resolve_device_key(device=device, tensor=sem_grid)
-    if key is not None:
-        had_sem = key in _SEM_SPATIAL_GRID_BY_DEVICE
-        prev_sem = _SEM_SPATIAL_GRID_BY_DEVICE.get(key)
-        _SEM_SPATIAL_GRID_BY_DEVICE[key] = sem_grid
-        try:
-            yield
-        finally:
-            if had_sem:
-                _SEM_SPATIAL_GRID_BY_DEVICE[key] = prev_sem
-            else:
-                _SEM_SPATIAL_GRID_BY_DEVICE.pop(key, None)
-    else:
-        prev_def_sem = _DEFAULT_SEM_SPATIAL_GRID
-        prev_sem_map = dict(_SEM_SPATIAL_GRID_BY_DEVICE)
-        _SEM_SPATIAL_GRID_BY_DEVICE.clear()
-        _DEFAULT_SEM_SPATIAL_GRID = sem_grid
-        try:
-            yield
-        finally:
-            _SEM_SPATIAL_GRID_BY_DEVICE.clear()
-            _SEM_SPATIAL_GRID_BY_DEVICE.update(prev_sem_map)
-            _DEFAULT_SEM_SPATIAL_GRID = prev_def_sem
-
-
-def _canonical_param_name(name: str) -> str:
-    """Strip DDP `module.` and `torch.compile` `._orig_mod.` wrappers so checkpoints stay canonical."""
-    if name.startswith("module."):
-        name = name[len("module.") :]
-    if name.startswith("_orig_mod."):
-        name = name[len("_orig_mod.") :]
-    return name.replace("._orig_mod.", ".")
-
-
-def _safe_reflect_pad(x: torch.Tensor, pad_w: int, pad_h: int) -> torch.Tensor:
-    """Reflect-pad `(0, pad_w, 0, pad_h)` safely even when `pad_h >= h` or `pad_w >= w` on tiny tensors."""
-    if pad_w <= 0 and pad_h <= 0:
-        return x
-    h, w = x.shape[-2], x.shape[-1]
-    if pad_h < h and pad_w < w and h > 1 and w > 1:
-        return F.pad(x, (0, pad_w, 0, pad_h), mode="reflect")
-    cur = x
-    rem_h, rem_w = int(pad_h), int(pad_w)
-    while rem_h > 0 or rem_w > 0:
-        ch, cw = cur.shape[-2], cur.shape[-1]
-        step_h = min(rem_h, max(0, ch - 1))
-        step_w = min(rem_w, max(0, cw - 1))
-        if step_h == 0 and step_w == 0:
-            return F.pad(cur, (0, rem_w, 0, rem_h), mode="replicate")
-        cur = F.pad(cur, (0, step_w, 0, step_h), mode="reflect")
-        rem_h -= step_h
-        rem_w -= step_w
-    return cur
 
 
 @contextmanager
@@ -331,72 +233,8 @@ class _ActionConditionedConvIn(nn.Module):
         return out + delta.to(out.dtype)
 
 
-class _DINOv2SpatialAdapter(nn.Module):
-    """Fuses full 2D `H/14 x W/14` DINOv2 spatial patch features directly into UNet stages.
-
-    Zero-initialized and gated by structural slider activity (`struct_indices`) so tone-only
-    and background `action == 0` pixels remain exact identity while DDP gradients stay allocated.
-    """
-
-    def __init__(
-        self,
-        sem_dim: int,
-        out_channels: int,
-        struct_indices: Sequence[int],
-        hidden_dim: int = 96,
-    ):
-        super().__init__()
-        self.register_buffer("struct_indices", torch.tensor(list(struct_indices), dtype=torch.long), persistent=False)
-        self.sem_norm = nn.GroupNorm(num_groups=1, num_channels=sem_dim, affine=True)
-        mid_dim = max(hidden_dim, min(192, out_channels // 4))
-        proj_out = nn.Conv2d(mid_dim, out_channels, kernel_size=1)
-        nn.init.zeros_(proj_out.weight)
-        nn.init.zeros_(proj_out.bias)
-        self.proj = nn.Sequential(
-            nn.Conv2d(sem_dim, mid_dim, kernel_size=1),
-            nn.SiLU(),
-            proj_out,
-        )
-
-    def forward(
-        self,
-        feat: torch.Tensor,
-        sem_grid: torch.Tensor,
-        action_map: torch.Tensor,
-    ) -> torch.Tensor:
-        target_hw = feat.shape[-2:]
-        s_grid = sem_grid.float()
-        if s_grid.device != feat.device:
-            s_grid = s_grid.to(feat.device)
-        if s_grid.shape[0] != feat.shape[0]:
-            if feat.shape[0] % max(1, s_grid.shape[0]) == 0:
-                s_grid = s_grid.repeat_interleave(feat.shape[0] // s_grid.shape[0], dim=0)
-            else:
-                return feat
-        if s_grid.shape[-2:] != target_hw:
-            s_local = F.interpolate(s_grid, size=target_hw, mode="bilinear", align_corners=False)
-        else:
-            s_local = s_grid
-
-        a_f = action_map.float()
-        if a_f.shape[-2:] != target_hw:
-            a_local = F.interpolate(a_f, size=target_hw, mode="area")
-        else:
-            a_local = a_f
-
-        if self.struct_indices.numel() > 0:
-            s_idx = self.struct_indices.to(a_local.device)
-            struct_act = a_local.index_select(1, s_idx).abs().amax(dim=1, keepdim=True)
-        else:
-            struct_act = a_local.abs().amax(dim=1, keepdim=True)
-        struct_gate = (struct_act / 0.05).clamp(0.0, 1.0)
-
-        delta = self.proj(self.sem_norm(s_local)) * struct_gate
-        return (feat.float() + delta).to(feat.dtype)
-
-
 class _SpatialModulatedUNetStage(nn.Module):
-    """Wraps a UNet block with Spatial Action Modulation + optional 2D DINOv2 Spatial Adapter."""
+    """Wraps a UNet block with strictly 1x1 Spatial Action Modulation."""
 
     def __init__(
         self,
@@ -404,9 +242,6 @@ class _SpatialModulatedUNetStage(nn.Module):
         out_channels: int,
         num_actions: int,
         hidden_dim: int = 64,
-        kernel_size: int = 1,
-        sem_dim: int = 0,
-        struct_indices: Sequence[int] = (),
     ):
         super().__init__()
         self.orig_block = orig_block
@@ -414,23 +249,7 @@ class _SpatialModulatedUNetStage(nn.Module):
             num_actions=num_actions,
             channels=out_channels,
             hidden_dim=hidden_dim,
-            kernel_size=kernel_size,
         )
-        if int(sem_dim) > 0:
-            self.dino_adapter: Optional[_DINOv2SpatialAdapter] = _DINOv2SpatialAdapter(
-                sem_dim=int(sem_dim),
-                out_channels=out_channels,
-                struct_indices=struct_indices,
-                hidden_dim=max(hidden_dim, 96),
-            )
-        else:
-            self.dino_adapter = None
-
-    def adapter_parameters(self) -> List[nn.Parameter]:
-        params = list(self.spatial_mod.parameters())
-        if self.dino_adapter is not None:
-            params.extend(list(self.dino_adapter.parameters()))
-        return params
 
     def __getattr__(self, name: str):
         try:
@@ -450,27 +269,14 @@ class _SpatialModulatedUNetStage(nn.Module):
         if action_map.device != sample.device:
             action_map = action_map.to(sample.device)
         mod_sample = self.spatial_mod(sample, action_map)
-        if self.dino_adapter is not None:
-            sem_grid = _get_semantic_spatial_grid(sample.device)
-            if sem_grid is not None:
-                mod_sample = self.dino_adapter(mod_sample, sem_grid, action_map)
         return (mod_sample,) + out[1:] if isinstance(out, tuple) else mod_sample
 
 
 class PointwiseRadiometricHead(nn.Module):
-    """Strictly `1x1` (zero spatial receptive field!) Smooth-Hermite Rational-Curve Tone & Warmth Adapter."""
+    """Strictly `1x1` (zero spatial receptive field!) Rational-Curve Tone & Warmth Adapter."""
 
-    def __init__(
-        self,
-        num_actions: int,
-        struct_indices: Sequence[int],
-        hidden_dim: int = 32,
-        struct_ramp: float = 0.22,
-        smooth_hermite: bool = True,
-    ):
+    def __init__(self, num_actions: int, struct_indices: Sequence[int], hidden_dim: int = 32):
         super().__init__()
-        self.struct_ramp = max(0.02, float(struct_ramp))
-        self.smooth_hermite = bool(smooth_hermite)
         self.register_buffer("struct_indices", torch.tensor(list(struct_indices), dtype=torch.long), persistent=False)
         tone_in = 9 + num_actions
         tone_out = nn.Conv2d(hidden_dim, 3, kernel_size=1)
@@ -506,8 +312,7 @@ class PointwiseRadiometricHead(nn.Module):
         else:
             struct_act = a_f.abs().amax(dim=1, keepdim=True)
 
-        u = (struct_act / self.struct_ramp).clamp(0.0, 1.0)
-        struct_blend = (u * u * (3.0 - 2.0 * u)) if self.smooth_hermite else u
+        struct_blend = (struct_act / 0.08).clamp(0.0, 1.0)
         base = s_f * (1.0 - struct_blend) + v_f * struct_blend
 
         if abs(fidelity_scale) >= 1e-6:
@@ -637,10 +442,6 @@ class ControllableRestorer(nn.Module):
         super().__init__()
         self.config = config
         set_lora_fusion(bool(getattr(config, "FUSED_LORA", True)))
-        set_lora_multi_expert_norm(
-            bool(getattr(config, "LORA_MULTI_EXPERT_NORM", True)),
-            float(getattr(config, "LORA_MULTI_EXPERT_BETA", 0.35)),
-        )
         backbone_key = config.GENERATOR_BACKBONE.lower()
 
         self.semantic_encoder = SemanticEncoder(config)
@@ -803,14 +604,8 @@ class ControllableRestorer(nn.Module):
         self.register_buffer("neg_prompt_embeds", neg_prompt_embeds.clone(), persistent=False)
 
         self.spatial_mod_params: List[nn.Parameter] = []
-        self._attach_unet_spatial_overlays(
-            config,
-            cross_attn_dim=cross_attn_dim,
-            prompt_seq_len=prompt_seq_len,
-            struct_indices=struct_idx,
-        )
+        self._attach_unet_spatial_overlays(config, cross_attn_dim=cross_attn_dim, prompt_seq_len=prompt_seq_len)
 
-        dino_cross_tokens = int(getattr(config, "DINO_CROSS_TOKENS", 64))
         self.action_overlay = ActionOverlayEncoder(
             num_actions=config.NUM_ACTIONS,
             sem_spatial_dim=self.semantic_encoder.spatial_dim,
@@ -819,31 +614,18 @@ class ControllableRestorer(nn.Module):
             action_hidden_dim=config.ACTION_HIDDEN_DIM,
             prompt_seq_len=prompt_seq_len,
             base_prompt_embeds=base_prompt_embeds,
-            vis_spatial_tokens=dino_cross_tokens,
         )
 
         tone_hidden = int(getattr(config, "TONE_HEAD_HIDDEN_DIM", 32))
-        struct_ramp = float(getattr(config, "RADIOMETRIC_STRUCT_RAMP", 0.22))
-        smooth_hermite = bool(getattr(config, "RADIOMETRIC_SMOOTH_HERMITE", struct_ramp > 0.10))
         self.pixel_refiner = PointwiseRadiometricHead(
             num_actions=config.NUM_ACTIONS,
             struct_indices=struct_idx,
             hidden_dim=tone_hidden,
-            struct_ramp=struct_ramp,
-            smooth_hermite=smooth_hermite,
         )
 
         latent_ch = int(getattr(self.unet.config, "out_channels", 4))
         init_scale = float(getattr(config, "INITIAL_VELOCITY_SCALE", 1.0))
         self.velocity_scale = nn.Parameter(torch.full((1, latent_ch, 1, 1), init_scale))
-        self.residual_latent_pred = bool(getattr(config, "RESIDUAL_LATENT_PRED", True))
-        if bool(getattr(config, "SIGNAL_MATCH_LATENT_INPUT", True)):
-            self.latent_in_log_scale: Optional[nn.Parameter] = nn.Parameter(torch.zeros(1, latent_ch, 1, 1))
-            self.latent_in_bias: Optional[nn.Parameter] = nn.Parameter(torch.zeros(1, latent_ch, 1, 1))
-        else:
-            self.latent_in_log_scale = None
-            self.latent_in_bias = None
-        self.motion_action_idx = deg_names.index("deblur_motion") if "deblur_motion" in deg_names else -1
         self.profile_phases = False
         self.phase_times: Dict[str, float] = {}
         self.phase_counts: Dict[str, int] = {}
@@ -857,18 +639,9 @@ class ControllableRestorer(nn.Module):
         self.phase_counts[name] = self.phase_counts.get(name, 0) + 1
         return t1
 
-    def _attach_unet_spatial_overlays(
-        self,
-        config,
-        cross_attn_dim: int,
-        prompt_seq_len: int = 77,
-        struct_indices: Sequence[int] = (),
-    ):
+    def _attach_unet_spatial_overlays(self, config, cross_attn_dim: int, prompt_seq_len: int = 77):
         num_actions = config.NUM_ACTIONS
         mod_hidden = getattr(config, "SPATIAL_MOD_HIDDEN_DIM", 64)
-        mod_ksize = int(getattr(config, "SPATIAL_MOD_KERNEL_SIZE", 3))
-        use_dino_spatial = bool(getattr(config, "USE_DINO_SPATIAL_ADAPTERS", True))
-        sem_dim = int(self.semantic_encoder.spatial_dim) if use_dino_spatial else 0
 
         in_ch = int(getattr(self.unet.config, "in_channels", 4))
         unet_dev = infer_module_device(self.unet)
@@ -909,56 +682,40 @@ class ControllableRestorer(nn.Module):
             self.unet.conv_in = wrapped_cin
             self.spatial_mod_params.extend(list(wrapped_cin.act_stem.parameters()))
 
-        n_down = len(self.unet.down_blocks)
-        dino_down_targets = {1, 2} if n_down >= 4 else {max(0, n_down - 1)}
-        for idx in range(n_down):
+        for idx in range(len(self.unet.down_blocks)):
             out_ch = probed_channels[f"down_{idx}"]
-            stage_sem_dim = sem_dim if (use_dino_spatial and idx in dino_down_targets) else 0
             wrapped_down = _SpatialModulatedUNetStage(
-                self.unet.down_blocks[idx],
-                out_ch,
-                num_actions,
-                hidden_dim=mod_hidden,
-                kernel_size=mod_ksize,
-                sem_dim=stage_sem_dim,
-                struct_indices=struct_indices,
+                self.unet.down_blocks[idx], out_ch, num_actions, mod_hidden
             ).to(device=unet_dev)
             self.unet.down_blocks[idx] = wrapped_down
-            self.spatial_mod_params.extend(wrapped_down.adapter_parameters())
+            self.spatial_mod_params.extend(list(wrapped_down.spatial_mod.parameters()))
 
         mid_ch = probed_channels["mid"]
         wrapped_mid = _SpatialModulatedUNetStage(
-            self.unet.mid_block,
-            mid_ch,
-            num_actions,
-            hidden_dim=mod_hidden,
-            kernel_size=mod_ksize,
-            sem_dim=sem_dim if use_dino_spatial else 0,
-            struct_indices=struct_indices,
+            self.unet.mid_block, mid_ch, num_actions, mod_hidden
         ).to(device=unet_dev)
         self.unet.mid_block = wrapped_mid
-        self.spatial_mod_params.extend(wrapped_mid.adapter_parameters())
+        self.spatial_mod_params.extend(list(wrapped_mid.spatial_mod.parameters()))
 
         for idx in range(len(self.unet.up_blocks)):
             out_ch = probed_channels[f"up_{idx}"]
             wrapped_up = _SpatialModulatedUNetStage(
-                self.unet.up_blocks[idx],
-                out_ch,
-                num_actions,
-                hidden_dim=mod_hidden,
-                kernel_size=mod_ksize,
+                self.unet.up_blocks[idx], out_ch, num_actions, mod_hidden
             ).to(device=unet_dev)
             self.unet.up_blocks[idx] = wrapped_up
-            self.spatial_mod_params.extend(wrapped_up.adapter_parameters())
+            self.spatial_mod_params.extend(list(wrapped_up.spatial_mod.parameters()))
 
     @torch.no_grad()
-    def cast_frozen_base_to_half(
-        self,
-        include_vae: bool = True,
-        dtype: torch.dtype = torch.float16,
-        include_semantic: bool = False,
-    ) -> int:
-        """Store FROZEN SD-Turbo UNet (+ VAE, + DINOv2 on BF16) weights in BF16/FP16 (CUDA + AMP only)."""
+    def cast_frozen_base_to_half(self, include_vae: bool = True) -> int:
+        """Store FROZEN SD-Turbo UNet (+ VAE) Conv2d/Linear weights in FP16 (CUDA + AMP only).
+
+        Under `torch.autocast(fp16)` these weights are cast to FP16 on every op anyway (autocast only
+        caches casts for leaf tensors that require grad, so frozen weights are re-cast each call and
+        again during gradient-checkpoint recompute). Storing them in FP16 is numerically identical
+        under autocast, halves their VRAM (~1.8 GB) and removes that per-op cast traffic.
+        Trainable adapters stay FP32 (master weights); norms / DINOv2 / buffers stay FP32.
+        Requires every CUDA forward to run inside autocast (true for train / inference paths).
+        """
         groups = self.get_stage_parameter_groups()
         trainable_ids = {id(p) for g in groups.values() for p in g}
         roots = [self.unet] + ([self.skip_vae.vae] if include_vae else [])
@@ -967,66 +724,32 @@ class ControllableRestorer(nn.Module):
             for mod in root.modules():
                 if isinstance(mod, (nn.Conv2d, nn.Linear)):
                     for p in mod.parameters(recurse=False):
-                        if id(p) not in trainable_ids and p.is_floating_point() and p.dtype != dtype:
-                            p.data = p.data.to(dtype=dtype)
+                        if id(p) not in trainable_ids and p.is_floating_point() and p.dtype == torch.float32:
+                            p.data = p.data.half()
                             n_cast += p.numel()
-        if include_semantic and hasattr(self, "semantic_encoder"):
-            n_cast += self.semantic_encoder.cast_backbone_dtype(dtype)
         return n_cast
 
     def apply_channels_last(self) -> None:
-        """Convert UNet 4D weights to NHWC (leaves SkipVAE in contiguous NCHW where GroupNorm is 22-50% faster)."""
+        """Convert UNet + VAE 4D weights to NHWC so cuDNN picks channels-last FP16 tensor-core kernels."""
         self.unet.to(memory_format=torch.channels_last)
+        self.skip_vae.to(memory_format=torch.channels_last)
 
     def optimize_for_cuda(self, config=None) -> str:
-        """Apply accelerator speed-ups (BF16/FP16 frozen base on CUDA & XLA TPU + optional NHWC)."""
+        """Apply the configured CUDA speed-ups (FP16 frozen base, optional channels-last). Returns a log tag."""
         cfg = config if config is not None else self.config
         dev = next(self.parameters()).device
-        if dev.type == "xla":
-            tags = []
-            if bool(getattr(cfg, "USE_AMP", True)) and bool(getattr(cfg, "FP16_FROZEN_BASE", True)):
-                n = self.cast_frozen_base_to_half(
-                    include_vae=True,
-                    dtype=torch.bfloat16,
-                    include_semantic=True,
-                )
-                tags.append(f"tpu_bf16_frozen_base={n / 1e6:.0f}M")
-            return ", ".join(tags) if tags else "xla_default"
         if dev.type != "cuda":
             return "cpu (no-op)"
-        cc_major = 0
-        try:
-            cc_major, _ = torch.cuda.get_device_capability(dev)
-        except Exception:
-            pass
-        raw_amp = str(getattr(cfg, "AMP_DTYPE", "auto") or "auto").strip().lower()
-        use_bf16 = (
-            raw_amp in ("bf16", "bfloat16")
-            or (raw_amp == "auto" and cc_major >= 8 and torch.cuda.is_bf16_supported())
-        )
-        amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
         tags = []
         if bool(getattr(cfg, "USE_AMP", True)) and bool(getattr(cfg, "FP16_FROZEN_BASE", True)):
-            n = self.cast_frozen_base_to_half(
-                include_vae=True,
-                dtype=amp_dtype,
-                include_semantic=use_bf16,
-            )
-            tag_name = "bf16_frozen_base" if use_bf16 else "fp16_frozen_base"
-            tags.append(f"{tag_name}={n / 1e6:.0f}M")
-        raw_cl = getattr(cfg, "CHANNELS_LAST", "auto")
-        use_cl = (cc_major >= 8) if str(raw_cl).strip().lower() == "auto" else bool(raw_cl)
-        if use_cl:
+            n = self.cast_frozen_base_to_half(include_vae=True)
+            tags.append(f"fp16_frozen_base={n / 1e6:.0f}M")
+        if bool(getattr(cfg, "CHANNELS_LAST", False)):
             self.apply_channels_last()
             tags.append("channels_last")
         return ", ".join(tags) if tags else "none"
 
     def get_stage_parameter_groups(self) -> Dict[str, List[nn.Parameter]]:
-        extra_lat_params: List[nn.Parameter] = []
-        if self.latent_in_log_scale is not None:
-            extra_lat_params.append(self.latent_in_log_scale)
-        if self.latent_in_bias is not None:
-            extra_lat_params.append(self.latent_in_bias)
         pixel_params = (
             list(self.unet_pix_lora_params)
             + list(self.skip_vae.vae_pix_lora_params)
@@ -1037,7 +760,6 @@ class ControllableRestorer(nn.Module):
             + list(self.spatial_mod_params)
             + list(self.pixel_refiner.pixel_stage_parameters())
             + [self.velocity_scale]
-            + extra_lat_params
         )
         semantic_params = list(self.unet_sem_lora_params) + list(self.skip_vae.vae_sem_lora_params)
         return {
@@ -1070,22 +792,23 @@ class ControllableRestorer(nn.Module):
         out: Dict[str, torch.Tensor] = {}
         for name, param in self.named_parameters():
             if id(param) in keep_ids:
-                out[_canonical_param_name(name)] = param.detach().cpu()
+                out[name] = param.detach().cpu()
         return out
 
     def load_trainable_state_dict(self, state_dict: Dict[str, torch.Tensor], strict: bool = False):
-        norm_state = {_canonical_param_name(k): v for k, v in state_dict.items()}
+        if any(k.startswith("module.") for k in state_dict.keys()):
+            state_dict = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
 
         groups = self.get_stage_parameter_groups()
         trainable_ids = {id(p) for group in groups.values() for p in group}
-        param_map = {_canonical_param_name(k): v for k, v in self.named_parameters()}
-        buffer_map = {_canonical_param_name(k): v for k, v in self.named_buffers()}
+        param_map = dict(self.named_parameters())
+        buffer_map = dict(self.named_buffers())
 
         loaded_keys = set()
         unexpected: List[str] = []
 
         with torch.no_grad():
-            for name, tensor in norm_state.items():
+            for name, tensor in state_dict.items():
                 if name in param_map:
                     dst = param_map[name]
                     if tuple(dst.shape) != tuple(tensor.shape):
@@ -1118,7 +841,6 @@ class ControllableRestorer(nn.Module):
     def clear_runtime_contexts() -> None:
         clear_generator_lora_state()
         clear_spatial_action_map()
-        clear_semantic_spatial_grid()
 
     def _compute_inference_detail_scale(self, action_map: torch.Tensor, detail_scale: float) -> float:
         if abs(detail_scale) < 1e-6 or self.detail_action_indices.numel() == 0:
@@ -1132,19 +854,11 @@ class ControllableRestorer(nn.Module):
         num_sched = int(self.alphas_cumprod.numel())
         raw = getattr(self.config, "RESTORATION_TIMESTEPS", None)
         if raw is None:
-            raw = (int(getattr(self.config, "RESTORATION_TIMESTEP", 249)),)
+            raw = (int(getattr(self.config, "RESTORATION_TIMESTEP", 499)),)
         elif isinstance(raw, int):
             raw = (raw,)
         steps = tuple(max(1, min(num_sched - 1, int(t))) for t in raw)
-        return steps if steps else (min(249, num_sched - 1),)
-
-    def _get_motion_two_step_timesteps(self) -> Tuple[int, ...]:
-        num_sched = int(self.alphas_cumprod.numel())
-        raw = getattr(self.config, "MOTION_TWO_STEP_TIMESTEPS", (499, 249))
-        if isinstance(raw, int):
-            raw = (raw,)
-        steps = tuple(max(1, min(num_sched - 1, int(t))) for t in (raw or ()))
-        return steps if len(steps) >= 2 else self._get_restoration_timesteps()
+        return steps if steps else (min(499, num_sched - 1),)
 
     def _predict_clean_latent(
         self,
@@ -1154,9 +868,8 @@ class ControllableRestorer(nn.Module):
         fidelity_scale: float,
         detail_scale: float,
         timestep_val: int,
-        sem_grid: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Signal-matched residual 1-step DDPMScheduler clean-latent predictor (`t=249` default)."""
+        """Exact 1-step DDPMScheduler pred_original_sample (pix2pix-turbo / S3Diff / OSEDiff)."""
         bsz = z_t.shape[0]
         num_sched = int(self.alphas_cumprod.numel())
         t_val = max(1, min(num_sched - 1, int(timestep_val)))
@@ -1171,23 +884,9 @@ class ControllableRestorer(nn.Module):
         sqrt_alpha_bar = torch.sqrt(alpha_bar.clamp(min=1e-6))
         sqrt_one_minus = torch.sqrt((1.0 - alpha_bar).clamp(min=0.0))
 
-        lat_hw = z_t.shape[-2:]
-        a_lat = (
-            F.interpolate(action_map.float().abs(), size=lat_hw, mode="area")
-            if action_map.shape[-2:] != lat_hw
-            else action_map.float().abs()
-        )
-        act_env = (a_lat.amax(dim=1, keepdim=True) / 0.05).clamp(0.0, 1.0)
-
-        z_base = z_t.float()
-        if self.latent_in_log_scale is not None and self.latent_in_bias is not None:
-            in_scale = torch.exp(self.latent_in_log_scale.clamp(-0.5, 0.5))
-            z_scaled = z_base * (1.0 + act_env * (in_scale - 1.0)) + act_env * self.latent_in_bias
-        else:
-            z_scaled = z_base
-
+        # Feed unit-variance latent `z_t` directly into UNet (matches SD-Turbo / S3Diff / pix2pix-turbo!)
         unet_dtype = infer_module_dtype(self.unet, fallback=z_t.dtype)
-        z_in = z_scaled.to(unet_dtype)
+        z_in = z_t.to(unet_dtype)
         if self.training and torch.is_grad_enabled() and not z_in.requires_grad:
             z_in = z_in.detach().requires_grad_(True)
 
@@ -1196,27 +895,21 @@ class ControllableRestorer(nn.Module):
             lambda_sem=detail_scale,
             device=z_in.device,
             spatial_action_map=action_map,
-        ), _spatial_action_context(action_map, device=z_in.device), _semantic_grid_context(
-            sem_grid, device=z_in.device
         ):
-            raw_pred = self.unet(
-                z_in,
-                t_unet,
-                encoder_hidden_states=cross_tokens.to(unet_dtype),
-            ).sample.float()
+            with _spatial_action_context(action_map, device=z_in.device):
+                raw_pred = self.unet(
+                    z_in,
+                    t_unet,
+                    encoder_hidden_states=cross_tokens.to(unet_dtype),
+                ).sample.float()
 
         if self.prediction_type == "v_prediction":
-            hat_z_ddpm = sqrt_alpha_bar * z_base - sqrt_one_minus * (self.velocity_scale * raw_pred)
-        elif self.prediction_type == "sample":
-            hat_z_ddpm = z_base + self.velocity_scale * (raw_pred - z_base)
-        else:
-            eps_pred = self.velocity_scale * raw_pred
-            hat_z_ddpm = (z_base - sqrt_one_minus * eps_pred) / sqrt_alpha_bar
+            return sqrt_alpha_bar * z_t.float() - sqrt_one_minus * (self.velocity_scale * raw_pred)
+        if self.prediction_type == "sample":
+            return z_t.float() + self.velocity_scale * (raw_pred - z_t.float())
 
-        if self.residual_latent_pred:
-            # Exact zero latent drift outside active mask regions BEFORE VAE decoding
-            return z_base + act_env * (hat_z_ddpm - z_base)
-        return hat_z_ddpm
+        eps_pred = self.velocity_scale * raw_pred
+        return (z_t.float() - sqrt_one_minus * eps_pred) / sqrt_alpha_bar
 
     def compute_target_anchored_csd_loss(
         self,
@@ -1259,13 +952,12 @@ class ControllableRestorer(nn.Module):
 
             with generator_lora_context(
                 lambda_pix=0.0, lambda_sem=0.0, device=dev, spatial_action_map=None
-            ), _spatial_action_context(None, device=dev), _semantic_grid_context(None, device=dev):
-                z_stu_cast = z_t_stu.to(unet_dtype)
-                z_gt_cast = z_t_gt.to(unet_dtype)
-                raw_stu_pos = self.unet(z_stu_cast, t_csd, encoder_hidden_states=pos_emb).sample.float()
-                raw_stu_neg = self.unet(z_stu_cast, t_csd, encoder_hidden_states=neg_emb).sample.float()
-                raw_gt_pos = self.unet(z_gt_cast, t_csd, encoder_hidden_states=pos_emb).sample.float()
-                raw_gt_neg = self.unet(z_gt_cast, t_csd, encoder_hidden_states=neg_emb).sample.float()
+            ), _spatial_action_context(None, device=dev):
+                cat_z = torch.cat([z_t_stu, z_t_stu, z_t_gt, z_t_gt], dim=0).to(unet_dtype)
+                cat_t = torch.cat([t_csd, t_csd, t_csd, t_csd], dim=0)
+                cat_emb = torch.cat([pos_emb, neg_emb, pos_emb, neg_emb], dim=0)
+                raw_all = self.unet(cat_z, cat_t, encoder_hidden_states=cat_emb).sample.float()
+                raw_stu_pos, raw_stu_neg, raw_gt_pos, raw_gt_neg = raw_all.chunk(4, dim=0)
 
             eps_stu_pos = _to_eps(raw_stu_pos, z_t_stu)
             eps_stu_neg = _to_eps(raw_stu_neg, z_t_stu)
@@ -1314,10 +1006,7 @@ class ControllableRestorer(nn.Module):
         action_map = self.action_overlay.ensure_spatial_map(action_input, h, w)
 
         sem_out = self.semantic_encoder(src_01)
-        sem_grid = sem_out["grid"]
-        cross_tokens = self.action_overlay(
-            action_map, sem_out["tokens"], sem_out["global"], sem_grid=sem_grid
-        )
+        cross_tokens = self.action_overlay(action_map, sem_out["tokens"], sem_out["global"])
         tq = self._ptime("sem", tq, src_01)
 
         with torch.no_grad(), generator_lora_context(
@@ -1333,22 +1022,10 @@ class ControllableRestorer(nn.Module):
             spatial_action_map=action_map,
         )
         set_spatial_action_map(action_map, device=src_01.device)
-        set_semantic_spatial_grid(sem_grid, device=src_01.device)
 
         z_src, enc_skips = self.skip_vae.encode_with_skips(src_01)
         tq = self._ptime("vae_enc", tq, src_01)
         t_list = self._get_restoration_timesteps()
-        two_step_prob = float(getattr(self.config, "TRAIN_MOTION_TWO_STEP_PROB", 0.0) or 0.0)
-        if (
-            len(t_list) == 1
-            and two_step_prob > 0.0
-            and self.training
-            and src_01.device.type != "xla"
-            and self.motion_action_idx >= 0
-            and random.random() < two_step_prob
-            and float(action_map[:, self.motion_action_idx].abs().max().item()) >= 0.45
-        ):
-            t_list = self._get_motion_two_step_timesteps()
 
         if len(t_list) >= 2:
             pix_trainable = torch.is_grad_enabled() and any(
@@ -1360,9 +1037,8 @@ class ControllableRestorer(nn.Module):
                     cross_tokens=cross_tokens,
                     action_map=action_map,
                     fidelity_scale=fidelity_scale,
-                    detail_scale=detail_scale,
+                    detail_scale=0.0,
                     timestep_val=t_list[0],
-                    sem_grid=sem_grid,
                 )
             else:
                 with torch.no_grad():
@@ -1373,7 +1049,6 @@ class ControllableRestorer(nn.Module):
                         fidelity_scale=fidelity_scale,
                         detail_scale=0.0,
                         timestep_val=t_list[0],
-                        sem_grid=sem_grid,
                     )
             hat_z_0 = self._predict_clean_latent(
                 z_t=hat_z_1,
@@ -1382,7 +1057,6 @@ class ControllableRestorer(nn.Module):
                 fidelity_scale=fidelity_scale,
                 detail_scale=detail_scale,
                 timestep_val=t_list[-1],
-                sem_grid=sem_grid,
             )
         else:
             hat_z_0 = self._predict_clean_latent(
@@ -1392,15 +1066,13 @@ class ControllableRestorer(nn.Module):
                 fidelity_scale=fidelity_scale,
                 detail_scale=detail_scale,
                 timestep_val=t_list[0],
-                sem_grid=sem_grid,
             )
             hat_z_1 = hat_z_0
         tq = self._ptime("unet", tq, src_01)
 
         vae_rgb = self.skip_vae.decode_with_skips(
-            hat_z_0, enc_skips, action_map, detail_scale=detail_scale, release_skips=True
+            hat_z_0, enc_skips, action_map, detail_scale=detail_scale
         )
-        del enc_skips
         toned_rgb = self.pixel_refiner(
             src_01=src_01,
             vae_rgb_01=vae_rgb,
@@ -1485,17 +1157,16 @@ class ControllableRestorer(nn.Module):
         sem_global = (1.0 - w) * loc_global + w * g_vec
 
         if global_sem_tokens is not None and "grid" in sem_out:
-            g_side = max(1, int(math.isqrt(int(global_sem_tokens.shape[1]))))
-            tile_tok = (
-                F.adaptive_avg_pool2d(sem_out["grid"].float(), (g_side, g_side))
+            tile_tok16 = (
+                F.adaptive_avg_pool2d(sem_out["grid"].float(), (4, 4))
                 .flatten(2)
                 .transpose(1, 2)
             )
-            g_tok = global_sem_tokens.to(device=tile_tok.device, dtype=torch.float32)
-            if g_tok.shape[0] != tile_tok.shape[0] and tile_tok.shape[0] % g_tok.shape[0] == 0:
-                g_tok = g_tok.repeat(tile_tok.shape[0] // g_tok.shape[0], 1, 1)
+            g_tok = global_sem_tokens.to(device=tile_tok16.device, dtype=torch.float32)
+            if g_tok.shape[0] != tile_tok16.shape[0] and tile_tok16.shape[0] % g_tok.shape[0] == 0:
+                g_tok = g_tok.repeat(tile_tok16.shape[0] // g_tok.shape[0], 1, 1)
             tok_w = 0.50 * w
-            sem_tokens = (1.0 - tok_w) * tile_tok + tok_w * g_tok
+            sem_tokens = (1.0 - tok_w) * tile_tok16 + tok_w * g_tok
         else:
             sem_tokens = sem_out["tokens"]
         return sem_tokens, sem_global
@@ -1518,7 +1189,7 @@ class ControllableRestorer(nn.Module):
         _, _, h, w = src_01.shape
         action_map = self.action_overlay.ensure_spatial_map(action_input, h, w)
 
-        if action_map.device.type != "xla" and float(action_map.abs().max().item()) <= 1e-5:
+        if float(action_map.abs().max().item()) <= 1e-5:
             if return_trajectory:
                 return src_01.clone(), [src_01.clone() for _ in range(max(1, int(steps)) + 1)]
             return src_01.clone()
@@ -1526,114 +1197,31 @@ class ControllableRestorer(nn.Module):
         eff_detail = self._compute_inference_detail_scale(action_map, detail_scale)
         t_list = self._get_restoration_timesteps()
 
-        pad_mult = max(8, int(getattr(self.config, "PAD_MULTIPLE", 64)))
-        pad_h = (pad_mult - h % pad_mult) % pad_mult
-        pad_w = (pad_mult - w % pad_mult) % pad_mult
+        pad_h = (8 - h % 8) % 8
+        pad_w = (8 - w % 8) % 8
         steps = max(1, int(steps))
         mode = str(step_mode or "legacy").strip().lower()
         skip_keep = float(skip_preserve or 0.0)
         trajectory: List[torch.Tensor] = [src_01.clone()] if return_trajectory else []
 
-        # Dedicated 2-step `499 -> 249` latent motion unroll inside a single VAE encode/decode!
-        if steps == 2 and mode == "latent_two_step" and len(t_list) == 1:
-            t_two = self._get_motion_two_step_timesteps()
-            if pad_h > 0 or pad_w > 0:
-                cur_padded = _safe_reflect_pad(src_01, pad_w, pad_h)
-                act_padded = F.pad(action_map, (0, pad_w, 0, pad_h), mode="replicate")
-            else:
-                cur_padded = src_01
-                act_padded = action_map
-
-            sem_out = self.semantic_encoder(cur_padded)
-            sem_grid = sem_out["grid"]
-            sem_tokens, sem_global = self._blend_tile_semantics(
-                sem_out, global_sem_vec, global_sem_tokens, global_sem_blend
-            )
-            use_grid = None if (global_sem_tokens is not None and global_sem_blend > 1e-4) else sem_grid
-            cross_tokens = self.action_overlay(act_padded, sem_tokens, sem_global, sem_grid=use_grid)
-            del sem_out
-
-            with generator_lora_context(
-                lambda_pix=fidelity_scale,
-                lambda_sem=0.0,
-                device=cur_padded.device,
-                spatial_action_map=act_padded,
-            ):
-                z_cur, enc_skips = self.skip_vae.encode_with_skips(cur_padded)
-                z_mid = self._predict_clean_latent(
-                    z_t=z_cur,
-                    cross_tokens=cross_tokens,
-                    action_map=act_padded,
-                    fidelity_scale=fidelity_scale,
-                    detail_scale=0.0,
-                    timestep_val=t_two[0],
-                    sem_grid=sem_grid,
-                )
-            if return_trajectory:
-                with generator_lora_context(
-                    lambda_pix=fidelity_scale,
-                    lambda_sem=0.0,
-                    device=cur_padded.device,
-                    spatial_action_map=act_padded,
-                ):
-                    mid_vae = self.skip_vae.decode_with_skips(
-                        z_mid, enc_skips, act_padded, detail_scale=0.0, release_skips=False, skip_preserve=skip_keep
-                    )[:, :, :h, :w]
-                mid_toned = self.pixel_refiner(src_01, mid_vae, action_map, fidelity_scale=fidelity_scale)
-                trajectory.append(self._apply_zero_action_lock(src_01, mid_toned, action_map))
-
-            with generator_lora_context(
-                lambda_pix=fidelity_scale,
-                lambda_sem=eff_detail,
-                device=cur_padded.device,
-                spatial_action_map=act_padded,
-            ):
-                z_fin = self._predict_clean_latent(
-                    z_t=z_mid,
-                    cross_tokens=cross_tokens,
-                    action_map=act_padded,
-                    fidelity_scale=fidelity_scale,
-                    detail_scale=eff_detail,
-                    timestep_val=t_two[-1],
-                    sem_grid=sem_grid,
-                )
-                vae_rgb = self.skip_vae.decode_with_skips(
-                    z_fin, enc_skips, act_padded, detail_scale=eff_detail, release_skips=True, skip_preserve=skip_keep
-                )[:, :, :h, :w]
-            del z_cur, z_mid, z_fin, enc_skips, cross_tokens, sem_grid
-            toned_rgb = self.pixel_refiner(src_01, vae_rgb, action_map, fidelity_scale=fidelity_scale)
-            cur_rgb = self._apply_zero_action_lock(src_01, toned_rgb, action_map)
-            if return_trajectory:
-                trajectory.append(cur_rgb)
-                return cur_rgb, trajectory
-            return cur_rgb
-
         # Branch A: Single-VAE Latent Multi-Step (`latent_fractional` or `latent_damped`)
         if steps > 1 and mode in ("latent_fractional", "latent_damped"):
             if pad_h > 0 or pad_w > 0:
-                cur_padded = _safe_reflect_pad(src_01, pad_w, pad_h)
+                cur_padded = F.pad(src_01, (0, pad_w, 0, pad_h), mode="reflect")
                 act_padded = F.pad(action_map, (0, pad_w, 0, pad_h), mode="replicate")
             else:
                 cur_padded = src_01
                 act_padded = action_map
 
             sem_out = self.semantic_encoder(cur_padded)
-            sem_grid = sem_out["grid"]
             sem_tokens, sem_global = self._blend_tile_semantics(
                 sem_out, global_sem_vec, global_sem_tokens, global_sem_blend
             )
             step_act = (act_padded / float(steps)) if mode == "latent_fractional" else act_padded
-            use_grid = None if (global_sem_tokens is not None and global_sem_blend > 1e-4) else sem_grid
-            cross_tokens = self.action_overlay(step_act, sem_tokens, sem_global, sem_grid=use_grid)
+            cross_tokens = self.action_overlay(step_act, sem_tokens, sem_global)
             del sem_out
 
-            with generator_lora_context(
-                lambda_pix=fidelity_scale,
-                lambda_sem=0.0,
-                device=cur_padded.device,
-                spatial_action_map=act_padded,
-            ):
-                z_cur, enc_skips = self.skip_vae.encode_with_skips(cur_padded)
+            z_cur, enc_skips = self.skip_vae.encode_with_skips(cur_padded)
             eta = 1.0 / float(steps)
 
             for s_idx in range(steps):
@@ -1654,7 +1242,6 @@ class ControllableRestorer(nn.Module):
                             fidelity_scale=fidelity_scale,
                             detail_scale=d_s,
                             timestep_val=t_val,
-                            sem_grid=sem_grid,
                         )
                 if mode == "latent_damped":
                     z_cur = z_cur + eta * (z_pred - z_cur)
@@ -1699,7 +1286,7 @@ class ControllableRestorer(nn.Module):
                     skip_preserve=skip_keep,
                 )[:, :, :h, :w]
 
-            del z_cur, enc_skips, cross_tokens, sem_grid
+            del z_cur, enc_skips, cross_tokens
             toned_rgb = self.pixel_refiner(
                 src_01=src_01,
                 vae_rgb_01=vae_rgb,
@@ -1725,19 +1312,17 @@ class ControllableRestorer(nn.Module):
                 act_step = action_map * rem_scale if rem_scale < 1.0 else action_map
 
             if pad_h > 0 or pad_w > 0:
-                cur_padded = _safe_reflect_pad(cur_rgb, pad_w, pad_h)
+                cur_padded = F.pad(cur_rgb, (0, pad_w, 0, pad_h), mode="reflect")
                 act_padded = F.pad(act_step, (0, pad_w, 0, pad_h), mode="replicate")
             else:
                 cur_padded = cur_rgb
                 act_padded = act_step
 
             sem_out = self.semantic_encoder(cur_padded)
-            sem_grid = sem_out["grid"]
             sem_tokens, sem_global = self._blend_tile_semantics(
                 sem_out, global_sem_vec, global_sem_tokens, global_sem_blend
             )
-            use_grid = None if (global_sem_tokens is not None and global_sem_blend > 1e-4) else sem_grid
-            cross_tokens = self.action_overlay(act_padded, sem_tokens, sem_global, sem_grid=use_grid)
+            cross_tokens = self.action_overlay(act_padded, sem_tokens, sem_global)
             del sem_out
 
             if mode == "rgb_progressive" and steps > 1:
@@ -1762,7 +1347,6 @@ class ControllableRestorer(nn.Module):
                         fidelity_scale=fidelity_scale,
                         detail_scale=d_s,
                         timestep_val=t_val,
-                        sem_grid=sem_grid,
                     )
                 vae_rgb = self.skip_vae.decode_with_skips(
                     z_cur,
@@ -1773,7 +1357,7 @@ class ControllableRestorer(nn.Module):
                     skip_preserve=step_skip,
                 )[:, :, :h, :w]
 
-            del z_cur, enc_skips, cross_tokens, sem_grid
+            del z_cur, enc_skips, cross_tokens
             toned_rgb = self.pixel_refiner(
                 src_01=cur_rgb,
                 vae_rgb_01=vae_rgb,
@@ -1828,7 +1412,7 @@ class ControllableRestorer(nn.Module):
             tile_overlap = int(tile_overlap)
 
         _, _, h, w = src_01.shape
-        if action_input.device.type != "xla" and float(action_input.abs().max().item()) <= 1e-5:
+        if float(action_input.abs().max().item()) <= 1e-5:
             if return_trajectory:
                 return src_01.clone(), [src_01.clone() for _ in range(steps + 1)]
             return src_01.clone()
@@ -1880,13 +1464,12 @@ class ControllableRestorer(nn.Module):
             else None
         )
 
-        vis_side = max(4, int(math.isqrt(int(self.action_overlay.vis_spatial_count))))
         for y0 in y_starts:
             y1 = y0 + tile_h
             ys = torch.linspace(
                 (y0 + 0.5) / float(h) * 2.0 - 1.0,
                 (y1 - 0.5) / float(h) * 2.0 - 1.0,
-                vis_side,
+                4,
                 device=src_01.device,
                 dtype=torch.float32,
             )
@@ -1898,7 +1481,7 @@ class ControllableRestorer(nn.Module):
                 xs = torch.linspace(
                     (x0 + 0.5) / float(w) * 2.0 - 1.0,
                     (x1 - 0.5) / float(w) * 2.0 - 1.0,
-                    vis_side,
+                    4,
                     device=src_01.device,
                     dtype=torch.float32,
                 )

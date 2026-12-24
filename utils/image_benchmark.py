@@ -1,4 +1,4 @@
-"""Single-Image Benchmark Suite: Raw 'As-Is' Sweep + Controlled Synthetic Artifact Stress Test (V4).
+"""Single-Image Benchmark Suite: Raw 'As-Is' Sweep + Controlled Synthetic Artifact Stress Test.
 
 Evaluates all 6 orthogonal controls:
 - 4 objective [0, 1] restoration sliders (`denoise`, `deartifact`, `deblur_motion`, `sharpen_focus`)

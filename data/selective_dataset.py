@@ -1,4 +1,4 @@
-"""Artifact-First, Dataset-Balanced Selective Restoration & Real-World SR Dataset (V7).
+"""Artifact-First, Dataset-Balanced Selective Restoration & Real-World SR Dataset.
 
 Key design principles:
 1. Streamlined 7-control orthogonal schema:
@@ -71,13 +71,6 @@ class DegradationParams:
     # Signed tone/WB signs
     exposure_sign: float = 1.0       # -1.0 (dark) or +1.0 (bright)
     warmth_sign: float = 1.0         # -1.0 (cool blue) or +1.0 (warm amber)
-    # V8 Data Pipeline V2 extensions: 2nd-order LR-before-upsample, shift-invariant true codec & shot noise
-    jpeg_shift_y: int = 0
-    jpeg_shift_x: int = 0
-    use_webp: bool = False
-    lr_pre_upsample: bool = False
-    shot_noise: bool = False
-    downscale_factor: float = 1.0
     _noise_cache: Optional[np.ndarray] = field(default=None, repr=False)
     _haze_depth_cache: Optional[np.ndarray] = field(default=None, repr=False)
     _motion_mask_cache: Optional[np.ndarray] = field(default=None, repr=False)
@@ -219,13 +212,7 @@ class SelectiveDegradationPipeline:
         idx = int(rng.choice(self.num_types, p=probs))
         return self.degradation_types[idx]
 
-    def sample_params(
-        self,
-        height: int,
-        width: int,
-        rng: np.random.Generator = None,
-        downscale_factor: float = 1.0,
-    ) -> DegradationParams:
+    def sample_params(self, height: int, width: int, rng: np.random.Generator = None) -> DegradationParams:
         """Sample all stochastic physical realizations upfront, independent of severity."""
         rng = rng or np.random.default_rng()
         min_angle, max_angle = self.config.MOTION_BLUR_ANGLE_RANGE
@@ -234,12 +221,6 @@ class SelectiveDegradationPipeline:
         min_lvl, max_lvl = self.config.BANDING_LEVELS_RANGE
         sr_s_lo, sr_s_hi = getattr(self.config, "SR_DOWNSAMPLE_SCALE_RANGE", (0.25, 0.65))
         sr_b_lo, sr_b_hi = getattr(self.config, "SR_BLUR_SIGMA_RANGE", (0.4, 2.2))
-
-        # Scale-coupled SR floor prevents 2x downscale * 4x SR = 8x Shannon-limit crushing on tiny glyphs
-        s_down = max(1.0, float(downscale_factor))
-        couple_exp = float(getattr(self.config, "SR_SCALE_COUPLE_EXP", 0.65))
-        eff_sr_lo = min(0.50, float(sr_s_lo) * (s_down ** couple_exp)) if s_down > 1.01 else float(sr_s_lo)
-        eff_sr_hi = max(eff_sr_lo + 0.08, float(sr_s_hi))
 
         air_base = float(rng.uniform(195.0, 238.0))
         air_col = (
@@ -257,18 +238,11 @@ class SelectiveDegradationPipeline:
         m_angle_delta = float(rng.uniform(-28.0, 28.0))
         m_bg_ratio = 0.0 if rng.random() < 0.35 else float(rng.uniform(0.05, 0.24))
 
-        # Endpoint minimum JPEG quality (at sev=1.0); continuous severity maps [95 -> jpeg_quality]
-        q_endpoint_hi = max(min_q + 1, min(30, int(max_q)))
-        lvl_endpoint_hi = max(min_lvl + 1, min(18, int(max_lvl)))
-        webp_p = float(np.clip(getattr(self.config, "WEBP_CODEC_PROB", 0.25), 0.0, 1.0))
-        lr_pre_p = float(np.clip(getattr(self.config, "LR_PRE_UPSAMPLE_PROB", 0.50), 0.0, 1.0))
-        shot_p = float(np.clip(getattr(self.config, "SHOT_NOISE_PROB", 0.50), 0.0, 1.0))
-
         return DegradationParams(
             height=height,
             width=width,
             noise_seed=int(rng.integers(0, 2**31 - 1)),
-            noise_mode=int(rng.choice([0, 1, 2], p=[0.40, 0.35, 0.25])),
+            noise_mode=int(rng.choice([0, 1, 2], p=[0.45, 0.30, 0.25])),
             heteroscedastic_noise=bool(rng.random() < 0.45),
             motion_angle=float(rng.uniform(min_angle, max_angle)),
             motion_curve_bend=float(rng.uniform(-max_bend, max_bend)),
@@ -285,21 +259,15 @@ class SelectiveDegradationPipeline:
             sr_blur_aniso=float(rng.uniform(0.55, 1.0)),
             sr_down_interp=int(rng.choice([0, 1, 2], p=[0.45, 0.30, 0.25])),
             sr_up_interp=int(rng.choice([0, 1], p=[0.65, 0.35])),
-            sr_scale_factor=float(rng.uniform(eff_sr_lo, eff_sr_hi)),
+            sr_scale_factor=float(rng.uniform(sr_s_lo, sr_s_hi)),
             sr_sigma_max=float(rng.uniform(sr_b_lo, sr_b_hi)),
-            artifact_mode=int(rng.choice([0, 1, 2, 3], p=[0.42, 0.16, 0.20, 0.22])),
-            jpeg_quality=int(rng.integers(min_q, q_endpoint_hi)),
-            banding_levels=int(rng.integers(min_lvl, lvl_endpoint_hi)),
+            artifact_mode=int(rng.choice([0, 1, 2, 3], p=[0.40, 0.18, 0.20, 0.22])),
+            jpeg_quality=int(rng.integers(min_q, max(min_q + 1, (min_q + max_q) // 2))),
+            banding_levels=int(rng.integers(min_lvl, max(min_lvl + 1, (min_lvl + max_lvl) // 2))),
             haze_seed=int(rng.integers(0, 2**31 - 1)),
             haze_airlight=air_col,
             exposure_sign=-1.0 if rng.random() < 0.5 else 1.0,
             warmth_sign=-1.0 if rng.random() < 0.5 else 1.0,
-            jpeg_shift_y=int(rng.integers(0, 8)),
-            jpeg_shift_x=int(rng.integers(0, 8)),
-            use_webp=bool(rng.random() < webp_p),
-            lr_pre_upsample=bool(rng.random() < lr_pre_p),
-            shot_noise=bool(rng.random() < shot_p),
-            downscale_factor=s_down,
         )
 
     def compute_target_state(self, s_src: np.ndarray, action: np.ndarray) -> np.ndarray:
@@ -665,42 +633,17 @@ class SelectiveDegradationPipeline:
         return cv2.cvtColor(cv2.LUT(lab, lut_lab), cv2.COLOR_LAB2RGB).astype(np.float32)
 
     @staticmethod
-    def _render_base_jpeg(
-        img_float: np.ndarray,
-        quality: int,
-        shift_y: int = 0,
-        shift_x: int = 0,
-        use_webp: bool = False,
-    ) -> np.ndarray:
-        q = int(np.clip(quality, 5, 96))
-        sy = int(shift_y) % 8
-        sx = int(shift_x) % 8
-        u8_rgb = np.clip(np.round(img_float), 0.0, 255.0).astype(np.uint8)
-        if sy > 0 or sx > 0:
-            u8_rgb = cv2.copyMakeBorder(u8_rgb, sy, 0, sx, 0, cv2.BORDER_REFLECT_101)
-        u8_bgr = cv2.cvtColor(u8_rgb, cv2.COLOR_RGB2BGR)
-        if use_webp:
-            ok, enc = cv2.imencode(".webp", u8_bgr, [int(cv2.IMWRITE_WEBP_QUALITY), q])
-        else:
-            ok, enc = cv2.imencode(".jpg", u8_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+    def _render_base_jpeg(img_float: np.ndarray, quality: int) -> np.ndarray:
+        q = int(np.clip(quality, 5, 95))
+        u8_bgr = cv2.cvtColor(np.clip(np.round(img_float), 0.0, 255.0).astype(np.uint8), cv2.COLOR_RGB2BGR)
+        ok, enc = cv2.imencode(".jpg", u8_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), q])
         if not ok:
             return img_float
-        dec_rgb = cv2.cvtColor(cv2.imdecode(enc, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
-        if sy > 0 or sx > 0:
-            dec_rgb = dec_rgb[sy:, sx:]
-        return dec_rgb.astype(np.float32)
+        return cv2.cvtColor(cv2.imdecode(enc, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB).astype(np.float32)
 
     @classmethod
-    def _render_base_chroma_ringing(
-        cls,
-        img_float: np.ndarray,
-        quality: int,
-        ring_gain: float = 0.35,
-        shift_y: int = 0,
-        shift_x: int = 0,
-        use_webp: bool = False,
-    ) -> np.ndarray:
-        """4:2:0 YCrCb chroma subsampling + subtle unsharp ringing + JPEG/WebP compression."""
+    def _render_base_chroma_ringing(cls, img_float: np.ndarray, quality: int) -> np.ndarray:
+        """4:2:0 YCrCb chroma subsampling + subtle unsharp ringing + JPEG compression."""
         h, w = img_float.shape[:2]
         u8 = np.clip(np.round(img_float), 0.0, 255.0).astype(np.uint8)
         ycc = cv2.cvtColor(u8, cv2.COLOR_RGB2YCrCb)
@@ -710,44 +653,24 @@ class SelectiveDegradationPipeline:
         cb_sub = cv2.resize(cv2.resize(cb, (half_w, half_h), interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_LINEAR)
         sub_rgb = cv2.cvtColor(cv2.merge([y_ch, cr_sub, cb_sub]), cv2.COLOR_YCrCb2RGB).astype(np.float32)
         blur_l = cv2.GaussianBlur(sub_rgb, (0, 0), sigmaX=1.0, sigmaY=1.0)
-        ringed = np.clip(sub_rgb + np.float32(ring_gain) * (sub_rgb - blur_l), np.float32(0.0), np.float32(255.0))
-        return cls._render_base_jpeg(ringed, quality, shift_y=shift_y, shift_x=shift_x, use_webp=use_webp)
+        ringed = np.clip(sub_rgb + np.float32(0.35) * (sub_rgb - blur_l), np.float32(0.0), np.float32(255.0))
+        return cls._render_base_jpeg(ringed, quality)
 
     def _apply_deartifact_forward(self, img_float: np.ndarray, severity: float, params: DegradationParams) -> np.ndarray:
-        """Apply true physical codec quantization (continuous severity->Q/bit-depth, ZERO clean-pixel alpha-blend cheat!)."""
+        """Apply compression/banding/chroma-ringing artifacts with monotonic linear blending."""
         if severity <= 1e-4:
             return img_float
         sev = float(np.clip(severity, 0.0, 1.0))
-        q_min = float(np.clip(params.jpeg_quality, 6, 65))
-        q_eff = int(np.clip(round(95.0 - sev * (95.0 - q_min)), 6, 95))
-        lvl_min = float(np.clip(params.banding_levels, 6, 48))
-        lvl_eff = int(np.clip(round(96.0 * ((lvl_min / 96.0) ** sev)), 6, 96))
-
         cur = img_float
         if params.artifact_mode in (1, 2):
-            cur = self._render_base_banding(cur, lvl_eff)
+            cur = self._render_base_banding(cur, params.banding_levels)
         if params.artifact_mode in (0, 2):
-            cur = self._render_base_jpeg(
-                cur,
-                q_eff,
-                shift_y=params.jpeg_shift_y,
-                shift_x=params.jpeg_shift_x,
-                use_webp=params.use_webp,
-            )
+            cur = self._render_base_jpeg(cur, params.jpeg_quality)
         if params.artifact_mode == 3:
-            cur = self._render_base_chroma_ringing(
-                cur,
-                q_eff,
-                ring_gain=0.12 + 0.28 * sev,
-                shift_y=params.jpeg_shift_y,
-                shift_x=params.jpeg_shift_x,
-                use_webp=params.use_webp,
-            )
-        # Tiny (<0.18) tail guard ensures ultra-small non-zero severities taper smoothly to 0
-        if sev < 0.18:
-            w_tail = np.float32(sev / 0.18)
-            return img_float * (np.float32(1.0) - w_tail) + cur * w_tail
-        return cur
+            cur = self._render_base_chroma_ringing(cur, params.jpeg_quality)
+        if sev >= 0.999:
+            return cur
+        return img_float * np.float32(1.0 - sev) + cur * np.float32(sev)
 
     @staticmethod
     def _apply_haze(img_float: np.ndarray, severity: float, params: DegradationParams) -> np.ndarray:
@@ -785,62 +708,6 @@ class SelectiveDegradationPipeline:
         map_y = ((ys / np.float32(max_reach)) * cy + cy).astype(np.float32)
         return cv2.remap(rgb_u8, map_x, map_y, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101)
 
-    def _apply_sensor_noise(
-        self,
-        cur: np.ndarray,
-        s_noi: float,
-        params: DegradationParams,
-    ) -> np.ndarray:
-        """Apply realistic camera shot+read ISP noise at `cur`'s current resolution (LR or HR) BEFORE compression."""
-        if s_noi <= 1e-4:
-            return cur
-        sev_n = float(np.clip(s_noi, 0.0, 1.0))
-        _, max_std = self.config.GAUSSIAN_NOISE_STD_RANGE
-        noise_std = np.float32(sev_n * float(max_std))
-        cur_h, cur_w = cur.shape[:2]
-        base_n = params.get_noise_unit()
-        if base_n.shape[:2] != (cur_h, cur_w):
-            # Slice top-left deterministic realization so unit variance is preserved at LR without averaging!
-            if cur_h <= base_n.shape[0] and cur_w <= base_n.shape[1]:
-                unit_n = base_n[:cur_h, :cur_w]
-            else:
-                unit_n = cv2.resize(base_n, (cur_w, cur_h), interpolation=cv2.INTER_NEAREST)
-        else:
-            unit_n = base_n
-
-        norm_01 = np.clip(cur * np.float32(1.0 / 255.0), np.float32(0.0), np.float32(1.0))
-        if params.shot_noise or params.heteroscedastic_noise:
-            # Photon shot + read floor variance model: sqrt(read^2 + shot * signal)
-            lum_mod = np.sqrt(np.float32(0.32) + np.float32(0.95) * norm_01)
-            noise_delta = unit_n * (noise_std * lum_mod)
-        else:
-            noise_delta = unit_n * noise_std
-
-        # Symmetric soft-boundary damping near 0 and 255 prevents rectified dark-shadow luma bias
-        headroom = np.minimum(cur, np.float32(255.0) - cur)
-        soft_env = np.clip(np.float32(0.45) + np.float32(0.55) * (headroom * np.float32(1.0 / 32.0)), np.float32(0.45), np.float32(1.0))
-        noisy = np.clip(cur + noise_delta * soft_env, np.float32(0.0), np.float32(255.0))
-        if params.noise_mode == 2:
-            q_post = int(round(92.0 - sev_n * 42.0))
-            noisy = self._render_base_jpeg(
-                noisy,
-                q_post,
-                shift_y=(params.jpeg_shift_y + 3) % 8,
-                shift_x=(params.jpeg_shift_x + 5) % 8,
-                use_webp=params.use_webp,
-            )
-        return noisy
-
-    def _apply_tone_and_wb(self, cur: np.ndarray, exp_val: float, warm_val: float) -> np.ndarray:
-        if abs(exp_val) <= 1e-4 and abs(warm_val) <= 1e-4:
-            return cur
-        x01 = np.clip(cur * np.float32(1.0 / 255.0), np.float32(0.0), np.float32(1.0))
-        log2_r = self.exp_kappa * exp_val + self.warm_r_kappa * warm_val
-        log2_g = self.exp_kappa * exp_val + self.warm_g_kappa * warm_val
-        log2_b = self.exp_kappa * exp_val - self.warm_b_kappa * warm_val
-        gains = np.array([2.0**log2_r, 2.0**log2_g, 2.0**log2_b], dtype=np.float32).reshape(1, 1, 3)
-        return self._rational_tone_curve(x01, gains) * np.float32(255.0)
-
     def render_with_params(
         self,
         clean_rgb_u8: np.ndarray,
@@ -848,15 +715,9 @@ class SelectiveDegradationPipeline:
         params: DegradationParams,
         refl_donor_u8: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Render an RGB uint8 image from `clean_rgb_u8` at signed/unsigned state `state_vec`.
-
-        Follows physical camera-to-web order:
-          Haze -> Linear Motion PSF -> Optical Defocus/Downsample -> Sensor Shot+Read Noise
-               -> ISP Tone/WB -> True-Codec JPEG/WebP/Banding -> (2nd-Order Upsample back to HR when lr_pre_upsample).
-        """
+        """Render an RGB uint8 image from `clean_rgb_u8` at signed/unsigned state `state_vec`."""
         del refl_donor_u8
         cur = clean_rgb_u8.astype(np.float32)
-        h, w = cur.shape[:2]
 
         # 1. Atmospheric haze
         if "dehaze" in self.type_to_idx:
@@ -872,51 +733,49 @@ class SelectiveDegradationPipeline:
             lin = self._apply_motion_blur_field(lin, s_mot, params)
             cur = np.sqrt(np.clip(lin * inv255, np.float32(0.0), np.float32(1.0))) * np.float32(255.0)
 
+        # 3. Super-resolution / Real-ESRGAN optical blur + resolution degradation
         sr_key = "super_resolution" if "super_resolution" in self.type_to_idx else "sharpen_focus"
-        s_sr = float(state_vec[self.type_to_idx[sr_key]]) if sr_key in self.type_to_idx else 0.0
-        s_noi = float(state_vec[self.type_to_idx["denoise"]]) if "denoise" in self.type_to_idx else 0.0
-        s_art = float(state_vec[self.type_to_idx["deartifact"]]) if "deartifact" in self.type_to_idx else 0.0
-        exp_val = float(state_vec[self.type_to_idx["exposure"]]) if "exposure" in self.type_to_idx else 0.0
-        warm_val = float(state_vec[self.type_to_idx["warmth"]]) if "warmth" in self.type_to_idx else 0.0
-
-        # Branch A: 2nd-order Real-ESRGAN LR pre-upsample chain (noise + ISP + JPEG happen at LR BEFORE upsampling!)
-        if s_sr > 1e-4 and params.lr_pre_upsample:
-            sev_sr = float(np.clip(s_sr, 0.0, 1.0))
-            blur_mul = 0.85 if params.sr_mode == 0 else (1.0 if params.sr_mode == 1 else 1.25)
-            sig_x = sev_sr * float(params.sr_sigma_max) * blur_mul
-            sig_y = sig_x * float(params.sr_blur_aniso)
-            if sig_x >= 0.20:
-                kern = self._build_anisotropic_gaussian_kernel(sig_x, sig_y, params.sr_blur_angle)
-                cur = cv2.filter2D(cur, cv2.CV_32F, kern, borderType=cv2.BORDER_REFLECT_101)
-
-            down_flags = (cv2.INTER_AREA, cv2.INTER_LINEAR, cv2.INTER_CUBIC)
-            up_flags = (cv2.INTER_CUBIC, cv2.INTER_LINEAR)
-            down_flag = down_flags[int(params.sr_down_interp) % len(down_flags)]
-            up_flag = up_flags[int(params.sr_up_interp) % len(up_flags)]
-            base_min_s = max(0.45, float(params.sr_scale_factor) + 0.15) if params.sr_mode == 2 else float(params.sr_scale_factor)
-            scale = 1.0 - sev_sr * (1.0 - base_min_s)
-
-            if scale < 0.985:
-                lr_w = max(16, int(round(w * scale)))
-                lr_h = max(16, int(round(h * scale)))
-                cur = cv2.resize(cur, (lr_w, lr_h), interpolation=down_flag)
-
-            cur = self._apply_sensor_noise(cur, s_noi, params)
-            cur = self._apply_tone_and_wb(cur, exp_val, warm_val)
-            cur = self._apply_deartifact_forward(cur, s_art, params)
-
-            if cur.shape[:2] != (h, w):
-                cur = np.clip(cv2.resize(cur, (w, h), interpolation=up_flag), np.float32(0.0), np.float32(255.0))
-            if params.sr_mode == 1:
-                q_mild = int(round(92.0 - sev_sr * 34.0))
-                cur = self._render_base_jpeg(cur, q_mild, use_webp=params.use_webp)
-        else:
-            # Branch B: Standard HR camera->ISP->codec order (Noise strictly BEFORE JPEG/WebP!)
+        if sr_key in self.type_to_idx:
+            s_sr = float(state_vec[self.type_to_idx[sr_key]])
             if s_sr > 1e-4:
                 cur = self._apply_sr_degradation(cur, s_sr, params)
-            cur = self._apply_sensor_noise(cur, s_noi, params)
-            cur = self._apply_tone_and_wb(cur, exp_val, warm_val)
-            cur = self._apply_deartifact_forward(cur, s_art, params)
+
+        # 4. Exact Commutative Lie-Group Exposure + Warmth in float32 [0, 1]
+        exp_val = float(state_vec[self.type_to_idx["exposure"]]) if "exposure" in self.type_to_idx else 0.0
+        warm_val = float(state_vec[self.type_to_idx["warmth"]]) if "warmth" in self.type_to_idx else 0.0
+        if abs(exp_val) > 1e-4 or abs(warm_val) > 1e-4:
+            x01 = np.clip(cur * np.float32(1.0 / 255.0), np.float32(0.0), np.float32(1.0))
+            log2_r = self.exp_kappa * exp_val + self.warm_r_kappa * warm_val
+            log2_g = self.exp_kappa * exp_val + self.warm_g_kappa * warm_val
+            log2_b = self.exp_kappa * exp_val - self.warm_b_kappa * warm_val
+            gains = np.array([2.0**log2_r, 2.0**log2_g, 2.0**log2_b], dtype=np.float32).reshape(1, 1, 3)
+            cur = self._rational_tone_curve(x01, gains) * np.float32(255.0)
+
+        # 5. Compression / banding quantization
+        if "deartifact" in self.type_to_idx:
+            s_art = float(state_vec[self.type_to_idx["deartifact"]])
+            if s_art > 1e-4:
+                cur = self._apply_deartifact_forward(cur, s_art, params)
+
+        # 6. Realistic camera ISP / sensor grain (white, demosaiced correlated, or noise-before-JPEG)
+        if "denoise" in self.type_to_idx:
+            s_noi = float(state_vec[self.type_to_idx["denoise"]])
+            if s_noi > 1e-4:
+                sev_n = float(np.clip(s_noi, 0.0, 1.0))
+                _, max_std = self.config.GAUSSIAN_NOISE_STD_RANGE
+                noise_std = np.float32(sev_n * float(max_std))
+                if params.heteroscedastic_noise:
+                    lum_mod = np.float32(0.70) + np.float32(0.60) * np.sqrt(
+                        np.clip(cur * np.float32(1.0 / 255.0), np.float32(0.0), np.float32(1.0))
+                    )
+                    noise_delta = params.get_noise_unit() * (noise_std * lum_mod)
+                else:
+                    noise_delta = params.get_noise_unit() * noise_std
+                cur = np.clip(cur + noise_delta, np.float32(0.0), np.float32(255.0))
+                if params.noise_mode == 2:
+                    # Realistic camera / web JPEG saved AFTER sensor noise (creates compressed chroma blotches!)
+                    q_post = int(round(92.0 - sev_n * 42.0))
+                    cur = self._render_base_jpeg(cur, q_post)
 
         return np.clip(np.round(cur), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
 
@@ -1119,58 +978,12 @@ class SelectiveDegradationPipeline:
         align_only: bool = False,
         primary_artifact: Optional[str] = None,
         refl_donor_u8: Optional[np.ndarray] = None,
-        downscale_factor: float = 1.0,
-        allow_clean_false_pos: bool = True,
     ):
         """Fast synthesis returning `(x_src, x_tgt, a_fg, a_bg, mask_2d, s_src, gan_clean_eligible)`."""
         del refl_donor_u8
         rng = rng or np.random.default_rng()
         h, w = clean_rgb_u8.shape[:2]
-        params = self.sample_params(h, w, rng=rng, downscale_factor=downscale_factor)
-
-        # V8 Clean & Sharp-Foreground False-Positive Protection (~10% of training draws):
-        # Teaches 4-scale Discrepancy CFW bridges that active sliders (`action="all"` / `1.0`) on clean
-        # or already-sharp pixels must preserve razor-sharp 1x features (>35 dB instead of 24 dB!).
-        clean_fp_p = float(np.clip(getattr(self.config, "CLEAN_FALSE_POS_PROB", 0.10), 0.0, 0.35))
-        if (not align_only) and allow_clean_false_pos and clean_fp_p > 0.0 and float(rng.random()) < clean_fp_p:
-            if float(rng.random()) < 0.60:
-                # Mode A (6%): 100% clean HR image + active sliders (`"all"` or targeted unsigned = 1.0) -> clean
-                s_zero = np.zeros(self.num_types, dtype=np.float32)
-                act_fp = np.zeros(self.num_types, dtype=np.float32)
-                if float(rng.random()) < 0.65:
-                    for idx in self.unsigned_indices:
-                        act_fp[idx] = 1.0
-                else:
-                    n_on = int(rng.integers(1, max(2, len(self.unsigned_indices) + 1)))
-                    for idx in rng.choice(self.unsigned_indices, size=n_on, replace=False):
-                        act_fp[int(idx)] = float(rng.uniform(0.65, 1.0))
-                ones_m = np.ones((h, w), dtype=np.float32)
-                has_det = any(abs(float(act_fp[i])) >= 0.25 for i in self.detail_indices)
-                return clean_rgb_u8.copy(), clean_rgb_u8.copy(), act_fp, act_fp, ones_m, s_zero, bool(has_det)
-
-            # Mode B (4%): Sharp foreground over degraded background + global restoration action -> clean everywhere
-            s_bg_deg = self.sample_source_severity(rng=rng, params=params, primary_artifact=primary_artifact)
-            # Zero out signed exposure/warmth on composite so global tone stays spatially coherent
-            for s_idx in self.signed_indices:
-                s_bg_deg[s_idx] = 0.0
-            if not np.any(s_bg_deg > 1e-4):
-                s_bg_deg[self.unsigned_indices[0]] = 0.60
-            deg_bg = self.render_with_params(clean_rgb_u8, s_bg_deg, params)
-            fg_sharp_m = self.sample_spatial_mask(clean_rgb_u8, rng=rng)
-            m3 = fg_sharp_m[:, :, None]
-            comp_src = np.clip(
-                np.round(m3 * clean_rgb_u8.astype(np.float32) + (np.float32(1.0) - m3) * deg_bg.astype(np.float32)),
-                np.float32(0.0),
-                np.float32(255.0),
-            ).astype(np.uint8)
-            act_comp = self.compute_full_restore_action(s_bg_deg)
-            if float(rng.random()) < 0.50:
-                for idx in self.unsigned_indices:
-                    act_comp[idx] = 1.0
-            ones_m = np.ones((h, w), dtype=np.float32)
-            has_det = any(abs(float(act_comp[i])) >= 0.25 for i in self.detail_indices)
-            return comp_src, clean_rgb_u8.copy(), act_comp, act_comp, ones_m, s_bg_deg, bool(has_det)
-
+        params = self.sample_params(h, w, rng=rng)
         s_src = self.sample_source_severity(rng=rng, params=params, primary_artifact=primary_artifact)
         x_src = self.render_with_params(clean_rgb_u8, s_src, params)
 
@@ -1232,18 +1045,6 @@ class SelectiveDegradationPipeline:
         gan_clean_eligible = bool(full_clean and has_detail_act)
         return x_src, x_tgt, a_fg, a_bg, mask, s_src, gan_clean_eligible
 
-    @staticmethod
-    def _estimate_real_pair_motion_severity(blur_rgb_u8: np.ndarray, sharp_rgb_u8: np.ndarray) -> float:
-        """Estimate continuous motion-blur severity in [0.30, 1.00] from real pair edge attenuation."""
-        b_sub = cv2.cvtColor(blur_rgb_u8[::2, ::2], cv2.COLOR_RGB2GRAY).astype(np.float32)
-        s_sub = cv2.cvtColor(sharp_rgb_u8[::2, ::2], cv2.COLOR_RGB2GRAY).astype(np.float32)
-        s_grad = float(np.mean(np.abs(s_sub[:, 1:] - s_sub[:, :-1])) + np.mean(np.abs(s_sub[1:, :] - s_sub[:-1, :])))
-        b_grad = float(np.mean(np.abs(b_sub[:, 1:] - b_sub[:, :-1])) + np.mean(np.abs(b_sub[1:, :] - b_sub[:-1, :])))
-        drop = max(0.0, 1.0 - (b_grad / max(1.0, s_grad)))
-        mad = float(np.mean(np.abs(s_sub - b_sub))) / 28.0
-        est = 0.30 + 0.70 * min(1.0, 1.15 * drop + 0.45 * mad)
-        return float(np.clip(est, 0.30, 1.00))
-
     def synthesize_real_pair_components(
         self,
         blur_rgb_u8: np.ndarray,
@@ -1252,21 +1053,20 @@ class SelectiveDegradationPipeline:
         rng: np.random.Generator = None,
         align_only: bool = False,
     ):
-        """Compositional Real-Pair Wrapper for GoPro, HIDE, RealBlur & BlurDataset (V8 Axis Hygiene).
+        """Compositional Real-Pair Wrapper for GoPro, HIDE, RealBlur & BlurDataset!
 
-        - Calibrates continuous `s_src[deblur_motion]` from actual pair blur discrepancy.
-        - Never sets `super_resolution = 1.0` against soft 720p video targets (`sr_detail` stays razor-sharp!).
-        - Returns `gan_clean_eligible = False` so 720p/night video targets never lower GAN crispness.
+        - Respects single-to-compound curriculum (`MOTION_NOISE_COMPOUND_PROB` pairs real blur with
+          realistic camera ISP noise!).
+        - Explicitly trains `"all"` (`[1, 1, 1, 1, 1, 0, 0]`) ~18% of the time so Gradio's default
+          preset is 100% in-distribution on real camera shake!
+        - NEVER runs false-positive identity training on soft 720p GoPro/RealBlur frames!
+        - Returns `gan_clean_eligible = False` so 720p/night video targets never lower Stage-2 GAN crispness!
         """
         rng = rng or np.random.default_rng()
         h, w = sharp_rgb_u8.shape[:2]
         params = self.sample_params(h, w, rng=rng)
 
         blur_idx = self.type_to_idx.get(blur_channel_name, self.type_to_idx.get("deblur_motion", 0))
-        sr_idx = self.type_to_idx.get("super_resolution", -1)
-        haze_idx = self.type_to_idx.get("dehaze", -1)
-        real_blur_sev = self._estimate_real_pair_motion_severity(blur_rgb_u8, sharp_rgb_u8)
-
         downstream_candidates = [
             i
             for i, name in enumerate(self.degradation_types)
@@ -1303,24 +1103,26 @@ class SelectiveDegradationPipeline:
         if align_only:
             x_src = self.render_with_params(blur_rgb_u8, s_down, params)
             s_src = s_down.copy()
-            s_src[blur_idx] = real_blur_sev
+            s_src[blur_idx] = 1.0
             zeros_a = np.zeros(self.num_types, dtype=np.float32)
             ones_mask = np.ones((h, w), dtype=np.float32)
             return x_src, sharp_rgb_u8, zeros_a, zeros_a, ones_mask, s_src, False
 
         if u_mode < pres_cutoff:
+            # Selective real-blur preservation (`a_blur = 0.0`: clean noise/tone, KEEP real motion blur!)
             base_src = blur_rgb_u8
             base_tgt_fg = blur_rgb_u8
             s_src = s_down.copy()
-            s_src[blur_idx] = real_blur_sev
+            s_src[blur_idx] = 1.0
             a_fg = self.compute_full_restore_action(s_down)
             a_fg[blur_idx] = 0.0
             s_tgt_down = self.compute_target_state(s_down, a_fg)
         else:
+            # Active Real Camera Deblurring (`a_blur = 1.0`, ~88% Stage 1 / ~95% Stage 2)
             base_src = blur_rgb_u8
             base_tgt_fg = sharp_rgb_u8
             s_src = s_down.copy()
-            s_src[blur_idx] = real_blur_sev
+            s_src[blur_idx] = 1.0
             a_fg = np.zeros(self.num_types, dtype=np.float32)
             a_fg[blur_idx] = 1.0
             full_down = self.compute_full_restore_action(s_down)
@@ -1328,12 +1130,8 @@ class SelectiveDegradationPipeline:
                 if abs(float(s_down[idx])) > 1e-4:
                     if rng.random() < 0.80:
                         a_fg[idx] = full_down[idx]
-            # Blind 'all' preset (~16%): genuinely apply SR downsampling to `x_src` so `sr_detail=1.0`
-            # receives a true sharpening signal against `sharp_rgb_u8` instead of a soft false-positive target!
-            if rng.random() < 0.16:
-                if sr_idx >= 0 and s_down[sr_idx] <= 1e-4:
-                    s_down[sr_idx] = float(rng.uniform(0.35, 0.70))
-                    s_src[sr_idx] = s_down[sr_idx]
+            # Explicitly train blind `"all"` preset (`[1, 1, 1, 1, 1, 0, 0]`) ~18% of the time on real pairs!
+            if rng.random() < 0.18:
                 for idx in self.unsigned_indices:
                     a_fg[idx] = 1.0
             s_tgt_down = self.compute_target_state(s_down, a_fg)
@@ -1576,13 +1374,8 @@ def _sample_text_lines(rng: np.random.Generator) -> List[str]:
     return lines
 
 
-def render_text_overlay(
-    img_u8: np.ndarray,
-    rng: np.random.Generator = None,
-    perspective_prob: float = 0.55,
-    neon_prob: float = 0.35,
-) -> np.ndarray:
-    """Render realistic 3D perspective & emissive neon-bloom scene signage onto an HxWx3 uint8 crop."""
+def render_text_overlay(img_u8: np.ndarray, rng: np.random.Generator = None) -> np.ndarray:
+    """Render realistic synthetic multi-line scene/UI text onto an HxWx3 uint8 image crop."""
     if img_u8 is None or img_u8.ndim != 3 or img_u8.shape[2] != 3:
         return img_u8
     rng = rng or np.random.default_rng()
@@ -1593,14 +1386,12 @@ def render_text_overlay(
         if h < 16 or w < 16:
             return img_u8
 
+        base_rgba = Image.fromarray(img_u8, mode="RGB").convert("RGBA")
         overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
 
-        max_fs = 54 if min(h, w) >= 160 else max(11, min(h, w) // 3)
-        # Include 7-12pt distant architectural / street signage alongside larger storefront signs
-        font_size = int(rng.integers(7, max(10, int(round(0.45 * max_fs))))) if float(rng.random()) < 0.35 else int(
-            rng.integers(10, max(11, max_fs))
-        )
+        max_fs = 56 if min(h, w) >= 160 else max(12, min(h, w) // 3)
+        font_size = int(rng.integers(10, max(11, max_fs)))
         font = _load_pil_font(font_size, rng)
         lines = _sample_text_lines(rng)
 
@@ -1617,8 +1408,8 @@ def render_text_overlay(
 
         pad_y = max(2, line_h // 4)
         total_h = len(lines) * line_h + max(0, len(lines) - 1) * pad_y
-        margin_x = max(2, w // 14)
-        margin_y = max(2, h // 14)
+        margin_x = max(2, w // 16)
+        margin_y = max(2, h // 16)
         x0 = int(rng.integers(0, max(1, w - min(max_w, w - margin_x))))
         y0 = int(rng.integers(0, max(1, h - min(total_h, h - margin_y))))
 
@@ -1627,25 +1418,8 @@ def render_text_overlay(
         region = img_u8[max(0, y0) : max(1, y1_reg), max(0, x0) : max(1, x1_reg)]
         local_luma = float(region.mean()) if region.size > 0 else float(img_u8.mean())
 
-        is_neon = float(rng.random()) < float(neon_prob)
-        use_box = (not is_neon) and (float(rng.random()) < 0.5)
-        neon_palettes = (
-            (255, 65, 145),   # Magenta / pink neon
-            (45, 235, 255),   # Cyan neon
-            (255, 185, 35),   # Amber / hotel neon
-            (75, 255, 120),   # Emerald neon
-            (255, 70, 55),    # Red neon
-        )
-        neon_col = neon_palettes[int(rng.integers(0, len(neon_palettes)))]
-
-        if is_neon and float(rng.random()) < 0.65:
-            # Dark backing signboard often behind urban neon tubes
-            box_pad = max(3, font_size // 4)
-            draw.rectangle(
-                [max(0, x0 - box_pad), max(0, y0 - box_pad), min(w - 1, x0 + max_w + box_pad), min(h - 1, y0 + total_h + box_pad)],
-                fill=(18, 20, 26, int(rng.integers(170, 235))),
-            )
-        elif use_box:
+        use_box = float(rng.random()) < 0.5
+        if use_box:
             box_pad = max(3, font_size // 4)
             bx0 = max(0, x0 - box_pad)
             by0 = max(0, y0 - box_pad)
@@ -1659,58 +1433,37 @@ def render_text_overlay(
                 bg_luma = 25.0
             box_alpha = 255 if float(rng.random()) < 0.5 else int(rng.integers(165, 240))
             draw.rectangle([bx0, by0, bx1, by1], fill=(*box_rgb, box_alpha))
-            local_luma = bg_luma
+            ref_luma = bg_luma
+        else:
+            ref_luma = local_luma
 
-        if is_neon:
-            # Bright saturated/white-hot core tube color
-            text_rgb = tuple(int(min(255, round(0.55 * c + 115))) for c in neon_col)
-        elif float(rng.random()) < 0.8 or use_box:
-            if local_luma >= 128.0:
-                hi = max(0, min(140, int(local_luma - 95.0)))
+        if float(rng.random()) < 0.8 or use_box:
+            if ref_luma >= 128.0:
+                hi = max(0, min(140, int(ref_luma - 95.0)))
                 text_rgb = (int(rng.integers(0, hi + 1)), int(rng.integers(0, hi + 1)), int(rng.integers(0, hi + 1)))
             else:
-                lo = min(255, max(115, int(local_luma + 95.0)))
-                text_rgb = (int(rng.integers(lo, 256)), int(rng.integers(lo, 256)), int(rng.integers(lo, 256)))
+                lo = min(255, max(115, int(ref_luma + 95.0)))
+                text_rgb = (
+                    int(rng.integers(lo, 256)),
+                    int(rng.integers(lo, 256)),
+                    int(rng.integers(lo, 256)),
+                )
         else:
             text_rgb = (int(rng.integers(0, 256)), int(rng.integers(0, 256)), int(rng.integers(0, 256)))
 
-        glyph_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0)) if is_neon else overlay
-        g_draw = ImageDraw.Draw(glyph_layer)
         cur_y = y0
         for ln, (_lw, _lh, ox, oy) in zip(lines, bboxes):
-            g_draw.text((x0 - ox, cur_y - oy), ln, font=font, fill=(*text_rgb, 255))
+            draw.text((x0 - ox, cur_y - oy), ln, font=font, fill=(*text_rgb, 255))
             cur_y += line_h + pad_y
 
-        ov_arr = np.array(overlay, dtype=np.float32)
-        gl_arr = np.array(glyph_layer, dtype=np.float32) if is_neon else None
+        if float(rng.random()) < 0.4:
+            angle = float(rng.uniform(-12.0, 12.0))
+            cx = min(w - 1, max(0, x0 + max_w // 2))
+            cy = min(h - 1, max(0, y0 + total_h // 2))
+            overlay = overlay.rotate(angle, resample=Image.BICUBIC, center=(cx, cy))
 
-        # 3D Perspective Homography Warp (simulates angled street facades & receding storefronts)
-        if float(rng.random()) < float(perspective_prob) and min(h, w) >= 48:
-            src_pts = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
-            j_x = float(w) * 0.14
-            j_y = float(h) * 0.14
-            dst_pts = src_pts + rng.uniform(-1.0, 1.0, size=(4, 2)).astype(np.float32) * np.array([[j_x, j_y]], dtype=np.float32)
-            mat = cv2.getPerspectiveTransform(src_pts, dst_pts)
-            ov_arr = cv2.warpPerspective(ov_arr, mat, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
-            if gl_arr is not None:
-                gl_arr = cv2.warpPerspective(gl_arr, mat, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
-
-        base_f = img_u8.astype(np.float32)
-        alpha_ov = np.clip(ov_arr[:, :, 3:4] * np.float32(1.0 / 255.0), 0.0, 1.0)
-        comp_f = base_f * (np.float32(1.0) - alpha_ov) + ov_arr[:, :, :3] * alpha_ov
-
-        if gl_arr is not None:
-            # Linear-light colored neon halation bloom + crisp hot core
-            g_mask = np.clip(gl_arr[:, :, 3:4] * np.float32(1.0 / 255.0), 0.0, 1.0)
-            sig1 = max(1.4, float(font_size) * 0.16)
-            sig2 = max(3.2, float(font_size) * 0.42)
-            bloom1 = cv2.GaussianBlur(g_mask[:, :, 0], (0, 0), sigmaX=sig1, sigmaY=sig1)[:, :, None]
-            bloom2 = cv2.GaussianBlur(g_mask[:, :, 0], (0, 0), sigmaX=sig2, sigmaY=sig2)[:, :, None]
-            neon_vec = np.array(neon_col, dtype=np.float32).reshape(1, 1, 3)
-            comp_f = comp_f + neon_vec * (np.float32(0.55) * bloom1 + np.float32(0.32) * bloom2)
-            comp_f = comp_f * (np.float32(1.0) - g_mask) + gl_arr[:, :, :3] * g_mask
-
-        return np.ascontiguousarray(np.clip(np.round(comp_f), 0.0, 255.0).astype(np.uint8))
+        composed = Image.alpha_composite(base_rgba, overlay).convert("RGB")
+        return np.ascontiguousarray(np.array(composed, dtype=np.uint8, copy=True))
     except Exception:
         return img_u8
 
@@ -1733,12 +1486,8 @@ def _infer_paired_dataset_bucket(blur_path: Path) -> str:
     return blur_path.parent.parent.name.lower() or "paired_default"
 
 
-ASPECT_BUCKET_STRIDE = 10_000_000
-VAL_STRATIFIED_BUCKETS = ("synthetic", "real_motion", "scene_text", "lr_upscaled", "clean_fp")
-
-
 class ControllableRestorationDataset(_TorchDataset):
-    """Artifact-First, Dataset-Balanced Hybrid Clean-Reference + Real-Paired Restoration Dataset (V8)."""
+    """Artifact-First, Dataset-Balanced Hybrid Clean-Reference + Real-Paired Restoration Dataset."""
 
     def __init__(
         self,
@@ -1755,33 +1504,8 @@ class ControllableRestorationDataset(_TorchDataset):
         self.is_train = is_train
         self.align_only = align_only
         self.compact_ipc = compact_ipc
-        self.patch_size = int(config.PATCH_SIZE)
+        self.patch_size = config.PATCH_SIZE
         self.pipeline = SelectiveDegradationPipeline(config)
-
-        # 64-aligned multi-aspect buckets decoded from `idx // ASPECT_BUCKET_STRIDE`
-        raw_ab = getattr(config, "MULTI_ASPECT_BUCKETS", None)
-        if raw_ab and is_train and float(getattr(config, "MULTI_ASPECT_PROB", 0.0)) > 0.0:
-            self.aspect_buckets: List[Tuple[int, int]] = [(int(h), int(w)) for h, w, _p in raw_ab]
-            ab_probs = np.array([max(0.0, float(p)) for _h, _w, p in raw_ab], dtype=np.float64)
-            self.aspect_bucket_probs = ab_probs / max(1e-8, float(ab_probs.sum()))
-        else:
-            self.aspect_buckets = [(self.patch_size, self.patch_size)]
-            self.aspect_bucket_probs = np.array([1.0], dtype=np.float64)
-
-        # Discrete clean-ratio INTER_AREA downscaling tiers {1.0x: 55%, 1.5x: 15%, 2.0x: 30%}
-        raw_tiers = getattr(config, "HR_DOWNSCALE_TIERS", ((1.0, 0.55), (1.5, 0.15), (2.0, 0.30)))
-        if is_train and raw_tiers:
-            self._downscale_scales = [max(1.0, float(s)) for s, _p in raw_tiers]
-            t_probs = np.array([max(0.0, float(p)) for _s, p in raw_tiers], dtype=np.float64)
-            self._downscale_probs = t_probs / max(1e-8, float(t_probs.sum()))
-        else:
-            self._downscale_scales = [1.0]
-            self._downscale_probs = np.array([1.0], dtype=np.float64)
-
-        self._epoch_val = 0
-        self._epoch_shared = (
-            torch.zeros(1, dtype=torch.int64).share_memory_() if torch is not None else None
-        )
 
         self.motion_real_pair_frac = (
             float(getattr(config, "MOTION_REAL_PAIR_FRAC", getattr(config, "PAIRED_REAL_PROB", 0.50)))
@@ -1798,6 +1522,7 @@ class ControllableRestorationDataset(_TorchDataset):
         self._clean_bucket_probs = self._compute_clean_bucket_probs(
             self._clean_bucket_names, getattr(config, "CLEAN_DATASET_WEIGHTS", None)
         )
+        # High-priority DIV2K/LSDIR/Flickr2K weights for `super_resolution` crispness
         sr_override = dict(getattr(config, "CLEAN_DATASET_WEIGHTS", {}) or {})
         if "div2k" in sr_override:
             sr_override["div2k"] = sr_override["div2k"] * 1.35
@@ -1817,29 +1542,28 @@ class ControllableRestorationDataset(_TorchDataset):
             self.clean_buckets["textocr_sharp"] = sorted({Path(sp) for _b, sp, _c in text_recs})
         text_on = is_train and (
             bool(getattr(config, "FINETUNE_DETAIL", False))
-            or not bool(getattr(config, "TEXT_FT_ONLY", False))
+            or not bool(getattr(config, "TEXT_FT_ONLY", True))
             or (
                 str(getattr(config, "TRAINING_MODE", "")).lower() == "phased"
                 and bool(getattr(config, "PHASED_TEXT_SAMPLING", True))
             )
         )
-        self._text_pair_prob = float(getattr(config, "TEXT_PAIR_PROB", 0.10)) if (text_on and text_recs) else 0.0
-        self._text_clean_prob = float(getattr(config, "TEXT_CLEAN_PROB", 0.08)) if (text_on and text_recs) else 0.0
-        self._text_render_prob = float(getattr(config, "TEXT_RENDER_PROB", 0.12)) if text_on else 0.0
-        self._text_persp_prob = float(getattr(config, "TEXT_PERSPECTIVE_PROB", 0.55))
-        self._text_neon_prob = float(getattr(config, "TEXT_NEON_BLOOM_PROB", 0.35))
+        self._text_pair_prob = float(getattr(config, "TEXT_PAIR_PROB", 0.12)) if (text_on and text_recs) else 0.0
+        self._text_clean_prob = float(getattr(config, "TEXT_CLEAN_PROB", 0.10)) if (text_on and text_recs) else 0.0
+        self._text_render_prob = float(getattr(config, "TEXT_RENDER_PROB", 0.06)) if text_on else 0.0
 
         self._sharpness_candidates = max(1, int(getattr(config, "CLEAN_PATCH_SHARPNESS_CANDIDATES", 5)))
         self._min_lap_var = float(getattr(config, "CLEAN_PATCH_MIN_LAPLACIAN_VAR", 65.0))
         self._smooth_allow_prob = float(getattr(config, "CLEAN_PATCH_SMOOTH_ALLOW_PROB", 0.08))
         self._paired_min_motion_diff = float(getattr(config, "PAIRED_MIN_MOTION_DIFF", 9.0))
-        self._scale_aug_prob = 0.0  # Bicubic GT upscaling permanently disabled in V8
+        self._scale_aug_prob = float(getattr(config, "SCALE_AUG_PROB", 0.0)) if is_train else 0.0
+        self._scale_aug_max = max(1.0, float(getattr(config, "SCALE_AUG_MAX", 2.0)))
         self._last_crop_scaled = False
-        self._last_downscale_factor = 1.0
 
-        self._cache_capacity = int(getattr(config, "DECODE_CACHE_SIZE", 32)) if is_train else 0
-        self._paired_cache_capacity = max(6, self._cache_capacity // 2) if (is_train and self.paired_records) else 0
-        self._max_crops_per_decode = int(getattr(config, "CROPS_PER_DECODE", 3)) if is_train else 1
+        self._cache_capacity = int(getattr(config, "DECODE_CACHE_SIZE", 16)) if is_train else 0
+        self._paired_cache_capacity = max(4, self._cache_capacity // 2) if (is_train and self.paired_records) else 0
+        self._max_crops_per_decode = int(getattr(config, "CROPS_PER_DECODE", 8)) if is_train else 1
+        # Per-bucket decode rings so dataset balancing is preserved even with decode caching!
         self._decoded_ring_by_bucket: Dict[str, list] = {}
         self._paired_ring_by_bucket: Dict[str, list] = {}
 
@@ -1856,45 +1580,11 @@ class ControllableRestorationDataset(_TorchDataset):
     def __len__(self):
         return len(self.image_paths) if self.image_paths else len(self.paired_records)
 
-    def set_epoch(self, epoch: int) -> None:
-        self._epoch_val = int(epoch)
-        if self._epoch_shared is not None:
-            self._epoch_shared[0] = int(epoch)
-
-    @property
-    def current_epoch(self) -> int:
-        if self._epoch_shared is not None:
-            return int(self._epoch_shared[0].item())
-        return int(self._epoch_val)
-
     def set_curriculum_boost(self, boost: float) -> None:
         self.pipeline.curriculum_single_boost = float(np.clip(boost, 0.0, 1.0))
 
     def set_detail_stage_focus(self, enabled: bool) -> None:
         self.pipeline.detail_stage_focus = bool(enabled)
-
-    def _resolve_index_and_shape(self, raw_idx: int) -> Tuple[int, int, int]:
-        raw_i = max(0, int(raw_idx))
-        b_id = raw_i // ASPECT_BUCKET_STRIDE
-        sample_i = raw_i % ASPECT_BUCKET_STRIDE
-        if 0 <= b_id < len(self.aspect_buckets):
-            th, tw = self.aspect_buckets[b_id]
-        else:
-            th, tw = self.patch_size, self.patch_size
-        return sample_i, th, tw
-
-    def _make_sample_rng(self, sample_idx: int) -> np.random.Generator:
-        base_seed = int(getattr(self.config, "SEED", 42))
-        if not self.is_train:
-            return np.random.default_rng(base_seed + 7919 + int(sample_idx))
-        worker_id = 0
-        if torch is not None:
-            winfo = torch.utils.data.get_worker_info()
-            if winfo is not None:
-                worker_id = int(winfo.id)
-        ep = self.current_epoch
-        seed_val = (base_seed * 1_000_003 + ep * 100_003 + worker_id * 10_007 + int(sample_idx) * 97) & 0x7FFFFFFFFFFFFFFF
-        return np.random.default_rng(seed_val)
 
     @staticmethod
     def _estimate_patch_laplacian_var(crop_rgb: np.ndarray) -> float:
@@ -1906,26 +1596,18 @@ class ControllableRestorationDataset(_TorchDataset):
 
     @staticmethod
     def _augment_crop_pair(
-        crop_a: np.ndarray,
-        crop_b: Optional[np.ndarray] = None,
-        allow_geom: bool = True,
-        rng: Optional[np.random.Generator] = None,
+        crop_a: np.ndarray, crop_b: Optional[np.ndarray] = None, allow_geom: bool = True
     ):
         if allow_geom:
-            u_lr = float(rng.random()) if rng is not None else random.random()
-            u_ud = float(rng.random()) if rng is not None else random.random()
-            if u_lr < 0.5:
+            if random.random() < 0.5:
                 crop_a = np.fliplr(crop_a)
                 if crop_b is not None:
                     crop_b = np.fliplr(crop_b)
-            if u_ud < 0.5:
+            if random.random() < 0.5:
                 crop_a = np.flipud(crop_a)
                 if crop_b is not None:
                     crop_b = np.flipud(crop_b)
-            if crop_a.shape[0] == crop_a.shape[1]:
-                k = int(rng.integers(0, 4)) if rng is not None else random.randint(0, 3)
-            else:
-                k = 2 if ((float(rng.random()) if rng is not None else random.random()) < 0.5) else 0
+            k = random.randint(0, 3)
             if k > 0:
                 crop_a = np.rot90(crop_a, k)
                 if crop_b is not None:
@@ -1934,99 +1616,63 @@ class ControllableRestorationDataset(_TorchDataset):
             return np.ascontiguousarray(crop_a), np.ascontiguousarray(crop_b)
         return np.ascontiguousarray(crop_a)
 
-    @staticmethod
-    def _reflect_pad_to_min_hw(img_rgb: np.ndarray, min_h: int, min_w: int) -> np.ndarray:
-        """Reflect-pad small images instead of bicubic-upscaling (guarantees 0% blurred GT targets!)."""
+    def _crop_and_augment(self, img_rgb: np.ndarray, allow_geom: bool = True) -> np.ndarray:
         h, w = img_rgb.shape[:2]
-        if h >= min_h and w >= min_w:
-            return img_rgb
-        pad_b = max(0, min_h - h)
-        pad_r = max(0, min_w - w)
-        return cv2.copyMakeBorder(img_rgb, 0, pad_b, 0, pad_r, cv2.BORDER_REFLECT_101)
-
-    def _select_discrete_downscale_tier(
-        self, h: int, w: int, th: int, tw: int, rng: np.random.Generator
-    ) -> float:
-        """Sample discrete clean-ratio tier {1.0, 1.5, 2.0} clamped to `win <= (h, w)` (zero upscaling, zero bucket drop)."""
-        if not self.is_train or len(self._downscale_scales) <= 1:
-            return 1.0
-        target_s = float(self._downscale_scales[int(rng.choice(len(self._downscale_scales), p=self._downscale_probs))])
-        if target_s <= 1.01:
-            return 1.0
-        # Clamp downward through clean discrete tiers supported by this image's native dimensions
-        for cand_s in sorted(self._downscale_scales, reverse=True):
-            if cand_s <= target_s + 1e-6:
-                if int(round(th * cand_s)) <= h and int(round(tw * cand_s)) <= w:
-                    return float(cand_s)
-        return 1.0
-
-    def _crop_and_augment(
-        self,
-        img_rgb: np.ndarray,
-        allow_geom: bool = True,
-        target_hw: Optional[Tuple[int, int]] = None,
-        rng: Optional[np.random.Generator] = None,
-        allow_downscale: bool = True,
-    ) -> np.ndarray:
-        rng = rng or np.random.default_rng()
-        th, tw = target_hw if target_hw is not None else (self.patch_size, self.patch_size)
+        ps = self.patch_size
         self._last_crop_scaled = False
-        self._last_downscale_factor = 1.0
 
-        img_work = self._reflect_pad_to_min_hw(img_rgb, th, tw)
-        h, w = img_work.shape[:2]
-
-        s_down = self._select_discrete_downscale_tier(h, w, th, tw, rng) if allow_downscale else 1.0
-        win_h = min(h, max(th, int(round(th * s_down))))
-        win_w = min(w, max(tw, int(round(tw * s_down))))
-        self._last_downscale_factor = float(win_h) / float(max(1, th))
-
-        if self.is_train:
-            if (
-                self._sharpness_candidates > 1
-                and (h > win_h or w > win_w)
-                and float(rng.random()) >= self._smooth_allow_prob
-            ):
-                best_crop = None
-                best_var = -1.0
-                for _ in range(self._sharpness_candidates):
-                    y = int(rng.integers(0, h - win_h + 1))
-                    x = int(rng.integers(0, w - win_w + 1))
-                    cand = img_work[y : y + win_h, x : x + win_w]
-                    v = self._estimate_patch_laplacian_var(cand)
-                    if v > best_var:
-                        best_var = v
-                        best_crop = cand
-                    if v >= self._min_lap_var:
-                        break
-                crop = best_crop
-            else:
-                y = int(rng.integers(0, h - win_h + 1))
-                x = int(rng.integers(0, w - win_w + 1))
-                crop = img_work[y : y + win_h, x : x + win_w]
-        else:
-            # Deterministic sharpest-of-5 grid crop for validation (avoids flat sky/bokeh centers)
-            ys = sorted({0, max(0, (h - th) // 2), max(0, h - th)})
-            xs = sorted({0, max(0, (w - tw) // 2), max(0, w - tw)})
-            best_crop, best_var = None, -1.0
-            for y in ys:
-                for x in xs:
-                    cand = img_work[y : y + th, x : x + tw]
+        # Scale augmentation: crop a smaller PATCH/s window and bicubic-zoom it to PATCH
+        if self.is_train and self._scale_aug_prob > 0.0 and random.random() < self._scale_aug_prob:
+            s = random.uniform(1.0, self._scale_aug_max)
+            cs = max(16, int(round(ps / s)))
+            if s > 1.05 and h >= cs and w >= cs:
+                best_crop, best_var = None, -1.0
+                for _ in range(max(1, self._sharpness_candidates)):
+                    y = random.randint(0, h - cs)
+                    x = random.randint(0, w - cs)
+                    cand = img_rgb[y : y + cs, x : x + cs]
                     v = self._estimate_patch_laplacian_var(cand)
                     if v > best_var:
                         best_var, best_crop = v, cand
-            crop = (
-                best_crop
-                if best_crop is not None
-                else img_work[(h - th) // 2 : (h - th) // 2 + th, (w - tw) // 2 : (w - tw) // 2 + tw]
-            )
+                    if v >= self._min_lap_var:
+                        break
+                crop = cv2.resize(best_crop, (ps, ps), interpolation=cv2.INTER_CUBIC)
+                self._last_crop_scaled = True
+                return self._augment_crop_pair(crop, allow_geom=allow_geom)
 
-        if crop.shape[0] != th or crop.shape[1] != tw:
-            # Strictly cv2.INTER_AREA (0/255 halo overshoot!) on clean discrete 1.5x / 2.0x HR downscaling
-            crop = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA)
+        if h >= ps and w >= ps:
+            if self.is_train:
+                if (
+                    self._sharpness_candidates > 1
+                    and (h > ps or w > ps)
+                    and random.random() >= self._smooth_allow_prob
+                ):
+                    best_crop = None
+                    best_var = -1.0
+                    for _ in range(self._sharpness_candidates):
+                        y = random.randint(0, h - ps)
+                        x = random.randint(0, w - ps)
+                        cand = img_rgb[y : y + ps, x : x + ps]
+                        v = self._estimate_patch_laplacian_var(cand)
+                        if v > best_var:
+                            best_var = v
+                            best_crop = cand
+                        if v >= self._min_lap_var:
+                            break
+                    crop = best_crop
+                else:
+                    y = random.randint(0, h - ps)
+                    x = random.randint(0, w - ps)
+                    crop = img_rgb[y : y + ps, x : x + ps]
+            else:
+                y = (h - ps) // 2
+                x = (w - ps) // 2
+                crop = img_rgb[y : y + ps, x : x + ps]
+        else:
+            crop = cv2.resize(img_rgb, (ps, ps), interpolation=cv2.INTER_CUBIC)
 
         if self.is_train:
-            return self._augment_crop_pair(crop, allow_geom=allow_geom, rng=rng)
+            return self._augment_crop_pair(crop, allow_geom=allow_geom)
         return crop.copy()
 
     def _decode_rgb(self, image_path) -> np.ndarray:
@@ -2036,18 +1682,11 @@ class ControllableRestorationDataset(_TorchDataset):
         return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
     def _load_crop_from_bucket(
-        self,
-        bucket_name: str,
-        rng: np.random.Generator,
-        max_attempts: int = 6,
-        allow_geom: bool = True,
-        target_hw: Optional[Tuple[int, int]] = None,
-        allow_downscale: bool = True,
+        self, bucket_name: str, rng: np.random.Generator, max_attempts: int = 6, allow_geom: bool = True
     ) -> np.ndarray:
-        """Load a sharpness-gated crop from a specific dataset bucket with randomized per-bucket decode ring."""
-        th, tw = target_hw if target_hw is not None else (self.patch_size, self.patch_size)
+        """Load a sharpness-gated crop from a specific dataset bucket with per-bucket decode caching."""
         ring = self._decoded_ring_by_bucket.setdefault(bucket_name, [])
-        per_bucket_cap = max(4, self._cache_capacity // max(1, len(self._clean_bucket_names)))
+        per_bucket_cap = max(2, self._cache_capacity // max(1, len(self._clean_bucket_names)))
         if self.is_train and self._cache_capacity > 0 and len(ring) >= per_bucket_cap:
             slot = int(rng.integers(0, len(ring)))
             rgb_cached, rem = ring[slot]
@@ -2055,12 +1694,11 @@ class ControllableRestorationDataset(_TorchDataset):
                 ring[slot][1] = rem - 1
             else:
                 ring.pop(slot)
-            return self._crop_and_augment(
-                rgb_cached, allow_geom=allow_geom, target_hw=(th, tw), rng=rng, allow_downscale=allow_downscale
-            )
+            return self._crop_and_augment(rgb_cached, allow_geom=allow_geom)
 
         bucket_paths = self.clean_buckets[bucket_name]
         n = len(bucket_paths)
+        ps = self.patch_size
         base_idx = int(rng.integers(0, n))
         last_err = None
         fallback_small = None
@@ -2068,106 +1706,100 @@ class ControllableRestorationDataset(_TorchDataset):
             cand_idx = (base_idx + attempt) % n
             try:
                 rgb_full = self._decode_rgb(bucket_paths[cand_idx])
-                if self.is_train and n > 1 and (rgb_full.shape[0] < th or rgb_full.shape[1] < tw):
+                if self.is_train and n > 1 and (rgb_full.shape[0] < ps or rgb_full.shape[1] < ps):
                     fallback_small = rgb_full
                     continue
                 if (
                     self.is_train
                     and self._cache_capacity > 0
                     and self._max_crops_per_decode > 1
-                    and min(rgb_full.shape[0], rgb_full.shape[1]) >= int(max(th, tw) * 1.4)
+                    and min(rgb_full.shape[0], rgb_full.shape[1]) >= int(ps * 1.5)
                 ):
                     ring.append([rgb_full, self._max_crops_per_decode - 1])
-                return self._crop_and_augment(
-                    rgb_full, allow_geom=allow_geom, target_hw=(th, tw), rng=rng, allow_downscale=allow_downscale
-                )
+                return self._crop_and_augment(rgb_full, allow_geom=allow_geom)
             except Exception as err:
                 last_err = err
 
         if fallback_small is not None:
-            return self._crop_and_augment(
-                fallback_small, allow_geom=allow_geom, target_hw=(th, tw), rng=rng, allow_downscale=False
-            )
+            return self._crop_and_augment(fallback_small, allow_geom=allow_geom)
         raise RuntimeError(f"Failed to read valid image from bucket '{bucket_name}': {last_err}")
 
-    def _load_crop_with_retry(
-        self,
-        idx: int,
-        max_attempts: int = 6,
-        target_hw: Optional[Tuple[int, int]] = None,
-        rng: Optional[np.random.Generator] = None,
-    ) -> np.ndarray:
+    def _load_crop_with_retry(self, idx: int, max_attempts: int = 6) -> np.ndarray:
         """Deterministic indexed crop load (used by validation / evaluation sweep)."""
-        th, tw = target_hw if target_hw is not None else (self.patch_size, self.patch_size)
         n = len(self.image_paths)
+        ps = self.patch_size
         last_err = None
         fallback_small = None
         for attempt in range(max_attempts):
             cand_idx = (idx + attempt) % n
             try:
                 rgb_full = self._decode_rgb(self.image_paths[cand_idx])
-                if self.is_train and n > 1 and (rgb_full.shape[0] < th or rgb_full.shape[1] < tw):
+                if self.is_train and n > 1 and (rgb_full.shape[0] < ps or rgb_full.shape[1] < ps):
                     fallback_small = rgb_full
                     continue
-                return self._crop_and_augment(rgb_full, target_hw=(th, tw), rng=rng)
+                return self._crop_and_augment(rgb_full)
             except Exception as err:
                 last_err = err
         if fallback_small is not None:
-            return self._crop_and_augment(fallback_small, target_hw=(th, tw), rng=rng, allow_downscale=False)
+            return self._crop_and_augment(fallback_small)
         raise RuntimeError(f"Failed to read valid image after {max_attempts} attempts: {last_err}")
 
     def _crop_paired_arrays(
-        self,
-        blur_rgb: np.ndarray,
-        sharp_rgb: np.ndarray,
-        allow_geom: bool = True,
-        target_hw: Optional[Tuple[int, int]] = None,
-        rng: Optional[np.random.Generator] = None,
+        self, blur_rgb: np.ndarray, sharp_rgb: np.ndarray, allow_geom: bool = True
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Strictly 1.0x native pixel crops on real paired datasets (reflect-padded if <target_hw, zero bicubic upscale!)."""
-        rng = rng or np.random.default_rng()
-        th, tw = target_hw if target_hw is not None else (self.patch_size, self.patch_size)
-        blur_work = self._reflect_pad_to_min_hw(blur_rgb, th, tw)
-        sharp_work = self._reflect_pad_to_min_hw(sharp_rgb, th, tw)
-        h, w = sharp_work.shape[:2]
+        ps = self.patch_size
+        h, w = sharp_rgb.shape[:2]
+        if h >= ps and w >= ps:
+            if self.is_train:
+                min_hw = min(h, w)
+                native_prob = float(np.clip(getattr(self.config, "PAIRED_NATIVE_CROP_PROB", 0.85), 0.0, 1.0))
+                if min_hw >= int(ps * 1.25) and random.random() >= native_prob:
+                    win = random.randint(int(ps * 1.10), min(min_hw, int(ps * 1.40)))
+                else:
+                    win = ps
+
+                best_b, best_s = None, None
+                best_score = -1.0
+                n_cands = 6 if (h > win or w > win) else 1
+                for _ in range(n_cands):
+                    y = random.randint(0, h - win)
+                    x = random.randint(0, w - win)
+                    bc = blur_rgb[y : y + win, x : x + win]
+                    sc = sharp_rgb[y : y + win, x : x + win]
+                    b_sub = bc[::4, ::4].astype(np.float32)
+                    s_sub = sc[::4, ::4].astype(np.float32)
+                    motion_diff = float(np.mean(np.abs(s_sub - b_sub)))
+                    edge_energy = float(np.mean(np.abs(s_sub[:, 1:] - s_sub[:, :-1])))
+                    score = motion_diff + 0.30 * edge_energy
+                    if score > best_score:
+                        best_score = score
+                        best_b, best_s = bc, sc
+                    if motion_diff >= self._paired_min_motion_diff and edge_energy >= 7.5:
+                        break
+
+                if win != ps:
+                    b_crop = cv2.resize(best_b, (ps, ps), interpolation=cv2.INTER_AREA)
+                    s_crop = cv2.resize(best_s, (ps, ps), interpolation=cv2.INTER_AREA)
+                else:
+                    b_crop, s_crop = best_b, best_s
+            else:
+                y = (h - ps) // 2
+                x = (w - ps) // 2
+                b_crop = blur_rgb[y : y + ps, x : x + ps]
+                s_crop = sharp_rgb[y : y + ps, x : x + ps]
+        else:
+            b_crop = cv2.resize(blur_rgb, (ps, ps), interpolation=cv2.INTER_CUBIC)
+            s_crop = cv2.resize(sharp_rgb, (ps, ps), interpolation=cv2.INTER_CUBIC)
 
         if self.is_train:
-            best_b, best_s = None, None
-            best_score = -1.0
-            n_cands = 6 if (h > th or w > tw) else 1
-            for _ in range(n_cands):
-                y = int(rng.integers(0, h - th + 1))
-                x = int(rng.integers(0, w - tw + 1))
-                bc = blur_work[y : y + th, x : x + tw]
-                sc = sharp_work[y : y + th, x : x + tw]
-                b_sub = bc[::4, ::4].astype(np.float32)
-                s_sub = sc[::4, ::4].astype(np.float32)
-                motion_diff = float(np.mean(np.abs(s_sub - b_sub)))
-                edge_energy = float(np.mean(np.abs(s_sub[:, 1:] - s_sub[:, :-1])))
-                score = motion_diff + 0.30 * edge_energy
-                if score > best_score:
-                    best_score = score
-                    best_b, best_s = bc, sc
-                if motion_diff >= self._paired_min_motion_diff and edge_energy >= 7.5:
-                    break
-            b_crop, s_crop = best_b, best_s
-            return self._augment_crop_pair(b_crop, s_crop, allow_geom=allow_geom, rng=rng)
-
-        y = (h - th) // 2
-        x = (w - tw) // 2
-        return blur_work[y : y + th, x : x + tw].copy(), sharp_work[y : y + th, x : x + tw].copy()
+            return self._augment_crop_pair(b_crop, s_crop, allow_geom=allow_geom)
+        return b_crop.copy(), s_crop.copy()
 
     def _load_paired_crop_from_bucket(
-        self,
-        bucket_name: str,
-        rng: np.random.Generator,
-        max_attempts: int = 5,
-        allow_geom: bool = True,
-        target_hw: Optional[Tuple[int, int]] = None,
+        self, bucket_name: str, rng: np.random.Generator, max_attempts: int = 5, allow_geom: bool = True
     ) -> Tuple[np.ndarray, np.ndarray, str]:
-        th, tw = target_hw if target_hw is not None else (self.patch_size, self.patch_size)
         ring = self._paired_ring_by_bucket.setdefault(bucket_name, [])
-        per_bucket_cap = max(4, self._paired_cache_capacity // max(1, len(self._paired_bucket_names)))
+        per_bucket_cap = max(2, self._paired_cache_capacity // max(1, len(self._paired_bucket_names)))
         if self.is_train and self._paired_cache_capacity > 0 and len(ring) >= per_bucket_cap:
             slot = int(rng.integers(0, len(ring)))
             b_cached, s_cached, ch_cached, rem = ring[slot]
@@ -2175,13 +1807,12 @@ class ControllableRestorationDataset(_TorchDataset):
                 ring[slot][3] = rem - 1
             else:
                 ring.pop(slot)
-            b_crop, s_crop = self._crop_paired_arrays(
-                b_cached, s_cached, allow_geom=allow_geom, target_hw=(th, tw), rng=rng
-            )
+            b_crop, s_crop = self._crop_paired_arrays(b_cached, s_cached, allow_geom=allow_geom)
             return b_crop, s_crop, ch_cached
 
         recs = self.paired_buckets[bucket_name]
         m = len(recs)
+        ps = self.patch_size
         base_idx = int(rng.integers(0, m))
         last_err = None
         for attempt in range(max_attempts):
@@ -2197,25 +1828,16 @@ class ControllableRestorationDataset(_TorchDataset):
                     self.is_train
                     and self._paired_cache_capacity > 0
                     and self._max_crops_per_decode > 1
-                    and min(sharp_rgb.shape[0], sharp_rgb.shape[1]) >= int(max(th, tw) * 1.2)
+                    and min(sharp_rgb.shape[0], sharp_rgb.shape[1]) >= int(ps * 1.4)
                 ):
                     ring.append([blur_rgb, sharp_rgb, blur_channel, max(2, self._max_crops_per_decode - 1)])
-                b_crop, s_crop = self._crop_paired_arrays(
-                    blur_rgb, sharp_rgb, allow_geom=allow_geom, target_hw=(th, tw), rng=rng
-                )
+                b_crop, s_crop = self._crop_paired_arrays(blur_rgb, sharp_rgb, allow_geom=allow_geom)
                 return b_crop, s_crop, blur_channel
             except Exception as err:
                 last_err = err
         raise RuntimeError(f"Failed to read paired crop from bucket '{bucket_name}': {last_err}")
 
-    def _load_paired_crop_with_retry(
-        self,
-        idx: int,
-        max_attempts: int = 5,
-        target_hw: Optional[Tuple[int, int]] = None,
-        rng: Optional[np.random.Generator] = None,
-    ) -> Tuple[np.ndarray, np.ndarray, str]:
-        th, tw = target_hw if target_hw is not None else (self.patch_size, self.patch_size)
+    def _load_paired_crop_with_retry(self, idx: int, max_attempts: int = 5) -> Tuple[np.ndarray, np.ndarray, str]:
         m = len(self.paired_records)
         last_err = None
         for attempt in range(max_attempts):
@@ -2227,240 +1849,97 @@ class ControllableRestorationDataset(_TorchDataset):
                 if blur_rgb.shape[:2] != sharp_rgb.shape[:2]:
                     sh, sw = sharp_rgb.shape[:2]
                     blur_rgb = cv2.resize(blur_rgb, (sw, sh), interpolation=cv2.INTER_LINEAR)
-                b_crop, s_crop = self._crop_paired_arrays(blur_rgb, sharp_rgb, target_hw=(th, tw), rng=rng)
+                b_crop, s_crop = self._crop_paired_arrays(blur_rgb, sharp_rgb)
                 return b_crop, s_crop, blur_channel
             except Exception as err:
                 last_err = err
         raise RuntimeError(f"Failed to read valid paired sample after {max_attempts} attempts: {last_err}")
 
-    def _build_stratified_val_sample(self, sample_idx: int, th: int, tw: int, rng: np.random.Generator):
-        """Deterministic 5-bucket validation item covering synthetic, real_motion, scene_text, lr_upscaled & clean_fp."""
-        v_bucket = VAL_STRATIFIED_BUCKETS[sample_idx % len(VAL_STRATIFIED_BUCKETS)]
-        ones_m = np.ones((th, tw), dtype=np.float32)
-
-        if v_bucket == "real_motion" and self.paired_records:
-            blur_u8, sharp_u8, _ = self._load_paired_crop_with_retry(sample_idx, target_hw=(th, tw), rng=rng)
-            clean_u8 = sharp_u8
-            s_src = np.zeros(self.pipeline.num_types, dtype=np.float32)
-            m_idx = self.pipeline.type_to_idx.get("deblur_motion", 0)
-            s_src[m_idx] = self.pipeline._estimate_real_pair_motion_severity(blur_u8, sharp_u8)
-            a_fg = np.zeros(self.pipeline.num_types, dtype=np.float32)
-            a_fg[m_idx] = 1.0
-            return clean_u8, blur_u8, sharp_u8, a_fg, a_fg, ones_m, s_src, False, v_bucket
-
-        clean_u8 = (
-            self._load_crop_with_retry(sample_idx % len(self.image_paths), target_hw=(th, tw), rng=rng)
-            if self.image_paths
-            else self._load_paired_crop_with_retry(sample_idx, target_hw=(th, tw), rng=rng)[1]
-        )
-
-        if v_bucket == "clean_fp":
-            s_zero = np.zeros(self.pipeline.num_types, dtype=np.float32)
-            a_all = np.zeros(self.pipeline.num_types, dtype=np.float32)
-            for idx_u in self.pipeline.unsigned_indices:
-                a_all[idx_u] = 1.0
-            return clean_u8, clean_u8.copy(), clean_u8.copy(), a_all, a_all, ones_m, s_zero, True, v_bucket
-
-        if v_bucket == "scene_text":
-            clean_txt = render_text_overlay(
-                clean_u8,
-                rng=rng,
-                perspective_prob=self._text_persp_prob,
-                neon_prob=self._text_neon_prob,
-            )
-            params = self.pipeline.sample_params(th, tw, rng=rng)
-            s_src = np.zeros(self.pipeline.num_types, dtype=np.float32)
-            if "super_resolution" in self.pipeline.type_to_idx:
-                s_src[self.pipeline.type_to_idx["super_resolution"]] = 0.70
-            if "deartifact" in self.pipeline.type_to_idx:
-                s_src[self.pipeline.type_to_idx["deartifact"]] = 0.55
-            x_src = self.pipeline.render_with_params(clean_txt, s_src, params)
-            a_fg = self.pipeline.compute_full_restore_action(s_src)
-            return clean_txt, x_src, clean_txt.copy(), a_fg, a_fg, ones_m, s_src, False, v_bucket
-
-        if v_bucket == "lr_upscaled":
-            params = self.pipeline.sample_params(th, tw, rng=rng)
-            params.lr_pre_upsample = True
-            params.sr_mode = 0
-            params.sr_scale_factor = 0.50
-            s_src = np.zeros(self.pipeline.num_types, dtype=np.float32)
-            for k_name, val in (("super_resolution", 0.85), ("denoise", 0.50), ("deartifact", 0.60)):
-                if k_name in self.pipeline.type_to_idx:
-                    s_src[self.pipeline.type_to_idx[k_name]] = val
-            x_src = self.pipeline.render_with_params(clean_u8, s_src, params)
-            a_fg = self.pipeline.compute_full_restore_action(s_src)
-            return clean_u8, x_src, clean_u8.copy(), a_fg, a_fg, ones_m, s_src, True, v_bucket
-
-        if v_bucket == "real_motion":
-            params = self.pipeline.sample_params(th, tw, rng=rng)
-            s_src = np.zeros(self.pipeline.num_types, dtype=np.float32)
-            if "deblur_motion" in self.pipeline.type_to_idx:
-                s_src[self.pipeline.type_to_idx["deblur_motion"]] = 0.72
-            if "denoise" in self.pipeline.type_to_idx:
-                s_src[self.pipeline.type_to_idx["denoise"]] = 0.45
-            x_src = self.pipeline.render_with_params(clean_u8, s_src, params)
-            a_fg = self.pipeline.compute_full_restore_action(s_src)
-            return clean_u8, x_src, clean_u8.copy(), a_fg, a_fg, ones_m, s_src, True, v_bucket
-
-        x_src, x_tgt, a_fg, a_bg, mask_2d, s_src, gan_clean = self.pipeline.synthesize_components(
-            clean_u8, rng=rng, align_only=self.align_only, allow_clean_false_pos=False
-        )
-        return clean_u8, x_src, x_tgt, a_fg, a_bg, mask_2d, s_src, gan_clean, "synthetic"
-
     def __getitem__(self, idx):
-        sample_idx, th, tw = self._resolve_index_and_shape(idx)
-        rng = self._make_sample_rng(sample_idx)
+        rng = np.random.default_rng() if self.is_train else np.random.default_rng(self.config.SEED + idx)
         self._last_crop_scaled = False
-        self._last_downscale_factor = 1.0
-        val_bucket = "train"
 
-        if (not self.is_train) and (not self.align_only):
-            clean_u8, x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, gan_clean, val_bucket = (
-                self._build_stratified_val_sample(sample_idx, th, tw, rng)
-            )
-        else:
-            # 1. Sample ARTIFACT FIRST (balanced around artifact budget!)
-            primary_artifact = self.pipeline.sample_primary_artifact(rng=rng)
+        # 1. Sample ARTIFACT FIRST (balanced around artifact budget!)
+        primary_artifact = self.pipeline.sample_primary_artifact(rng=rng)
 
-            # 2. Dedicated text-restoration routing (train only; no mirroring/rotation, gan_clean=False)
-            u_text = float(rng.random()) if self.is_train else 1.0
-            if self.is_train and u_text < self._text_pair_prob:
-                blur_u8, sharp_u8, _ = self._load_paired_crop_from_bucket(
-                    "textocr", rng=rng, allow_geom=False, target_hw=(th, tw)
+        # 2. Dedicated text-restoration routing (train only; no mirroring/rotation, gan_clean=False)
+        u_text = float(rng.random()) if self.is_train else 1.0
+        if self.is_train and u_text < self._text_pair_prob:
+            blur_u8, sharp_u8, _ = self._load_paired_crop_from_bucket("textocr", rng=rng, allow_geom=False)
+            clean_u8 = sharp_u8
+            x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, _gan_clean = (
+                self.pipeline.synthesize_real_pair_components(
+                    blur_u8, sharp_u8, blur_channel_name="deblur_motion", rng=rng, align_only=self.align_only
                 )
+            )
+            gan_clean = False
+        elif self.is_train and u_text < self._text_pair_prob + self._text_clean_prob:
+            clean_u8 = self._load_crop_from_bucket("textocr_sharp", rng=rng, allow_geom=False)
+            text_art = str(
+                rng.choice(
+                    ["super_resolution", "deartifact", "deblur_motion", "denoise"],
+                    p=[0.40, 0.25, 0.25, 0.10],
+                )
+            )
+            x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, _gan_clean = self.pipeline.synthesize_components(
+                clean_u8, rng=rng, align_only=self.align_only, primary_artifact=text_art
+            )
+            gan_clean = False
+        else:
+            # 3. Inside the artifact, balance across DATASETS!
+            eff_real_frac = self.motion_real_pair_frac * (0.70 if self.pipeline.detail_stage_focus else 1.0)
+            use_paired = bool(
+                self.paired_records
+                and (self._paired_bucket_names or not self.image_paths)
+                and (
+                    not self.image_paths
+                    or (
+                        self.is_train
+                        and primary_artifact == "deblur_motion"
+                        and float(rng.random()) < eff_real_frac
+                    )
+                )
+            )
+
+            if use_paired:
+                if self.is_train and self._paired_bucket_names:
+                    p_bucket = self._paired_bucket_names[int(rng.integers(0, len(self._paired_bucket_names)))]
+                    blur_u8, sharp_u8, blur_ch = self._load_paired_crop_from_bucket(p_bucket, rng=rng)
+                else:
+                    blur_u8, sharp_u8, blur_ch = self._load_paired_crop_with_retry(idx % len(self.paired_records))
                 clean_u8 = sharp_u8
-                x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, _gan_clean = (
+                x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, gan_clean = (
                     self.pipeline.synthesize_real_pair_components(
                         blur_u8, sharp_u8, blur_channel_name="deblur_motion", rng=rng, align_only=self.align_only
                     )
                 )
-                gan_clean = False
-            elif self.is_train and u_text < self._text_pair_prob + self._text_clean_prob:
-                clean_u8 = self._load_crop_from_bucket(
-                    "textocr_sharp", rng=rng, allow_geom=False, target_hw=(th, tw), allow_downscale=False
-                )
-                text_art = str(
-                    rng.choice(
-                        ["super_resolution", "deartifact", "deblur_motion", "denoise"],
-                        p=[0.40, 0.25, 0.25, 0.10],
-                    )
-                )
-                x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, _gan_clean = self.pipeline.synthesize_components(
-                    clean_u8,
-                    rng=rng,
-                    align_only=self.align_only,
-                    primary_artifact=text_art,
-                    downscale_factor=1.0,
-                )
-                gan_clean = False
             else:
-                # 3. Inside the artifact, balance across DATASETS!
-                eff_real_frac = self.motion_real_pair_frac * (0.70 if self.pipeline.detail_stage_focus else 1.0)
-                use_paired = bool(
-                    self.paired_records
-                    and (self._paired_bucket_names or not self.image_paths)
-                    and (
-                        not self.image_paths
-                        or (
-                            self.is_train
-                            and primary_artifact == "deblur_motion"
-                            and float(rng.random()) < eff_real_frac
-                        )
+                if self.is_train and self._clean_bucket_names:
+                    b_probs = (
+                        self._sr_clean_bucket_probs
+                        if primary_artifact == "super_resolution"
+                        else self._clean_bucket_probs
                     )
-                )
-
-                if use_paired:
-                    if self.is_train and self._paired_bucket_names:
-                        p_bucket = self._paired_bucket_names[int(rng.integers(0, len(self._paired_bucket_names)))]
-                        blur_u8, sharp_u8, _blur_ch = self._load_paired_crop_from_bucket(
-                            p_bucket, rng=rng, target_hw=(th, tw)
-                        )
-                    else:
-                        blur_u8, sharp_u8, _blur_ch = self._load_paired_crop_with_retry(
-                            sample_idx % len(self.paired_records), target_hw=(th, tw), rng=rng
-                        )
-                    clean_u8 = sharp_u8
-                    x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, gan_clean = (
-                        self.pipeline.synthesize_real_pair_components(
-                            blur_u8, sharp_u8, blur_channel_name="deblur_motion", rng=rng, align_only=self.align_only
-                        )
+                    c_bucket = self._clean_bucket_names[int(rng.choice(len(self._clean_bucket_names), p=b_probs))]
+                    rendered_text = bool(
+                        self._text_render_prob > 0.0 and float(rng.random()) < self._text_render_prob
                     )
-                else:
-                    if self.is_train and self._clean_bucket_names:
-                        b_probs = (
-                            self._sr_clean_bucket_probs
-                            if primary_artifact == "super_resolution"
-                            else self._clean_bucket_probs
-                        )
-                        c_bucket = self._clean_bucket_names[int(rng.choice(len(self._clean_bucket_names), p=b_probs))]
-                        rendered_text = bool(
-                            self._text_render_prob > 0.0 and float(rng.random()) < self._text_render_prob
-                        )
-                        clean_u8 = self._load_crop_from_bucket(
-                            c_bucket, rng=rng, allow_geom=(not rendered_text), target_hw=(th, tw)
-                        )
-                        if rendered_text:
-                            clean_u8 = render_text_overlay(
-                                clean_u8,
-                                rng=rng,
-                                perspective_prob=self._text_persp_prob,
-                                neon_prob=self._text_neon_prob,
-                            )
-                    else:
-                        rendered_text = False
-                        clean_u8 = self._load_crop_with_retry(
-                            sample_idx % max(1, len(self.image_paths)), target_hw=(th, tw), rng=rng
-                        )
-
-                    x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, gan_clean = self.pipeline.synthesize_components(
-                        clean_u8,
-                        rng=rng,
-                        align_only=self.align_only,
-                        primary_artifact=primary_artifact,
-                        downscale_factor=self._last_downscale_factor,
+                    clean_u8 = self._load_crop_from_bucket(
+                        c_bucket, rng=rng, allow_geom=(not rendered_text)
                     )
                     if rendered_text:
-                        gan_clean = False
+                        clean_u8 = render_text_overlay(clean_u8, rng=rng)
+                else:
+                    rendered_text = False
+                    clean_u8 = self._load_crop_with_retry(idx % max(1, len(self.image_paths)))
+
+                x_src_u8, x_tgt_u8, a_fg, a_bg, mask_2d, s_src, gan_clean = self.pipeline.synthesize_components(
+                    clean_u8, rng=rng, align_only=self.align_only, primary_artifact=primary_artifact
+                )
+                if rendered_text or self._last_crop_scaled:
+                    gan_clean = False
 
         inv_255 = np.float32(1.0 / 255.0)
-        if torch is None:
-            clean_np = np.transpose(clean_u8.astype(np.float32) * inv_255, (2, 0, 1))
-            src_np = np.transpose(x_src_u8.astype(np.float32) * inv_255, (2, 0, 1))
-            if self.align_only:
-                return {"clean": clean_np, "source": src_np}
-            tgt_np = np.transpose(x_tgt_u8.astype(np.float32) * inv_255, (2, 0, 1))
-            gan_np = np.float32(1.0 if gan_clean else 0.0)
-            if self.compact_ipc:
-                return {
-                    "clean": clean_np,
-                    "source": src_np,
-                    "target": tgt_np,
-                    "a_fg": a_fg.copy(),
-                    "a_bg": a_bg.copy(),
-                    "spatial_mask": mask_2d[None, :, :].astype(np.float16),
-                    "source_severity": s_src.copy(),
-                    "gan_clean_eligible": gan_np,
-                    "val_bucket": val_bucket,
-                }
-            h, w = clean_u8.shape[:2]
-            if a_bg is a_fg or np.array_equal(a_fg, a_bg):
-                action_map = np.broadcast_to(a_fg[:, None, None], (self.pipeline.num_types, h, w)).copy().astype(np.float32)
-            else:
-                action_map = (
-                    mask_2d[None, :, :] * a_fg[:, None, None]
-                    + (np.float32(1.0) - mask_2d[None, :, :]) * a_bg[:, None, None]
-                ).astype(np.float32)
-            return {
-                "clean": clean_np,
-                "source": src_np,
-                "target": tgt_np,
-                "action_map": action_map,
-                "action_global": action_map.mean(axis=(1, 2)),
-                "source_severity": s_src.copy(),
-                "gan_clean_eligible": gan_np,
-                "val_bucket": val_bucket,
-            }
-
         clean_t = torch.from_numpy(clean_u8).permute(2, 0, 1).float().mul_(inv_255)
         src_t = torch.from_numpy(x_src_u8).permute(2, 0, 1).float().mul_(inv_255)
 
@@ -2481,7 +1960,6 @@ class ControllableRestorationDataset(_TorchDataset):
                 "spatial_mask": torch.from_numpy(mask_2d).unsqueeze(0).half(),
                 "source_severity": s_src_t,
                 "gan_clean_eligible": gan_clean_t,
-                "val_bucket": val_bucket,
             }
 
         h, w = clean_u8.shape[:2]
@@ -2501,7 +1979,6 @@ class ControllableRestorationDataset(_TorchDataset):
             "action_global": action_map_t.mean(dim=(1, 2)),
             "source_severity": s_src_t,
             "gan_clean_eligible": gan_clean_t,
-            "val_bucket": val_bucket,
         }
 
 

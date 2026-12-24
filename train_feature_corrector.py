@@ -47,25 +47,8 @@ from losses.controllable_losses import UNetPixelDiscriminatorSN
 from models.controllable_restorer import ControllableRestorer, _spatial_action_context
 from models.feature_corrector import UNetFeatureCorrector, probe_unet_up_channels
 from models.lora_layers import generator_lora_context, infer_module_dtype
-from train import _detect_visible_gpu_count, resolve_amp_dtype, set_seed
+from train import _detect_visible_gpu_count, cast_frozen_base_to_fp16, set_seed
 from utils.semantic_mask import parse_action_spec
-from utils.xla_utils import (
-    amp_autocast,
-    amp_autocast_disabled,
-    get_xla_device,
-    has_torch_xla,
-    init_xla_cache,
-    is_tpu_available,
-    move_state_to_cpu,
-    wrap_xla_loader,
-    xla_broadcast_master_param,
-    xla_launch,
-    xla_ordinal,
-    xla_reduce_gradients,
-    xla_rendezvous,
-    xla_sync,
-    xla_world_size,
-)
 
 cv2.setNumThreads(0)
 
@@ -93,29 +76,6 @@ def _launch_ddp(num_gpus: int) -> None:
         raise RuntimeError(f"DDP feature corrector training exited with code {rc}")
 
 
-def _launch_tpu_corrector() -> None:
-    env = os.environ.copy()
-    env["AGY_TPU_CHILD"] = "1"
-    env.setdefault("PJRT_DEVICE", "TPU")
-    env.setdefault("XLA_PERSISTENT_CACHE_PATH", "/tmp/xla_cache")
-    env["PYTHONUNBUFFERED"] = "1"
-    env["OMP_NUM_THREADS"] = "2"
-    env["MKL_NUM_THREADS"] = "2"
-    env["TOKENIZERS_PARALLELISM"] = "false"
-    cmd = [sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
-    print("✓ Launching PyTorch/XLA (PJRT) multi-chip TPU feature corrector training...", flush=True)
-    proc = subprocess.Popen(cmd, env=env)
-    rc = proc.wait()
-    if rc != 0:
-        raise RuntimeError(f"TPU feature corrector training exited with code {rc}")
-
-
-def _tpu_corrector_entry(index: int, args) -> None:
-    del index
-    init_xla_cache(os.environ.get("XLA_PERSISTENT_CACHE_PATH", "/tmp/xla_cache"))
-    train_corrector(args, is_tpu_worker=True)
-
-
 def _save_corrector(
     corrector: UNetFeatureCorrector,
     optimizer,
@@ -131,9 +91,9 @@ def _save_corrector(
         "best_lpips": best_lpips,
         "corrector_config": corrector.get_config_dict(),
         "state_dict": {k: v.detach().cpu() for k, v in corrector.state_dict().items()},
-        "optimizer_state_dict": move_state_to_cpu(optimizer.state_dict()) if optimizer is not None else None,
+        "optimizer_state_dict": optimizer.state_dict() if optimizer is not None else None,
         "disc_state_dict": {k: v.detach().cpu() for k, v in disc.state_dict().items()} if disc is not None else None,
-        "disc_optimizer_state_dict": move_state_to_cpu(disc_opt.state_dict()) if disc_opt is not None else None,
+        "disc_optimizer_state_dict": disc_opt.state_dict() if disc_opt is not None else None,
     }
     torch.save(payload, str(path))
     print(f"Saved feature corrector checkpoint -> {path}", flush=True)
@@ -179,9 +139,8 @@ def _render_and_save_preview(
     bsz = deg_01.shape[0]
     corrector.eval()
 
-    amp_dtype = torch.bfloat16 if device.type == "xla" else torch.float16
     if has_stage1_ckpt:
-        with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
+        with torch.amp.autocast("cuda", enabled=use_amp):
             rest_01 = restorer.sample(
                 src_01=deg_01,
                 action_input=all_act_1.expand(bsz, -1),
@@ -202,7 +161,7 @@ def _render_and_save_preview(
 
     with generator_lora_context(
         lambda_pix=0.0, lambda_sem=0.0, device=device, spatial_action_map=None
-    ), _spatial_action_context(None, device=device), amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
+    ), _spatial_action_context(None, device=device), torch.amp.autocast("cuda", enabled=use_amp):
         z_rest = restorer.skip_vae.encode_target_latents(rest_01).float()
         gen = torch.Generator(device="cpu").manual_seed(42)
         eps = torch.randn(z_rest.shape, generator=gen, dtype=torch.float32).to(device)
@@ -227,8 +186,6 @@ def _render_and_save_preview(
         finally:
             for h in inj_handles:
                 h.remove()
-    if device.type == "xla":
-        xla_sync()
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     n = min(4, bsz)
@@ -242,35 +199,20 @@ def _render_and_save_preview(
     corrector.train()
 
 
-def train_corrector(args, is_tpu_worker: bool = False) -> None:
-    is_tpu = bool(is_tpu_worker or getattr(args, "tpu", False))
-    is_ddp = (not is_tpu) and ("LOCAL_RANK" in os.environ and "RANK" in os.environ)
-    if is_tpu:
-        device = get_xla_device()
-        rank = xla_ordinal()
-        local_rank = rank
-        world_size = xla_world_size()
-        is_main = rank == 0
-        os.environ["RANK"] = str(rank)
-        if not is_main:
-            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-    else:
-        rank = int(os.environ.get("RANK", "0"))
-        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-        world_size = int(os.environ.get("WORLD_SIZE", "1"))
-        is_main = rank == 0
-        if is_ddp:
-            torch.cuda.set_device(local_rank)
-            dist.init_process_group(backend="nccl", timeout=timedelta(minutes=30))
-        device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+def train_corrector(args) -> None:
+    is_ddp = "LOCAL_RANK" in os.environ and "RANK" in os.environ
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    is_main = rank == 0
+
+    if is_ddp:
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend="nccl", timeout=timedelta(minutes=30))
 
     try:
         cfg = DebugConfig() if args.debug else Config()
         cfg.GRADIENT_CHECKPOINTING = False
-        if is_tpu:
-            cfg.DEVICE = "xla"
-            cfg.AMP_DTYPE = "bf16"
-            cfg.MULTI_ASPECT_PROB = 0.0
         if args.mock:
             cfg.GENERATOR_BACKBONE = "mock_tiny"
             cfg.SEMANTIC_ENCODER_TYPE = "mock_tiny"
@@ -286,11 +228,10 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
             cfg.PATCH_SIZE = max(64, (int(args.patch_size) // 8) * 8)
 
         set_seed(cfg.SEED + rank * 1009)
-        use_amp = (device.type in ("cuda", "xla")) and bool(cfg.USE_AMP)
-        amp_dtype = resolve_amp_dtype(cfg, device)
-        use_grad_scaler = use_amp and (device.type == "cuda") and (amp_dtype == torch.float16)
+        device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+        use_amp = (device.type == "cuda") and bool(cfg.USE_AMP)
         if device.type == "cuda":
-            torch.backends.cudnn.benchmark = False
+            torch.backends.cudnn.benchmark = True
 
         ckpt_state = None
         if args.model and os.path.isfile(args.model):
@@ -314,7 +255,7 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
 
         per_gpu_bs = max(1, int(args.batch_size) // world_size)
         nw = 0 if args.debug else min(4, int(args.num_workers))
-        sampler = DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True) if (is_ddp or (is_tpu and world_size > 1)) else None
+        sampler = DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True) if is_ddp else None
         train_loader = DataLoader(
             train_ds,
             batch_size=per_gpu_bs,
@@ -322,19 +263,12 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
             sampler=sampler,
             num_workers=nw,
             pin_memory=(device.type == "cuda"),
-            drop_last=(is_tpu or len(train_ds) >= per_gpu_bs * world_size),
+            drop_last=len(train_ds) >= per_gpu_bs * world_size,
             worker_init_fn=dataloader_worker_init_fn if nw > 0 else None,
             persistent_workers=(nw > 0),
         )
 
-        if is_tpu:
-            if is_main:
-                restorer = ControllableRestorer(cfg).to(device)
-            xla_rendezvous("tpu_fc_restorer")
-            if not is_main:
-                restorer = ControllableRestorer(cfg).to(device)
-            xla_rendezvous("tpu_fc_restorer_ready")
-        elif is_ddp:
+        if is_ddp:
             if is_main:
                 restorer = ControllableRestorer(cfg).to(device)
             dist.barrier()
@@ -349,7 +283,7 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
         for p in restorer.parameters():
             p.requires_grad = False
         if use_amp:
-            restorer.optimize_for_cuda(cfg)
+            cast_frozen_base_to_fp16(restorer, force_unet_fp16=True)
         restorer.eval()
 
         target_indices = [int(i.strip()) for i in str(args.target_up_blocks).split(",") if i.strip()]
@@ -375,14 +309,7 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
             try:
                 import lpips
 
-                if is_tpu:
-                    if is_main:
-                        lpips_net = lpips.LPIPS(net="vgg", spatial=True, verbose=False).to(device).eval()
-                    xla_rendezvous("tpu_fc_lpips")
-                    if not is_main:
-                        lpips_net = lpips.LPIPS(net="vgg", spatial=True, verbose=False).to(device).eval()
-                    xla_rendezvous("tpu_fc_lpips_ready")
-                elif is_ddp:
+                if is_ddp:
                     if is_main:
                         lpips_net = lpips.LPIPS(net="vgg", spatial=True, verbose=False).to(device).eval()
                     dist.barrier()
@@ -411,7 +338,7 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
         global_opt_steps = 0
 
         if args.resume and os.path.exists(args.resume):
-            ck = torch.load(args.resume, map_location="cpu" if is_tpu else device, weights_only=False)
+            ck = torch.load(args.resume, map_location=device, weights_only=False)
             raw_corrector.load_state_dict(ck["state_dict"], strict=True)
             if ck.get("optimizer_state_dict"):
                 optimizer.load_state_dict(ck["optimizer_state_dict"])
@@ -425,12 +352,6 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
             if is_main:
                 print(f"Resumed feature corrector from {args.resume} (epoch {start_epoch - 1})", flush=True)
 
-        if is_tpu:
-            xla_broadcast_master_param(raw_corrector)
-            if raw_disc is not None:
-                xla_broadcast_master_param(raw_disc)
-            xla_sync()
-
         if is_ddp and raw_disc is not None:
             disc = torch.nn.parallel.DistributedDataParallel(
                 raw_disc, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False
@@ -442,7 +363,7 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
         scheduler = optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=max(1, total_epochs - start_epoch + 1), eta_min=float(args.lr) * 0.1
         )
-        scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler) if device.type == "cuda" else None
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if device.type == "cuda" else None
 
         n_params = sum(p.numel() for p in raw_corrector.parameters() if p.requires_grad)
         grad_accum = max(1, int(args.grad_accum))
@@ -479,8 +400,7 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
             opt_steps_done = 0
             t_ep = time.perf_counter()
 
-            active_loader = wrap_xla_loader(train_loader, device) if is_tpu else train_loader
-            loader_iter = iter(active_loader)
+            loader_iter = iter(train_loader)
             max_opt_steps = int(args.steps_per_epoch) if int(args.steps_per_epoch) > 0 else max(1, len(train_loader) // grad_accum)
             preview_pair = None
 
@@ -500,11 +420,11 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
                     try:
                         batch = next(loader_iter)
                     except StopIteration:
-                        loader_iter = iter(active_loader)
+                        loader_iter = iter(train_loader)
                         batch = next(loader_iter)
 
-                    clean = batch["clean"] if is_tpu else batch["clean"].to(device, non_blocking=True)
-                    deg = batch["source"] if is_tpu else batch["source"].to(device, non_blocking=True)
+                    clean = batch["clean"].to(device, non_blocking=True)
+                    deg = batch["source"].to(device, non_blocking=True)
                     bsz = clean.shape[0]
                     pos_emb = pos_emb_1.expand(bsz, -1, -1)
 
@@ -514,7 +434,7 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
                     use_rest = (ckpt_state is not None) and (random.random() < float(args.restorer_prob))
                     with torch.no_grad():
                         if use_rest:
-                            with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
+                            with torch.amp.autocast("cuda", enabled=use_amp):
                                 rest = restorer.sample(
                                     src_01=deg,
                                     action_input=all_act_1.expand(bsz, -1),
@@ -527,15 +447,16 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
 
                         # Stage-1 baseline LPIPS on the exact same batch for immediate sanity tracking
                         if lpips_net is not None:
-                            rest_lpips_t = lpips_net(rest.float() * 2.0 - 1.0, clean.float() * 2.0 - 1.0).mean().detach()
-                            rest_lpips_val = rest_lpips_t if is_tpu else float(rest_lpips_t.item())
+                            rest_lpips_val = float(
+                                lpips_net(rest.float() * 2.0 - 1.0, clean.float() * 2.0 - 1.0).mean().item()
+                            )
                         else:
                             rest_lpips_val = 0.0
 
                         with generator_lora_context(
                             lambda_pix=0.0, lambda_sem=0.0, device=device, spatial_action_map=None
-                        ), _spatial_action_context(None, device=device), amp_autocast(
-                            device, enabled=use_amp, dtype=amp_dtype
+                        ), _spatial_action_context(None, device=device), torch.amp.autocast(
+                            "cuda", enabled=use_amp
                         ):
                             z_clean = restorer.skip_vae.encode_target_latents(clean).float()
                             z_rest = restorer.skip_vae.encode_target_latents(rest).float()
@@ -576,7 +497,7 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
                     # Pass 2: Corrected UNet pass conditioned on un-noised `z_rest`
                     h_corr: Dict[str, torch.Tensor] = {}
                     inj_handles = []
-                    with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
+                    with torch.amp.autocast("cuda", enabled=use_amp):
                         for uidx in target_up_idxs:
                             k = f"up_{uidx}"
 
@@ -621,7 +542,7 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
 
                         # 3. Real VGG-LPIPS perceptual sharpness
                         if lpips_net is not None:
-                            with amp_autocast_disabled(device):
+                            with torch.amp.autocast(device_type=device.type, enabled=False):
                                 loss_lpips = lpips_net(
                                     pred_01.float() * 2.0 - 1.0, clean.detach().float() * 2.0 - 1.0
                                 ).mean()
@@ -635,46 +556,35 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
                                 dp.requires_grad = False
                             loss_g_gan = raw_disc.compute_g_loss(pred_01)
 
-                        gan_w_mul = torch.tensor(eff_gan_w, device=device, dtype=torch.float32) if is_tpu else eff_gan_w
                         total = (
                             float(args.feat_weight) * loss_feat
                             + float(args.lp_weight) * loss_lp
                             + float(args.lpips_weight) * loss_lpips
-                            + gan_w_mul * loss_g_gan
+                            + eff_gan_w * loss_g_gan
                         )
 
                     scaled = total / float(grad_accum)
-                    if scaler is not None and use_grad_scaler:
+                    if scaler is not None and use_amp:
                         scaler.scale(scaled).backward()
                     else:
                         scaled.backward()
 
                     step_preds_det.append(pred_01.detach())
                     step_cleans.append(clean.detach())
-                    if is_tpu:
-                        running["feat"] = running["feat"] + loss_feat.detach().float() / float(grad_accum)
-                        running["lp"] = running["lp"] + loss_lp.detach().float() / float(grad_accum)
-                        running["lpips"] = running["lpips"] + loss_lpips.detach().float() / float(grad_accum)
-                        running["rest_lpips"] = running["rest_lpips"] + (rest_lpips_val / float(grad_accum))
-                        running["g_gan"] = running["g_gan"] + loss_g_gan.detach().float() / float(grad_accum)
-                        running["total"] = running["total"] + total.detach().float() / float(grad_accum)
-                    else:
-                        running["feat"] += float(loss_feat.detach().item()) / float(grad_accum)
-                        running["lp"] += float(loss_lp.detach().item()) / float(grad_accum)
-                        running["lpips"] += float(loss_lpips.detach().item()) / float(grad_accum)
-                        running["rest_lpips"] += float(rest_lpips_val) / float(grad_accum)
-                        running["g_gan"] += float(loss_g_gan.detach().item()) / float(grad_accum)
-                        running["total"] += float(total.detach().item()) / float(grad_accum)
+                    running["feat"] += float(loss_feat.detach().item()) / float(grad_accum)
+                    running["lp"] += float(loss_lp.detach().item()) / float(grad_accum)
+                    running["lpips"] += float(loss_lpips.detach().item()) / float(grad_accum)
+                    running["rest_lpips"] += rest_lpips_val / float(grad_accum)
+                    running["g_gan"] += float(loss_g_gan.detach().item()) / float(grad_accum)
+                    running["total"] += float(total.detach().item()) / float(grad_accum)
 
-                # Sync gradients across DDP / TPU ranks
-                if is_tpu:
-                    xla_reduce_gradients(optimizer)
-                elif is_ddp:
+                # Sync gradients across DDP ranks
+                if is_ddp:
                     for p in raw_corrector.parameters():
                         if p.grad is not None:
                             dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
 
-                if scaler is not None and use_grad_scaler:
+                if scaler is not None and use_amp:
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(raw_corrector.parameters(), 1.0)
                     scaler.step(optimizer)
@@ -692,44 +602,32 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
                     for mi, (p_det, c_gt) in enumerate(zip(step_preds_det, step_cleans)):
                         d_ctx = disc.no_sync() if (is_ddp and mi < len(step_preds_det) - 1) else nullcontext()
                         with d_ctx:
-                            with amp_autocast(device, enabled=use_amp, dtype=amp_dtype):
+                            with torch.amp.autocast("cuda", enabled=use_amp):
                                 loss_d, _, _ = UNetPixelDiscriminatorSN.compute_d_loss_with_module(disc, c_gt, p_det)
                             (loss_d / float(grad_accum)).backward()
-                        if is_tpu:
-                            d_loss_val = d_loss_val + loss_d.detach().float() / float(grad_accum)
-                        else:
-                            d_loss_val += float(loss_d.detach().item()) / float(grad_accum)
-                    if is_tpu:
-                        xla_reduce_gradients(disc_opt)
+                        d_loss_val += float(loss_d.detach().item()) / float(grad_accum)
                     torch.nn.utils.clip_grad_norm_(raw_disc.parameters(), 1.0)
                     disc_opt.step()
-                    running["d_loss"] = running["d_loss"] + d_loss_val
+                    running["d_loss"] += d_loss_val
 
-                if is_tpu:
-                    xla_sync()
                 global_opt_steps += 1
                 opt_steps_done += 1
 
                 if is_main and (opt_step == 1 or opt_step % int(args.log_interval) == 0 or opt_step == max_opt_steps):
                     dt = time.perf_counter() - t_ep
-                    _rv = lambda k: float(running[k].item()) if isinstance(running[k], torch.Tensor) else float(running[k])
                     print(
                         f"[Epoch {epoch:02d}/{total_epochs:02d}] {opt_step:04d}/{max_opt_steps:04d} | "
-                        f"tot={_rv('total') / opt_steps_done:.4f} "
-                        f"lpips={_rv('lpips') / opt_steps_done:.4f} (rest={_rv('rest_lpips') / opt_steps_done:.4f}) "
-                        f"lp={_rv('lp') / opt_steps_done:.4f} fcos={_rv('feat') / opt_steps_done:.4f} "
-                        f"g_gan={_rv('g_gan') / opt_steps_done:.3f} d={_rv('d_loss') / opt_steps_done:.3f} | "
+                        f"tot={running['total'] / opt_steps_done:.4f} "
+                        f"lpips={running['lpips'] / opt_steps_done:.4f} (rest={running['rest_lpips'] / opt_steps_done:.4f}) "
+                        f"lp={running['lp'] / opt_steps_done:.4f} fcos={running['feat'] / opt_steps_done:.4f} "
+                        f"g_gan={running['g_gan'] / opt_steps_done:.3f} d={running['d_loss'] / opt_steps_done:.3f} | "
                         f"lr={optimizer.param_groups[0]['lr']:.2e} | {dt / opt_steps_done:.2f}s/step",
                         flush=True,
                     )
 
             scheduler.step()
-            if is_tpu:
-                xla_sync()
-                xla_rendezvous(f"fc_epoch_val_{epoch}")
             if is_main:
-                ep_lpips_raw = running["lpips"]
-                ep_lpips = (float(ep_lpips_raw.item()) if isinstance(ep_lpips_raw, torch.Tensor) else float(ep_lpips_raw)) / max(1, opt_steps_done)
+                ep_lpips = running["lpips"] / max(1, opt_steps_done)
                 if preview_pair is not None:
                     mid_t = t_choices[len(t_choices) // 2]
                     _render_and_save_preview(
@@ -759,8 +657,6 @@ def train_corrector(args, is_tpu_worker: bool = False) -> None:
                     )
             if is_ddp:
                 dist.barrier()
-            elif is_tpu:
-                xla_rendezvous(f"fc_epoch_end_{epoch}")
     finally:
         if is_ddp and dist.is_initialized():
             dist.destroy_process_group()
@@ -796,20 +692,9 @@ def main():
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--log-interval", type=int, default=50)
     parser.add_argument("--no-ddp", action="store_true", help="Disable automatic multi-GPU DDP launch")
-    parser.add_argument("--tpu", action="store_true", help="Enable multi-chip PyTorch/XLA TPU training")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--mock", action="store_true")
     args = parser.parse_args()
-
-    use_tpu_mode = bool(args.tpu or (not torch.cuda.is_available() and is_tpu_available()))
-    if use_tpu_mode:
-        if not has_torch_xla():
-            raise RuntimeError("--tpu requested but `torch_xla` is not installed.")
-        if os.environ.get("AGY_TPU_CHILD") != "1":
-            _launch_tpu_corrector()
-            return
-        xla_launch(_tpu_corrector_entry, args=(args,))
-        return
 
     in_ddp_worker = "LOCAL_RANK" in os.environ and "RANK" in os.environ
     if not in_ddp_worker and not args.no_ddp and torch.cuda.is_available():

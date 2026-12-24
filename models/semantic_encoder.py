@@ -141,22 +141,6 @@ class SemanticEncoder(nn.Module):
         return x, nh // ps, nw // ps
 
     @torch.no_grad()
-    def cast_backbone_dtype(self, dtype: torch.dtype) -> int:
-        """Cast frozen DINOv2 / mock backbone weights to BF16/FP16 on Ada/Blackwell GPUs."""
-        backbone = getattr(self, "dinov2_reg", None) or getattr(self, "mock", None)
-        if backbone is None:
-            return 0
-        n_cast = 0
-        for p in backbone.parameters():
-            if p.is_floating_point() and p.dtype != dtype:
-                p.data = p.data.to(dtype=dtype)
-                n_cast += p.numel()
-        for b in backbone.buffers():
-            if b.is_floating_point() and b.dtype != dtype:
-                b.data = b.data.to(dtype=dtype)
-        return n_cast
-
-    @torch.no_grad()
     def forward(self, rgb_01: torch.Tensor, use_lora: bool = False) -> Dict[str, torch.Tensor]:
         """Extract frozen semantic global vector, patch tokens, and 2D spatial grid."""
         del use_lora
@@ -166,20 +150,14 @@ class SemanticEncoder(nn.Module):
         num_patches = hp * wp
 
         if self.encoder_type == "dinov2_reg":
-            target_dtype = next(self.dinov2_reg.parameters()).dtype
-            mean = self.imagenet_mean.to(device=x_aligned.device, dtype=torch.float32)
-            std = self.imagenet_std.to(device=x_aligned.device, dtype=torch.float32)
-            x_norm = ((x_aligned.float() - mean) / std).to(dtype=target_dtype)
+            x_norm = (x_aligned - self.imagenet_mean) / self.imagenet_std
             dino_out = self.dinov2_reg(pixel_values=x_norm)
             seq = dino_out.last_hidden_state.float()
             # Trailing `hp * wp` tokens skip [CLS] + register tokens cleanly
             spatial_tokens = seq[:, -num_patches:, :]
             global_vec = seq[:, 0, :]
         else:
-            target_dtype = next(self.mock.parameters()).dtype
-            global_vec, spatial_tokens = self.mock(x_aligned.to(dtype=target_dtype))
-            global_vec = global_vec.float()
-            spatial_tokens = spatial_tokens.float()
+            global_vec, spatial_tokens = self.mock(x_aligned)
 
         spatial_grid = spatial_tokens.transpose(1, 2).reshape(bsz, -1, hp, wp)
         return {
@@ -215,10 +193,9 @@ class SemanticEncoder(nn.Module):
 
         with torch.set_grad_enabled(bool(enable_grad)):
             if self.encoder_type == "dinov2_reg":
-                target_dtype = next(self.dinov2_reg.parameters()).dtype
-                mean = self.imagenet_mean.to(device=x.device, dtype=torch.float32)
-                std = self.imagenet_std.to(device=x.device, dtype=torch.float32)
-                x_norm = ((x.float() - mean) / std).to(dtype=target_dtype)
+                x_norm = (x - self.imagenet_mean.to(device=x.device, dtype=x.dtype)) / self.imagenet_std.to(
+                    device=x.device, dtype=x.dtype
+                )
                 dino_out = self.dinov2_reg(pixel_values=x_norm, output_hidden_states=True)
                 hidden_states = dino_out.hidden_states
                 n_layers = len(hidden_states) - 1  # exclude patch embedding at index 0
@@ -232,8 +209,7 @@ class SemanticEncoder(nn.Module):
                     grids.append(seq.transpose(1, 2).reshape(bsz, -1, hp, wp))
                 return grids
             else:
-                target_dtype = next(self.mock.parameters()).dtype
-                _, _, intermediates = self.mock(x.to(dtype=target_dtype), return_intermediates=True)
+                _, _, intermediates = self.mock(x, return_intermediates=True)
                 return [
                     seq.float().transpose(1, 2).reshape(bsz, -1, hp, wp)
                     for seq in intermediates[-3:]
